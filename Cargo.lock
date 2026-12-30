@@ -78,6 +78,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyremote-client-macos"
+version = "0.1.0"
+dependencies = [
+ "anyremote-client-core",
+ "anyremote-input",
+ "anyremote-session",
+ "anyremote-text",
+ "bytes",
+]
+
+[[package]]
 name = "anyremote-debug-client"
 version = "0.1.0"
 dependencies = [

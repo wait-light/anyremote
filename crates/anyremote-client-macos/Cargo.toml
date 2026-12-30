@@ -1,0 +1,22 @@
+[package]
+name = "anyremote-client-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "macOS client platform adapter implementing anyremote-client-core traits"
+publish = false
+
+[dependencies]
+anyremote-client-core = { path = "../anyremote-client-core" }
+anyremote-input = { path = "../anyremote-input" }
+anyremote-session = { path = "../anyremote-session" }
+anyremote-text = { path = "../anyremote-text" }
+bytes = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
