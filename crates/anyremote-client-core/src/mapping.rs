@@ -1,5 +1,5 @@
 /// Project the center of a physical pixel, including points past either edge.
-pub(crate) fn image_offset(pixel: i64, client: u32, image: u32) -> Option<i64> {
+pub fn image_offset(pixel: i64, client: u32, image: u32) -> Option<i64> {
     if client == 0 || image == 0 {
         return None;
     }

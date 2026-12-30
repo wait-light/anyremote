@@ -5,7 +5,7 @@
 //! glasses, or dual-4K workstation), keyed by monitor hardware identity,
 //! physical bounds, and DPI.
 
-use anyremote_debug_client::MappedWindowPlacement;
+use anyremote_client_core::platform::MappedWindowPlacement;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -418,6 +418,7 @@ pub(crate) fn format_topology_key(mut entries: Vec<(String, [i32; 4], u32)>) -> 
 /// attached display's hardware identity (so e.g. Surface built-in display,
 /// VR glasses, and desktop monitors keep distinct layouts), physical bounds,
 /// and DPI.
+#[cfg(windows)]
 pub(crate) fn current_topology_key() -> String {
     use windows::Win32::{
         Foundation::{LPARAM, POINT, RECT},
@@ -504,7 +505,14 @@ pub(crate) fn current_topology_key() -> String {
     format_topology_key(entries)
 }
 
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub(crate) fn current_topology_key() -> String {
+    "default".to_owned()
+}
+
 /// Returns the work area (`rcWork`) of the monitor currently under the cursor.
+#[cfg(windows)]
 pub(crate) fn cursor_monitor_work_area() -> Option<[i32; 4]> {
     use windows::Win32::{
         Foundation::POINT,
@@ -529,6 +537,12 @@ pub(crate) fn cursor_monitor_work_area() -> Option<[i32; 4]> {
     } else {
         None
     }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub(crate) fn cursor_monitor_work_area() -> Option<[i32; 4]> {
+    None
 }
 
 #[cfg(test)]

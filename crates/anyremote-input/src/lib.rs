@@ -13,11 +13,13 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
+mod hid;
 mod keyboard;
 mod pointer;
 mod receiver;
+pub use hid::PhysicalKey;
 pub use keyboard::RawKey;
-pub use pointer::{Button, ButtonBackend, Buttons};
+pub use pointer::{Button, ButtonBackend, Buttons, GesturePhase, ScrollDelta};
 pub use receiver::{KeyboardBackend, KeyboardReceiver, ReceiveError, ReceiveFailure};
 use std::{error, fmt};
 
@@ -63,6 +65,16 @@ impl KeyIdentity {
     /// Compare physical identity even if the keyboard layout changes the VK.
     pub fn same_physical_key(self, other: Self) -> bool {
         keyboard::key_tag(self) == keyboard::key_tag(other)
+    }
+
+    /// Construct a validated Windows [`KeyIdentity`] from a USB HID [`PhysicalKey`].
+    pub fn from_physical_key(key: PhysicalKey) -> Option<Self> {
+        key.to_win32_identity()
+    }
+
+    /// Convert this identity to a platform-neutral USB HID [`PhysicalKey`].
+    pub fn to_physical_key(self) -> Option<PhysicalKey> {
+        PhysicalKey::from_win32_identity(self)
     }
 }
 /// Validate a raw identity before forwarding or injecting it.

@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
 
 // The launcher outlives its parent process. A closed diagnostic pipe must
 // never unwind through an Explorer or User32 callback. Also tee to the rolling
@@ -27,7 +28,7 @@ mod notification_bridge;
 mod preview_bitmap;
 #[cfg(windows)]
 mod profile_commands;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod profiles;
 #[cfg(windows)]
 mod remote;
@@ -39,7 +40,7 @@ mod task_view;
 mod tray_bridge;
 #[cfg(windows)]
 mod tray_menu;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod window_layout_store;
 
 use tauri::Manager;
@@ -81,14 +82,14 @@ fn main() {
                     .ok_or("Missing main window")?;
                 shell::initialize_library(&window)?;
                 launcher::initialize(app.handle(), &window)?;
+                app.manage(std::sync::Arc::new(
+                    window_layout_store::WindowLayoutStore::new(config_dir.clone()),
+                ));
                 #[cfg(windows)]
                 {
                     app.manage(std::sync::Arc::new(task_view::TaskView::new(
                         config_dir.clone(),
                     )));
-                    app.manage(std::sync::Arc::new(
-                        window_layout_store::WindowLayoutStore::new(config_dir.clone()),
-                    ));
                     let local_server = local_server::LocalServer::new(config_dir.clone());
                     app.manage(local_server);
                     app.state::<local_server::LocalServer>()

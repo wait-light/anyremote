@@ -3,7 +3,7 @@ use anyremote_session::{WindowInfo, WindowRole};
 
 /// Resolve a popup to its independent root. Missing/cyclic ownership remains
 /// diagnostic-only until discovery supplies a confirmed relationship.
-pub(crate) fn root(windows: &[WindowInfo], window: u64) -> Option<u64> {
+pub fn root(windows: &[WindowInfo], window: u64) -> Option<u64> {
     let mut current = windows.iter().find(|w| w.window_id == window)?;
     let app = current.app_id;
     for _ in 0..windows.len() {
@@ -21,7 +21,7 @@ pub(crate) fn root(windows: &[WindowInfo], window: u64) -> Option<u64> {
 
 /// During a foreground transition the directory can briefly contain both
 /// families or neither. Only an unambiguous live family can move local focus.
-pub(crate) fn foreground_root(windows: &[WindowInfo]) -> Option<u64> {
+pub fn foreground_root(windows: &[WindowInfo]) -> Option<u64> {
     let mut family = None;
     for w in windows
         .iter()
@@ -36,7 +36,7 @@ pub(crate) fn foreground_root(windows: &[WindowInfo]) -> Option<u64> {
     family
 }
 
-pub(crate) fn rows(windows: &[WindowInfo]) -> Vec<(u64, String)> {
+pub fn rows(windows: &[WindowInfo]) -> Vec<(u64, String)> {
     let mut ordered: Vec<_> = windows
         .iter()
         .map(|window| {

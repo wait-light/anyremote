@@ -6,7 +6,7 @@ use anyremote_session::media::{VideoHeader, ViewMapping};
 
 /// Dropping the middle sample must preserve backwards motion and corners.
 /// Allow one pixel of raster rounding along a straight diagonal.
-pub(crate) fn redundant_move(start: [i32; 2], middle: [i32; 2], end: [i32; 2]) -> bool {
+pub fn redundant_move(start: [i32; 2], middle: [i32; 2], end: [i32; 2]) -> bool {
     if !(0..2).all(|axis| {
         (start[axis].min(end[axis])..=start[axis].max(end[axis])).contains(&middle[axis])
     }) {
@@ -20,7 +20,7 @@ pub(crate) fn redundant_move(start: [i32; 2], middle: [i32; 2], end: [i32; 2]) -
 /// Image-space basis of a physical DOWN. A queued move can arrive after the
 /// viewer has moved, painted a newer frame, or already dispatched button-up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PressOrigin {
+pub struct PressOrigin {
     pub screen: [i32; 2],
     /// Physical pixel in the surface that painted DOWN. Keeping this pixel
     /// preserves the sampling phase when the viewer and video sizes differ.
@@ -93,7 +93,7 @@ impl Target {
 }
 
 #[derive(Default)]
-pub(crate) struct Drag {
+pub struct Drag {
     target: Option<Target>,
     last: [i32; 2],
     buttons: Vec<Button>,

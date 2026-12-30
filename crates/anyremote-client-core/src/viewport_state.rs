@@ -9,19 +9,19 @@ use std::time::{Duration, Instant};
 const RETRY_DELAYS_MS: [u64; 6] = [50, 100, 150, 200, 300, 500];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Target {
+pub struct Target {
     pub attachment: u64,
     pub root: u64,
 }
 
-pub(crate) struct Restoration {
+pub struct Restoration {
     pub target: Target,
     pub wire: Option<u64>,
     pub failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OpenStep {
+pub enum OpenStep {
     Restore,
     Configure,
     Wait,
@@ -29,7 +29,7 @@ pub(crate) enum OpenStep {
 
 /// The shell's minimized rectangle is not an APP viewport. Wait for the
 /// source to publish an actual visible client before deriving its size.
-pub(crate) fn open_step(
+pub fn open_step(
     window: &WindowInfo,
     opening: bool,
     refocus: bool,
@@ -47,20 +47,20 @@ pub(crate) fn open_step(
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Pending {
+pub struct Pending {
     pub wire: u64,
     pub target: Target,
     pub viewport: LocalViewport,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FrameFloor {
+pub struct FrameFloor {
     pub target: Target,
     pub mapping: u64,
 }
 
 impl FrameFloor {
-    pub(crate) fn admits(self, frame: &VideoHeader) -> bool {
+    pub fn admits(self, frame: &VideoHeader) -> bool {
         self.target.attachment == frame.attachment
             && frame.mapping_id >= self.mapping
             && frame
@@ -73,7 +73,7 @@ impl FrameFloor {
 /// A retained HWND can reuse a host layout on selection. Keyboard authority
 /// is acquired separately, after checking the frame actually on that surface.
 #[derive(Clone, Copy)]
-pub(crate) struct ConfirmedLayout {
+pub struct ConfirmedLayout {
     pub floor: FrameFloor,
     pub local: LocalViewport,
     pub source_size: [u32; 2],
@@ -113,7 +113,7 @@ impl ConfirmedLayout {
 /// Control and video arrive on separate streams. Keep at most the latest
 /// decoded picture while the host's capture barrier is still unknown.
 #[derive(Clone, Copy)]
-pub(crate) enum Presentation {
+pub enum Presentation {
     Unrestricted,
     Wait,
     Awaiting(Pending),
@@ -170,7 +170,7 @@ impl Presentation {
 }
 
 #[derive(Default)]
-pub(crate) struct ViewportState {
+pub struct ViewportState {
     pub pending: Option<Pending>,
     /// An externally changed show state whose new viewport is being prepared
     /// while the previous image and local frame remain together.
@@ -186,7 +186,7 @@ pub(crate) struct ViewportState {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ModeViewport {
+pub struct ModeViewport {
     pub mode: anyremote_session::WindowMode,
     pub local: LocalViewport,
     pub native_size: Option<[u32; 2]>,

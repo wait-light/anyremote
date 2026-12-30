@@ -13,7 +13,7 @@ use std::{
 };
 
 #[derive(Clone, Copy)]
-pub(crate) enum Input {
+pub enum Input {
     PrimaryDown {
         press: u64,
         origin: crate::drag::PressOrigin,
@@ -79,7 +79,7 @@ impl BufferedMotion {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum GestureOutcome {
+pub enum GestureOutcome {
     Started,
     Forward,
     Released,
@@ -99,17 +99,17 @@ impl GestureOutcome {
     }
 }
 
-pub(crate) fn modifier(key: u16) -> bool {
+pub fn modifier(key: u16) -> bool {
     matches!(key,0x10..=0x12 | 0x5b..=0x5c | 0xa0..=0xa5)
 }
 
-pub(crate) fn drop_modifier(raw: RawKey) -> bool {
+pub fn drop_modifier(raw: RawKey) -> bool {
     !raw.system && anyremote_session::KeyIdentity::from(raw.key).is_drag_modifier()
 }
 
 /// The low word of a Win32 mouse message carries Shift, Ctrl and all five
 /// button states. Alt and the Windows keys are observed separately.
-pub(crate) fn solo_left(flags: usize, system_modifier: bool) -> bool {
+pub fn solo_left(flags: usize, system_modifier: bool) -> bool {
     flags & 0x7f == 1 && !system_modifier
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn solo_left(flags: usize, system_modifier: bool) -> bool {
 /// of a rapid double-click (especially touchpad double-tap) can flow directly on
 /// the ordered input stream without a redundant `WindowHitTest` round-trip.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RecentClientHit {
+pub struct RecentClientHit {
     attachment: u64,
     window: u64,
     layout_revision: u64,
@@ -195,7 +195,7 @@ impl RecentClientHit {
     }
 }
 
-pub(crate) struct HitTest {
+pub struct HitTest {
     pub request: u64,
     pub window: u64,
     pub point: [i32; 2],
@@ -222,7 +222,7 @@ enum Refresh {
 /// Keep subsequent physical input in order until the original UP was accepted.
 /// Stored points refer to pixels the user saw; a translated view can reuse them
 /// only when the same surface still presents the same client-relative point.
-pub(crate) struct ReleaseOrder {
+pub struct ReleaseOrder {
     phase: ReleasePhase,
     ticket: crate::gesture::Release,
     pub deadline: Instant,
@@ -433,7 +433,7 @@ impl HitTest {
     }
 }
 
-pub(crate) fn translated_scene(old: &VideoHeader, next: &VideoHeader) -> bool {
+pub fn translated_scene(old: &VideoHeader, next: &VideoHeader) -> bool {
     let (Some((id, _, before)), Some((root, _, after))) =
         (old.mapping.window(), next.mapping.window())
     else {

@@ -19,20 +19,20 @@ use std::{
 };
 mod authority;
 mod catalog;
-pub(crate) use catalog::AssetRead;
+pub use catalog::AssetRead;
 mod parallel;
-pub(crate) use parallel::ViewAction;
-pub(crate) const MAX_WINDOW_VIEWS: usize = anyremote_session::MAX_MAPPED_WINDOWS;
+pub use parallel::ViewAction;
+pub const MAX_WINDOW_VIEWS: usize = anyremote_session::MAX_MAPPED_WINDOWS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Connection {
+pub enum Connection {
     Disconnected,
     Connecting,
     Connected,
     Disconnecting,
 }
 
-pub(crate) enum Effect {
+pub enum Effect {
     ApplicationSearchResults {
         id: u64,
         connection_id: u64,
@@ -161,13 +161,13 @@ struct TextObservation {
 /// origin attachment closed (`SourceClosed`) mid-drag while the host kept the
 /// accepted press alive on a same-thread sibling window until physical UP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RetainedGestureLease {
+pub struct RetainedGestureLease {
     pub attachment: u64,
     pub press: RequestId,
     pub epoch: u64,
 }
 
-pub(crate) struct ClientCore {
+pub struct ClientCore {
     pub connection: Connection,
     pub session: Option<u64>,
     pub connection_id: Option<u64>,
@@ -375,21 +375,39 @@ impl ClientCore {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn connected_for_test(&mut self, session: u64, connection: u64) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn connected_for_test(&mut self, session: u64, connection: u64) {
         self.connection = Connection::Connected;
         self.session = Some(session);
         self.connection_id = Some(connection);
         self.desktop_ready_revision = Some(1);
         self.input_desktop = Some((1, anyremote_session::InputDesktopState::DefaultActive));
         self.authority
-            .observe(&session_tests::allowed(session, 1))
+            .observe(&WindowsSessionInfo {
+                windows_session_id: 1,
+                session_identity: "ab".repeat(32),
+                generation: session,
+                revision: 1,
+                state: anyremote_session::WindowsSessionState::RemoteAllowed,
+                reason: None,
+                cleanup: CleanupResult::Complete,
+            })
             .unwrap();
     }
 
-    #[cfg(test)]
-    pub(crate) fn last_wire_for_test(&self) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn last_wire_for_test(&self) -> u64 {
         self.wire
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_wire_for_test(&mut self, wire: u64) {
+        self.wire = wire;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_lease_for_test(&mut self, lease: LeaseState) {
+        self.lease = lease;
     }
 
     pub fn active_input_attachment(&self) -> Option<u64> {
@@ -527,7 +545,7 @@ impl ClientCore {
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
-    pub(crate) fn pending_layout_input(&self) -> bool {
+    pub fn pending_layout_input(&self) -> bool {
         self.pending
             .values()
             .any(|p| p.epoch == Some(self.input.epoch()) && p.input_kind != PendingInput::Hover)
@@ -1034,7 +1052,7 @@ impl ClientCore {
         self.submit_pointer(ids, planned, binding, now).map(Some)
     }
 
-    pub(crate) fn send_planned_pointer(
+    pub fn send_planned_pointer(
         &mut self,
         ids: Vec<u64>,
         planned: PlannedPointer,
@@ -1619,7 +1637,7 @@ impl ClientCore {
         self.select_target(id, Some(SelectionTarget::Desktop(display)), now)
     }
 
-    pub(crate) fn select_target(
+    pub fn select_target(
         &mut self,
         id: u64,
         target: Option<SelectionTarget>,
@@ -1924,7 +1942,7 @@ impl ClientCore {
         }
         Ok(())
     }
-    pub(crate) fn update_window(&mut self, window: &WindowInfo) {
+    pub fn update_window(&mut self, window: &WindowInfo) {
         if let Some(old) = self
             .windows
             .iter_mut()

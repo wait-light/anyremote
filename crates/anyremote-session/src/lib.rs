@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
+pub mod capabilities;
 pub mod clipboard_sync;
 pub mod drag_feedback;
 pub mod exchange;
@@ -13,6 +14,7 @@ pub mod state;
 pub mod transport;
 pub mod uac;
 
+pub use capabilities::{PeerCapabilities, PeerOs};
 pub use pairing::{
     AuthorizedClient, ImportedCredential, IssuedPairingCode, PAIRING_ALPN, PAIRING_BUNDLE_FORMAT,
     PairedRemote, PairingBundle, ParsedPairingUri, ServerTrust, format_pairing_uri,

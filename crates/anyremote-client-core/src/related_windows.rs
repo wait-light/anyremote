@@ -49,7 +49,7 @@ struct Watch {
 /// Physical client rectangles of one presented source, sampled before the
 /// directory can retire it. A tear-out may replace the last root entirely.
 #[derive(Clone, Copy)]
-pub(crate) struct Anchor {
+pub struct Anchor {
     pub source: [i32; 4],
     pub origin: [i32; 2],
     pub size: [u32; 2],
@@ -71,7 +71,7 @@ impl Anchor {
 }
 
 #[derive(Default)]
-pub(super) struct RelatedWindows {
+pub struct RelatedWindows {
     scope: Option<(u64, u64)>,
     workspace_displays: bool,
     workspace_origin: [i32; 2],
@@ -715,7 +715,7 @@ fn window_in_bounds(bounds: &[[i32; 4]], w: &WindowInfo) -> bool {
 /// Projects a floating overlay's position from its host display bounds onto the
 /// local monitor work area while preserving screen-edge anchoring (e.g.
 /// bottom-right SSH prompts stay bottom-right, centered unlock popups stay centered).
-pub(crate) fn project_overlay_origin(
+pub fn project_overlay_origin(
     window_rect: [i32; 4],
     host_display: [i32; 4],
     local_work: [i32; 4],

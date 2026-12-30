@@ -11,7 +11,7 @@ use anyremote_session::{
 use std::{collections::VecDeque, time::Instant};
 
 #[derive(Clone, Copy)]
-pub(crate) struct WindowPosition {
+pub struct WindowPosition {
     pub bounds: [i32; 4],
     pub frame: Option<anyremote_session::WindowFrame>,
     pub maximized: bool,
@@ -35,7 +35,7 @@ fn same_resume_target(a: ViewTarget, b: ViewTarget) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct DesktopResume {
+pub struct DesktopResume {
     session: Option<(u64, u64, String)>,
     saved: VecDeque<Saved>,
     opening: Option<Saved>,

@@ -22,7 +22,7 @@ pub enum DesktopAction {
 }
 
 impl DesktopAction {
-    pub(crate) fn is_launch(&self) -> bool {
+    pub fn is_launch(&self) -> bool {
         matches!(self, Self::Launch(_) | Self::LaunchExecutable(_))
     }
 
@@ -109,7 +109,7 @@ impl DesktopAction {
 }
 
 impl ClientCore {
-    pub(crate) fn desktop_action(
+    pub fn desktop_action(
         &mut self,
         id: u64,
         connection: u64,

@@ -6,7 +6,7 @@ use anyremote_session::media::VideoHeader;
 type Rect = [i32; 4];
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Popup {
+pub struct Popup {
     pub crop: Crop,
     /// Disjoint from the root client. Members can overlap each other.
     parts: Vec<Rect>,

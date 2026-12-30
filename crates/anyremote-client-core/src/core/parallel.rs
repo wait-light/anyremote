@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ViewAction {
+pub enum ViewAction {
     OpenWindow(u64),
     Select(u64),
     Close(u64),
@@ -15,19 +15,19 @@ pub(super) struct ViewRequest {
 }
 
 impl ClientCore {
-    pub(crate) fn releasing_view(&self) -> bool {
+    pub fn releasing_view(&self) -> bool {
         matches!(self.lease, LeaseState::Releasing { .. })
     }
-    pub(crate) fn closing_view(&self, attachment: u64) -> bool {
+    pub fn closing_view(&self, attachment: u64) -> bool {
         self.pending.values().any(|p| {
             p.view
                 .is_some_and(|v| v.action == ViewAction::Close(attachment))
         })
     }
-    pub(crate) fn view_transition(&self) -> bool {
+    pub fn view_transition(&self) -> bool {
         self.pending.values().any(|pending| pending.view.is_some())
     }
-    pub(crate) fn input_view_changing(&self) -> bool {
+    pub fn input_view_changing(&self) -> bool {
         self.pending
             .values()
             .any(|p| match p.view.map(|view| view.action) {
@@ -37,10 +37,7 @@ impl ClientCore {
             })
     }
 
-    pub(crate) fn accepts_view_frame(
-        &self,
-        header: &anyremote_session::media::VideoHeader,
-    ) -> bool {
+    pub fn accepts_view_frame(&self, header: &anyremote_session::media::VideoHeader) -> bool {
         self.remote_allowed()
             && self.retained.get(&header.attachment).is_some_and(|a| {
                 Some(a.connection_id) == self.connection_id
@@ -48,14 +45,14 @@ impl ClientCore {
             })
     }
 
-    pub(crate) fn request_view_keyframe(&mut self, attachment: u64, now: Instant) -> Result<()> {
+    pub fn request_view_keyframe(&mut self, attachment: u64, now: Instant) -> Result<()> {
         self.require_remote()?;
         ensure!(self.retained.contains_key(&attachment), "view has retired");
         self.control(0, Command::RequestKeyframe { attachment }, now)?;
         Ok(())
     }
 
-    pub(crate) fn request_view(
+    pub fn request_view(
         &mut self,
         id: u64,
         connection: u64,
@@ -66,12 +63,12 @@ impl ClientCore {
         self.submit_view(id, connection, action, now)
     }
 
-    pub(crate) fn request_native_view(&mut self, action: ViewAction, now: Instant) -> Result<()> {
+    pub fn request_native_view(&mut self, action: ViewAction, now: Instant) -> Result<()> {
         let connection = self.connection_id.context("remote connection ended")?;
         self.submit_view(0, connection, action, now)
     }
 
-    pub(crate) fn pending_native_open(&self, request_id: u64) -> Option<u64> {
+    pub fn pending_native_open(&self, request_id: u64) -> Option<u64> {
         let pending = self.pending.get(&request_id)?;
         if !pending.ids.contains(&0) {
             return None;

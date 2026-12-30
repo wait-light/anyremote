@@ -1,6 +1,6 @@
 use anyremote_session::media::{SurfaceMapping, ViewMapping};
 
-pub(crate) fn input_ready(mapping: &ViewMapping) -> bool {
+pub fn input_ready(mapping: &ViewMapping) -> bool {
     match mapping {
         ViewMapping::Desktop { .. } => true,
         ViewMapping::Window { surfaces, .. } => surfaces
@@ -11,7 +11,7 @@ pub(crate) fn input_ready(mapping: &ViewMapping) -> bool {
 
 /// Desktop views include the taskbar and nonclient pixels; APP views only admit
 /// the topmost authorized surface's enabled client area.
-pub(crate) fn in_view(point: [i32; 2], size: [u32; 2], mapping: &ViewMapping) -> bool {
+pub fn in_view(point: [i32; 2], size: [u32; 2], mapping: &ViewMapping) -> bool {
     match mapping {
         ViewMapping::Desktop { .. } => {
             (0..2).all(|axis| point[axis] >= 0 && (point[axis] as u32) < size[axis])
@@ -22,7 +22,7 @@ pub(crate) fn in_view(point: [i32; 2], size: [u32; 2], mapping: &ViewMapping) ->
 
 /// Resolve the frontmost window, including disabled windows and nonclient areas.
 /// Those areas block surfaces below them rather than allowing click-through.
-pub(crate) fn hit_surface(
+pub fn hit_surface(
     point: [i32; 2],
     size: [u32; 2],
     surfaces: &[SurfaceMapping],
@@ -49,7 +49,7 @@ fn contains(point: [i32; 2], origin: [i32; 2], rect: [i32; 4]) -> bool {
 /// Whether an image pixel belongs to the topmost surface's enabled client area.
 /// This gate is for positioning/presses; an owned button UP must not be dropped
 /// merely because its pointer moved outside this rectangle.
-pub(crate) fn in_client(point: [i32; 2], size: [u32; 2], surfaces: &[SurfaceMapping]) -> bool {
+pub fn in_client(point: [i32; 2], size: [u32; 2], surfaces: &[SurfaceMapping]) -> bool {
     hit_surface(point, size, surfaces).is_some_and(|surface| {
         surface.enabled
             && contains(

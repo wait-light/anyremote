@@ -24,7 +24,7 @@ struct OpenRetry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Target {
+pub struct Target {
     pub attachment: u64,
     pub keyboard_epoch: u64,
     pub window: u64,
@@ -36,7 +36,7 @@ impl Target {
     /// same attachment, keyboard epoch, remote HWND, and desktop/window mode.
     /// In desktop mode, non-geometric `input_revision` advances (such as window
     /// title updates while typing) must not tear down an active IME lease.
-    pub(crate) fn same_identity(self, other: Self) -> bool {
+    pub fn same_identity(self, other: Self) -> bool {
         self.attachment == other.attachment
             && self.keyboard_epoch == other.keyboard_epoch
             && self.window == other.window
@@ -46,7 +46,7 @@ impl Target {
 
 /// No foreground inference. Only an unambiguous foreground catalog entry
 /// intersecting the presented monitor can be proposed to the source.
-pub(crate) fn desktop_window<'a>(
+pub fn desktop_window<'a>(
     header: &VideoHeader,
     windows: &'a [WindowInfo],
 ) -> Option<&'a WindowInfo> {
@@ -74,7 +74,7 @@ pub(crate) fn desktop_window<'a>(
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Editor {
+pub struct Editor {
     target: Target,
     generation: u64,
     epoch: u64,
@@ -85,12 +85,12 @@ pub(crate) struct Editor {
 /// The insertion point and the visible client area of the window hosting the
 /// editor. Both rectangles must refer to the same frame and coordinate space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ImePlacement {
+pub struct ImePlacement {
     pub caret: [i32; 4],
     pub document: [i32; 4],
 }
 
-pub(crate) enum Edit {
+pub enum Edit {
     Start,
     Update(Preedit),
     Result(Vec<u16>),
@@ -105,7 +105,7 @@ enum Request {
 }
 
 #[derive(Default)]
-pub(crate) struct Ime {
+pub struct Ime {
     target: Option<Target>,
     generation: Option<u64>,
     context: Option<Context>,

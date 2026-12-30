@@ -1,6 +1,5 @@
 //! Scriptable diagnostics and physical pixel mapping for the debug client.
-pub mod commands;
-pub mod mapping;
+pub use anyremote_client_core::{commands, mapping, platform};
 
 /// Effective UI language shared across native viewer menus, dialogs, and shell
 /// integration. Defaults to the current Windows user UI language until
@@ -148,27 +147,16 @@ pub(crate) fn is_hook_held_key(vk: u16) -> bool {
         || HOOK_PENDING_UPS[usize::from(vk)].load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
-#[cfg(any(windows, test))]
-mod attachment_switch;
+#[cfg(windows)]
+pub(crate) use anyremote_client_core::{
+    attachment_switch, core, desktop_resume, drag, frame_queue, gesture, hit_test, ime, input_gate,
+    input_state, related_windows, viewport, viewport_state, window_catalog,
+};
 
 #[cfg(windows)]
 mod client;
 #[cfg(windows)]
 mod decode_worker;
-#[cfg(any(windows, test))]
-mod desktop_resume;
-#[cfg(any(windows, test))]
-mod drag;
-#[cfg(any(windows, test))]
-mod frame_queue;
-#[cfg(any(windows, test))]
-mod gesture;
-#[cfg(any(windows, test))]
-mod hit_test;
-#[cfg(any(windows, test))]
-mod ime;
-#[cfg(any(windows, test))]
-mod input_gate;
 #[cfg(windows)]
 mod microphone;
 #[cfg(windows)]
@@ -181,16 +169,10 @@ pub mod passkey;
 mod playback;
 #[cfg(windows)]
 mod presenter;
-#[cfg(any(windows, test))]
-mod related_windows;
 #[cfg(windows)]
 mod uac_view;
 #[cfg(windows)]
 mod viewer;
-#[cfg(any(windows, test))]
-mod viewport;
-#[cfg(any(windows, test))]
-mod viewport_state;
 
 #[cfg(windows)]
 pub use anyremote_windows_audio::{MicrophoneDevice, list_microphones};
@@ -213,17 +195,13 @@ pub use uac_view::{focus_live_uac_viewer_window, is_uac_viewer_window};
 #[cfg(windows)]
 pub use viewer::{mapped_window_client_point, record_tray_popup_anchor};
 
-#[cfg(any(windows, test))]
-mod core;
-#[cfg(any(windows, test))]
-mod input_state;
 #[cfg(windows)]
 mod video_view;
-#[cfg(any(windows, test))]
-mod window_catalog;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod test_support;
+#[cfg(all(test, windows))]
+mod windows_core_tests;
 
 #[cfg(windows)]
 type DiagnosticSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;

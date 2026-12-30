@@ -1,10 +1,19 @@
 //! Framing for one attachment-scoped exchange on a disposable QUIC stream.
 //! Request metadata contains no filesystem paths. Bodies follow in manifest
 //! order with a SHA-256 digest after each body, then a required stream FIN.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 pub use quinn::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::watch;
 
 pub const MAGIC: &[u8; 4] = b"ARX1";
 pub const MAX_TEXT: u64 = 1024 * 1024;
@@ -20,6 +29,97 @@ pub const CHUNK: usize = 64 * 1024;
 pub enum Direction {
     Push,
     Pull,
+}
+
+/// Platform-neutral attachment-scoped clipboard or file exchange action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExchangeAction {
+    PushClipboard,
+    PullClipboard,
+    SendFiles(Vec<PathBuf>),
+    DropFiles {
+        paths: Vec<PathBuf>,
+        client_point: Option<[i32; 2]>,
+    },
+}
+
+/// Shared by a network exchange operation and its owning attachment actor.
+///
+/// Cancellation races with publication at a single explicit point, immediately
+/// before the recipient mutates its clipboard. Already committed copies cannot
+/// be undone.
+#[derive(Clone)]
+pub struct ExchangeScope {
+    state: Arc<AtomicU8>,
+    signal: watch::Sender<bool>,
+}
+
+impl Default for ExchangeScope {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(0)),
+            signal: watch::channel(false).0,
+        }
+    }
+}
+
+impl ExchangeScope {
+    pub fn cancel(&self) {
+        if self
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.signal.send_replace(true);
+        }
+    }
+
+    /// Retires network work even when the payload's final commit was already
+    /// sent. The recipient's completed clipboard publication is irreversible.
+    pub fn revoke(&self) {
+        self.state.store(1, Ordering::Release);
+        self.signal.send_replace(true);
+    }
+
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            self.state.load(Ordering::Acquire) == 0,
+            "exchange permission expired"
+        );
+        Ok(())
+    }
+
+    pub fn begin_publication(&self) -> Result<()> {
+        self.state
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| anyhow::anyhow!("exchange cancelled before publication"))?;
+        Ok(())
+    }
+
+    pub async fn cancelled(&self) {
+        let mut signal = self.signal.subscribe();
+        let _ = signal.wait_for(|cancelled| *cancelled).await;
+    }
+
+    pub async fn run<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        struct Guard<'a>(&'a ExchangeScope);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.revoke();
+            }
+        }
+        let _guard = Guard(self);
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => anyhow::bail!("clipboard exchange cancelled"),
+            result = tokio::time::timeout(Duration::from_secs(600), operation) => {
+                result.context("clipboard exchange deadline expired")?
+            }
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

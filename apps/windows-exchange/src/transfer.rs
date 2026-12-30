@@ -5,21 +5,21 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
-    exchange::{CHUNK, Connection, Direction, Manifest, Request, Status, Stream},
+    exchange::{
+        CHUNK, Connection, Direction, ExchangeAction, ExchangeScope, Manifest, Request, Status,
+        Stream,
+    },
     read_message, write_message,
 };
 use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Semaphore, watch},
+    sync::Semaphore,
 };
 #[cfg(test)]
 #[path = "transfer_tests.rs"]
@@ -34,79 +34,8 @@ async fn progress<T, E: Into<anyhow::Error>>(
         .map_err(Into::into)
 }
 
-pub enum Action {
-    PushClipboard,
-    PullClipboard,
-    SendFiles(Vec<PathBuf>),
-    DropFiles {
-        paths: Vec<PathBuf>,
-        client_point: Option<[i32; 2]>,
-    },
-}
-
-/// Shared by the network operation and the owning attachment actor. Cancellation
-/// races with publication at a single explicit point, immediately before the
-/// recipient changes its clipboard. Already committed copies cannot be undone.
-#[derive(Clone)]
-pub struct Scope {
-    state: Arc<AtomicU8>,
-    signal: watch::Sender<bool>,
-}
-impl Default for Scope {
-    fn default() -> Self {
-        Self {
-            state: Arc::new(AtomicU8::new(0)),
-            signal: watch::channel(false).0,
-        }
-    }
-}
-impl Scope {
-    pub fn cancel(&self) {
-        if self
-            .state
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.signal.send_replace(true);
-        }
-    }
-    /// Retire network work even when the payload's final commit was already
-    /// sent. The recipient's completed clipboard publication is irreversible.
-    pub fn revoke(&self) {
-        self.state.store(1, Ordering::Release);
-        self.signal.send_replace(true);
-    }
-    pub(crate) fn check(&self) -> Result<()> {
-        ensure!(
-            self.state.load(Ordering::Acquire) == 0,
-            "exchange permission expired"
-        );
-        Ok(())
-    }
-    pub(crate) fn begin_publication(&self) -> Result<()> {
-        self.state
-            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| anyhow::anyhow!("exchange cancelled before publication"))?;
-        Ok(())
-    }
-    async fn cancelled(&self) {
-        let mut signal = self.signal.subscribe();
-        let _ = signal.wait_for(|cancelled| *cancelled).await;
-    }
-    async fn run<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
-        struct Guard<'a>(&'a Scope);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.0.revoke();
-            }
-        }
-        let _guard = Guard(self);
-        tokio::select! {biased;
-            _=self.cancelled()=>anyhow::bail!("clipboard exchange cancelled"),
-            result=tokio::time::timeout(Duration::from_secs(600),operation)=>result.context("clipboard exchange deadline expired")?,
-        }
-    }
-}
+pub use ExchangeAction as Action;
+pub use ExchangeScope as Scope;
 
 #[derive(Clone)]
 pub struct Exchange {

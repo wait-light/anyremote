@@ -5,17 +5,17 @@ use anyremote_session::{WindowInfo, media::VideoHeader};
 
 #[path = "popup_layout.rs"]
 mod popup;
-pub(crate) use popup::Popup;
+pub use popup::Popup;
 
 /// Client area in local physical pixels and its containing monitor's DPI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LocalViewport {
+pub struct LocalViewport {
     pub size: [u32; 2],
     pub dpi: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Crop {
+pub struct Crop {
     pub origin: [u32; 2],
     pub size: [u32; 2],
 }
@@ -96,7 +96,7 @@ impl Crop {
 
 /// Contain the image without changing its aspect ratio. The constraining
 /// edge remains exact, including at fractional Windows display scales.
-pub(crate) fn fit(image: [u32; 2], viewport: [u32; 2]) -> [u32; 2] {
+pub fn fit(image: [u32; 2], viewport: [u32; 2]) -> [u32; 2] {
     if image.contains(&0) || viewport.contains(&0) {
         return [0; 2];
     }
@@ -116,14 +116,14 @@ pub(crate) fn fit(image: [u32; 2], viewport: [u32; 2]) -> [u32; 2] {
     }
 }
 
-pub(crate) fn scale(size: [u32; 2], to: u32, from: u32) -> [u32; 2] {
+pub fn scale(size: [u32; 2], to: u32, from: u32) -> [u32; 2] {
     size.map(|n| {
         ((u64::from(n) * u64::from(to) + u64::from(from) / 2) / u64::from(from.max(1)))
             .clamp(1, i32::MAX as u64) as u32
     })
 }
 
-pub(crate) fn local_client_extent(window: &WindowInfo, local_dpi: u32) -> [u32; 2] {
+pub fn local_client_extent(window: &WindowInfo, local_dpi: u32) -> [u32; 2] {
     // The host measures physical pixels after Windows has scaled a legacy
     // APP. Its process-visible DPI may still be 96 on a 144-DPI monitor.
     let rect = window.geometry.client;

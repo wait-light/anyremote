@@ -18,9 +18,7 @@ const _: () = {
 /// Routes media only to locally authorized, live attachments. Control and media
 /// can race at open; a newly bound decoder explicitly requests its first IDR.
 #[derive(Clone, Default)]
-pub(crate) struct FrameRoutes(
-    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Route>>>,
-);
+pub struct FrameRoutes(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Route>>>);
 struct Route {
     target: anyremote_session::ViewTarget,
     frames: std::sync::Arc<std::sync::Mutex<FrameQueue>>,
@@ -113,6 +111,12 @@ pub struct FrameQueue {
     dropped: u64,
     notice: bool,
     recovery_revision: u64,
+}
+
+impl Default for FrameQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FrameQueue {
@@ -353,6 +357,10 @@ impl FrameQueue {
 
     pub fn len(&self) -> usize {
         self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
     }
     pub fn dropped(&self) -> u64 {
         self.dropped

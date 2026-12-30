@@ -3,7 +3,7 @@ use anyremote_session::ViewTarget;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
-pub(crate) enum SelectionTarget {
+pub enum SelectionTarget {
     Window(u64),
     Desktop(u64),
 }
@@ -35,19 +35,19 @@ impl From<ViewTarget> for SelectionTarget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Selection {
+pub struct Selection {
     pub id: u64,
     pub target: Option<SelectionTarget>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
+pub enum Step {
     Detach(u64),
     Attach(SelectionTarget),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Plan {
+pub enum Plan {
     Send(Step),
     Complete(Selection),
 }
@@ -67,7 +67,7 @@ enum Flight {
 }
 
 #[derive(Default)]
-pub(crate) struct AttachmentSwitch {
+pub struct AttachmentSwitch {
     desired: Option<Selection>,
     flight: Option<Flight>,
 }

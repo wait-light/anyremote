@@ -14,6 +14,44 @@ pub enum Button {
     /// Second extended button.
     X2,
 }
+
+/// Cross-platform scroll delta distinguishing discrete wheel detents from
+/// pixel-precise trackpad scrolling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollDelta {
+    /// Traditional mouse wheel detents / lines (e.g. Windows `WM_MOUSEWHEEL` 120-unit steps).
+    Lines {
+        /// Horizontal scroll delta in lines (positive scrolls right).
+        x: f32,
+        /// Vertical scroll delta in lines (positive scrolls up).
+        y: f32,
+    },
+    /// Pixel-precise smooth trackpad scrolling (macOS `hasPreciseScrollingDeltas` / Windows Precision Touchpad).
+    Pixels {
+        /// Horizontal scroll delta in logical pixels.
+        x: f32,
+        /// Vertical scroll delta in logical pixels.
+        y: f32,
+    },
+}
+
+/// Lifecycle phase for continuous trackpad or touch scroll gestures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GesturePhase {
+    /// Discrete event with no continuous gesture lifecycle.
+    #[default]
+    None,
+    /// Continuous gesture started.
+    Began,
+    /// Continuous gesture updated.
+    Changed,
+    /// Continuous gesture ended normally.
+    Ended,
+    /// Continuous gesture was cancelled by the OS.
+    Cancelled,
+    /// Post-release OS inertial momentum scroll phase.
+    Momentum,
+}
 impl Button {
     /// All buttons in stable physical order.
     pub const ALL: [Self; 5] = [Self::Left, Self::Right, Self::Middle, Self::X1, Self::X2];

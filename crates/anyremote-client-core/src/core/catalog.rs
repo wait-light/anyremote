@@ -2,7 +2,7 @@ use super::*;
 use anyremote_session::WindowAssetKind;
 
 #[derive(Debug)]
-pub(crate) enum AssetRead {
+pub enum AssetRead {
     Window(u64, WindowAssetKind),
     LauncherIcon(String),
 }
@@ -18,7 +18,7 @@ impl AssetRead {
         }
     }
 
-    pub(crate) fn into_command(self) -> Command {
+    pub fn into_command(self) -> Command {
         match self {
             Self::Window(window_id, kind) => Command::ReadWindowAsset { window_id, kind },
             Self::LauncherIcon(launcher_id) => Command::ReadLauncherIcon { launcher_id },

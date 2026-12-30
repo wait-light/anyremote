@@ -72,25 +72,7 @@ pub struct EmbeddedDirectory {
     pub host_build: Option<String>,
 }
 
-/// Normal-state screen rectangle and window mode persisted for a mapped window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MappedWindowPlacement {
-    pub bounds: [i32; 4],
-    pub maximized: bool,
-    pub minimized: bool,
-}
-
-/// Local presentation of an APP viewport or a remote monitor's current geometry.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WindowPresentation {
-    /// A fresh viewport or restoration is waiting for a confirmed picture.
-    Pending,
-    /// The viewer presented a frame admitted by the APP viewport or monitor geometry.
-    Ready { mapping_id: u64 },
-    /// The viewport or attachment could not provide that picture.
-    Failed(String),
-}
+pub use anyremote_client_core::platform::{MappedWindowPlacement, WindowPresentation};
 
 /// Callbacks run synchronously on the viewer thread. Return promptly, and
 /// never wait for a request or destroy the client from inside a callback.

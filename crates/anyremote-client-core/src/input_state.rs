@@ -76,7 +76,7 @@ impl Handshake {
 /// One retry of an explicit activation handshake, independent of local viewer
 /// focus. Only the original reset can create this token; the retry cannot.
 #[derive(Clone, Copy)]
-pub(crate) struct FocusRecovery(Barrier);
+pub struct FocusRecovery(Barrier);
 
 impl FocusRecovery {
     pub fn deadline(self) -> Instant {
@@ -100,7 +100,7 @@ impl FocusRecovery {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Pointer {
+pub enum Pointer {
     Move([i32; 2]),
     Button {
         point: [i32; 2],
@@ -139,34 +139,34 @@ impl Gesture {
 }
 
 #[derive(Debug)]
-pub(crate) struct PlannedPointer {
+pub struct PlannedPointer {
     command: InputCommand,
     pointer: Pointer,
 }
 
 impl PlannedPointer {
-    pub(crate) fn command(&self) -> &InputCommand {
+    pub fn command(&self) -> &InputCommand {
         &self.command
     }
 
-    pub(crate) fn into_command(self) -> InputCommand {
+    pub fn into_command(self) -> InputCommand {
         self.command
     }
 
-    pub(crate) fn pointer(&self) -> Pointer {
+    pub fn pointer(&self) -> Pointer {
         self.pointer
     }
 }
 
 #[derive(Debug)]
-pub(crate) enum PointerEffect {
+pub enum PointerEffect {
     Send(PlannedPointer),
     Key(RawKey),
     BeginClick { point: [i32; 2], button: Button },
     Release(&'static str),
 }
 
-pub(crate) struct InputState {
+pub struct InputState {
     keyboard: Keyboard,
     acknowledged_keys: Vec<anyremote_input::KeyIdentity>,
     keyboard_in_flight: bool,
@@ -939,7 +939,7 @@ impl InputState {
     }
 }
 
-pub(crate) fn same_mapping(before: &ViewMapping, after: &ViewMapping) -> bool {
+pub fn same_mapping(before: &ViewMapping, after: &ViewMapping) -> bool {
     match (before, after) {
         (
             ViewMapping::Window {

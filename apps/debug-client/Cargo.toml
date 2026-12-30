@@ -10,6 +10,7 @@ publish = false
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+anyremote-client-core = { path = "../../crates/anyremote-client-core" }
 anyremote-input = { path = "../../crates/anyremote-input" }
 anyremote-session = { path = "../../crates/anyremote-session" }
 anyremote-text = { path = "../../crates/anyremote-text" }
@@ -50,6 +51,9 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_Pointer",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+anyremote-client-core = { path = "../../crates/anyremote-client-core", features = ["test-support"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_Security", "Win32_System_StationsAndDesktops", "Win32_UI_TextServices", "Win32_System_SystemInformation"] }

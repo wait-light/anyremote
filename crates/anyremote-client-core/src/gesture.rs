@@ -18,7 +18,7 @@ const INFLIGHT_CAPACITY: usize = 4;
 
 /// The accepted native DOWN to which feedback and ordered continuation bind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Binding {
+pub struct Binding {
     pub attachment: u64,
     pub contact: u64,
     pub down: RequestId,
@@ -26,7 +26,7 @@ pub(crate) struct Binding {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Motion {
+pub struct Motion {
     pub point: [i32; 2],
     pub landing: Option<PointerGestureSample>,
     /// The visible destination independently of what an older Host accepts.
@@ -56,7 +56,7 @@ impl LandingScope {
     }
 }
 
-pub(crate) struct Gesture {
+pub struct Gesture {
     attachment: u64,
     contact: u64,
     hit: Option<RequestId>,
@@ -463,7 +463,7 @@ impl Gesture {
 
 /// Immutable inputs for the ordered terminal UP. The release state machine
 /// cannot mutate or replace the gesture which produced them.
-pub(crate) struct Release {
+pub struct Release {
     pub up: Pointer,
     pub landing: Option<PointerGestureSample>,
     pub pending: Vec<RequestId>,
