@@ -1,0 +1,22 @@
+[package]
+name = "anyremote-host-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform-neutral host orchestration traits, capture descriptors, and media scheduling for AnyRemote"
+publish = false
+
+[dependencies]
+anyremote-input = { path = "../anyremote-input" }
+anyremote-session = { path = "../anyremote-session" }
+anyremote-text = { path = "../anyremote-text" }
+bytes = "1"
+serde.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

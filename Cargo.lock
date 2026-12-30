@@ -114,6 +114,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyremote-host-core"
+version = "0.1.0"
+dependencies = [
+ "anyremote-input",
+ "anyremote-session",
+ "anyremote-text",
+ "bytes",
+ "serde",
+]
+
+[[package]]
 name = "anyremote-input"
 version = "0.1.0"
 
@@ -268,6 +279,7 @@ name = "anyremote-windows-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "anyremote-host-core",
  "anyremote-input",
  "anyremote-session",
  "anyremote-text",
