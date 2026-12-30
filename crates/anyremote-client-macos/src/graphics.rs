@@ -55,7 +55,8 @@ impl Default for MacGraphicsContext {
 }
 
 /// Decoded GPU frame handle owned by the macOS pipeline.
-/// Carries a zero-copy retained `CvPixelBuffer` when decoded by VideoToolbox.
+/// Carries a zero-copy retained `CvPixelBuffer` when decoded by VideoToolbox,
+/// plus an optional R8 alpha plane for premultiplied transparent compositing.
 #[derive(Debug)]
 pub struct MacFrame {
     pub device_id: u64,
@@ -63,6 +64,7 @@ pub struct MacFrame {
     pub sequence: u64,
     pub size: [u32; 2],
     pub has_alpha: bool,
+    pub alpha_plane: Option<Vec<u8>>,
     #[cfg(target_os = "macos")]
     pub pixel_buffer: Option<crate::videotoolbox::CvPixelBuffer>,
 }
@@ -132,12 +134,16 @@ impl VideoDecoder<MacGraphicsContext> for MacVideoDecoder {
         } else {
             None
         };
+        let alpha_plane = alpha
+            .filter(|plane| !plane.is_empty())
+            .map(|plane| plane.to_vec());
         Ok(Some(MacFrame {
             device_id: self.ctx.device_id(),
             generation: header.generation,
             sequence: header.sequence,
             size: header.size,
-            has_alpha: alpha.is_some_and(|plane| !plane.is_empty()),
+            has_alpha: alpha_plane.is_some(),
+            alpha_plane,
             #[cfg(target_os = "macos")]
             pixel_buffer,
         }))
@@ -153,6 +159,8 @@ impl VideoDecoder<MacGraphicsContext> for MacVideoDecoder {
 struct SurfaceSlot {
     busy: Arc<AtomicBool>,
     presented_frames: u64,
+    #[cfg(target_os = "macos")]
+    layer: Option<crate::metal::MetalLayerSurface>,
 }
 
 /// Multi-surface Metal presenter running exclusively on the macOS main thread (`!Send`).
@@ -171,6 +179,22 @@ impl MacVideoPresenter {
         }
     }
 
+    /// Attaches a real `CAMetalLayer` swapchain to `surface` so `present_batch`
+    /// renders zero-copy VideoToolbox `CvPixelBuffer` frames directly to Metal.
+    #[cfg(target_os = "macos")]
+    pub fn attach_metal_layer(
+        &mut self,
+        surface: MacSurfaceId,
+        layer: crate::metal::MetalLayerSurface,
+    ) {
+        let slot = self.surfaces.entry(surface).or_insert_with(|| SurfaceSlot {
+            busy: Arc::new(AtomicBool::new(false)),
+            presented_frames: 0,
+            layer: None,
+        });
+        slot.layer = Some(layer);
+    }
+
     /// Signals VBlank/drawable completion for `surface`, waking the GUI thread
     /// if a previous `present_batch` returned `Busy`.
     pub fn notify_drawable_ready(&self, surface: MacSurfaceId) {
@@ -187,6 +211,8 @@ impl MacVideoPresenter {
         let slot = self.surfaces.entry(surface).or_insert_with(|| SurfaceSlot {
             busy: Arc::new(AtomicBool::new(false)),
             presented_frames: 0,
+            #[cfg(target_os = "macos")]
+            layer: None,
         });
         slot.busy.store(busy, Ordering::Release);
     }
@@ -223,6 +249,8 @@ impl VideoPresenter<MacGraphicsContext> for MacVideoPresenter {
                 .or_insert_with(|| SurfaceSlot {
                     busy: Arc::new(AtomicBool::new(false)),
                     presented_frames: 0,
+                    #[cfg(target_os = "macos")]
+                    layer: None,
                 });
             if slot.busy.load(Ordering::Acquire) {
                 return Ok(PresentOutcome::Busy {
@@ -230,14 +258,35 @@ impl VideoPresenter<MacGraphicsContext> for MacVideoPresenter {
                 });
             }
         }
+        let mut total_draw_us = 0u128;
+        let mut total_flip_us = 0u128;
         for target in targets {
             if let Some(slot) = self.surfaces.get_mut(&target.surface) {
+                #[cfg(target_os = "macos")]
+                if let (Some(layer), Some(pb)) = (&slot.layer, &frame.pixel_buffer) {
+                    let alpha = if target.alpha_composed {
+                        frame.alpha_plane.as_deref()
+                    } else {
+                        None
+                    };
+                    match layer.present_nv12(pb, alpha, target.crop)? {
+                        PresentOutcome::Presented { draw_us, flip_us } => {
+                            total_draw_us += draw_us;
+                            total_flip_us += flip_us;
+                        }
+                        PresentOutcome::Busy { .. } => {
+                            return Ok(PresentOutcome::Busy {
+                                will_wake: self.waker.is_some(),
+                            });
+                        }
+                    }
+                }
                 slot.presented_frames += 1;
             }
         }
         Ok(PresentOutcome::Presented {
-            draw_us: 0,
-            flip_us: 0,
+            draw_us: total_draw_us,
+            flip_us: total_flip_us,
         })
     }
 

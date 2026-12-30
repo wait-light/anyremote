@@ -25,7 +25,7 @@ pub use keymap::{
     ModifierPolicy, hid_to_macos_keycode, macos_keycode_to_hid, macos_keycode_to_win32,
 };
 #[cfg(target_os = "macos")]
-pub use metal::MetalRenderer;
+pub use metal::{MetalLayerSurface, MetalRenderer};
 #[cfg(target_os = "macos")]
 pub use videotoolbox::{CvPixelBuffer, VtH264Decoder};
 pub use window::{MacEventLoopWaker, MacSurfaceId, MacWindowHost};

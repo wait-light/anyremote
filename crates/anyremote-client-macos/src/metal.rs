@@ -1,15 +1,17 @@
 //! Real macOS Metal zero-copy renderer (`MTLDevice`, `CVMetalTextureCache`,
-//! BT.709 limited-range NV12 -> BGRA8Unorm shader, and `MTLRenderPipelineState`).
+//! BT.709 limited-range NV12 -> BGRA8Unorm shaders with optional R8 premultiplied
+//! alpha compositing, and non-blocking `CAMetalLayer` swapchain presentation).
 
 #![cfg(target_os = "macos")]
 
 use crate::videotoolbox::CvPixelBuffer;
-use anyremote_client_core::platform::{PlatformError, SurfaceRectPx};
+use anyremote_client_core::platform::{PlatformError, PresentOutcome, SurfaceRectPx};
 use std::{
     ffi::{CStr, c_char, c_void},
     fmt,
     mem::transmute,
     ptr::{self, NonNull},
+    time::Instant,
 };
 
 type Id = *mut c_void;
@@ -24,15 +26,44 @@ const MTL_PIXEL_FORMAT_BGRA8_UNORM: NSUInteger = 80;
 const MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP: NSUInteger = 4;
 const MTL_LOAD_ACTION_DONT_CARE: NSUInteger = 0;
 const MTL_STORE_ACTION_STORE: NSUInteger = 1;
-#[cfg(test)]
-const MTL_TEXTURE_USAGE_RENDER_TARGET: NSUInteger = 4;
-#[cfg(test)]
 const MTL_TEXTURE_USAGE_SHADER_READ: NSUInteger = 1;
 #[cfg(test)]
+const MTL_TEXTURE_USAGE_RENDER_TARGET: NSUInteger = 4;
 const MTL_STORAGE_MODE_SHARED: NSUInteger = 0;
 
-/// BT.709 limited-range NV12 (`420v`) to BGRA8Unorm Metal Shading Language shader.
-/// Accepts normalized crop `[u0, v0, u1, v1]` in vertex buffer 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MTLOrigin {
+    x: NSUInteger,
+    y: NSUInteger,
+    z: NSUInteger,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MTLSize {
+    width: NSUInteger,
+    height: NSUInteger,
+    depth: NSUInteger,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MTLRegion {
+    origin: MTLOrigin,
+    size: MTLSize,
+}
+
+/// BT.709 limited-range NV12 (`420v`) to BGRA8Unorm Metal Shading Language shaders:
+/// - `nv12_fragment`: opaque fast path (zero alpha texture upload)
+/// - `nv12_alpha_fragment`: premultiplied alpha path combining an R8 alpha plane
 const NV12_BT709_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -61,22 +92,41 @@ vertex VertexOut nv12_vertex(uint vid [[vertex_id]], constant float4 &crop [[buf
     return out;
 }
 
+inline float3 sample_bt709_rgb(
+    float2 uv,
+    texture2d<float> tex_y,
+    texture2d<float> tex_uv
+) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float y  = (tex_y.sample(s, uv).r - (16.0 / 255.0)) * (255.0 / 219.0);
+    float2 cbcr = tex_uv.sample(s, uv).rg - float2(128.0 / 255.0);
+    float cb = cbcr.x * (255.0 / 224.0);
+    float cr = cbcr.y * (255.0 / 224.0);
+
+    float r = y + 1.5748 * cr;
+    float g = y - 0.187324 * cb - 0.468124 * cr;
+    float b = y + 1.8556 * cb;
+    return saturate(float3(r, g, b));
+}
+
 fragment float4 nv12_fragment(
     VertexOut in [[stage_in]],
     texture2d<float> tex_y [[texture(0)]],
     texture2d<float> tex_uv [[texture(1)]]
 ) {
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float y  = (tex_y.sample(s, in.uv).r - (16.0 / 255.0)) * (255.0 / 219.0);
-    float2 cbcr = tex_uv.sample(s, in.uv).rg - float2(128.0 / 255.0);
-    float cb = cbcr.x * (255.0 / 224.0);
-    float cr = cbcr.y * (255.0 / 224.0);
+    return float4(sample_bt709_rgb(in.uv, tex_y, tex_uv), 1.0);
+}
 
-    // BT.709 YCbCr -> RGB matrix
-    float r = y + 1.5748 * cr;
-    float g = y - 0.187324 * cb - 0.468124 * cr;
-    float b = y + 1.8556 * cb;
-    return float4(saturate(float3(r, g, b)), 1.0);
+fragment float4 nv12_alpha_fragment(
+    VertexOut in [[stage_in]],
+    texture2d<float> tex_y [[texture(0)]],
+    texture2d<float> tex_uv [[texture(1)]],
+    texture2d<float> tex_alpha [[texture(2)]]
+) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float3 rgb = sample_bt709_rgb(in.uv, tex_y, tex_uv);
+    float a = tex_alpha.sample(s, in.uv).r;
+    return float4(rgb * a, a);
 }
 "#;
 
@@ -95,6 +145,9 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn MTLCreateSystemDefaultDevice() -> Id;
 }
+
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -171,6 +224,15 @@ impl ObjcObject {
         NonNull::new(ptr).map(Self)
     }
 
+    unsafe fn from_retained(ptr: Id) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `ptr` is a valid Objective-C object.
+        let retained = unsafe { objc_retain(ptr) };
+        NonNull::new(retained).map(Self)
+    }
+
     fn as_ptr(&self) -> Id {
         self.0.as_ptr()
     }
@@ -241,6 +303,14 @@ unsafe fn msg_void_1_usize(obj: Id, selector: Sel, arg1: NSUInteger) {
     }
 }
 
+unsafe fn msg_void_1_bool(obj: Id, selector: Sel, arg1: bool) {
+    // SAFETY: Caller matches Objective-C method signature `void (id, SEL, BOOL)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, u8) = transmute(objc_msgSend as *const ());
+        f(obj, selector, u8::from(arg1));
+    }
+}
+
 fn nsstring(text: &str) -> Result<ObjcObject, PlatformError> {
     let bytes = text.as_bytes();
     // SAFETY: `NSString alloc` + `initWithBytes:length:encoding:` (NSUTF8StringEncoding = 4).
@@ -260,6 +330,48 @@ fn nsstring(text: &str) -> Result<ObjcObject, PlatformError> {
     unsafe { ObjcObject::from_owned(raw) }.ok_or_else(|| metal_err("failed to allocate NSString"))
 }
 
+fn build_pipeline(
+    device: &ObjcObject,
+    vert_fn: &ObjcObject,
+    frag_fn: &ObjcObject,
+) -> Result<ObjcObject, PlatformError> {
+    // SAFETY: Standard Metal pipeline descriptor creation & release.
+    let desc = unsafe {
+        let alloc = msg_0(cls(c"MTLRenderPipelineDescriptor") as Id, sel(c"alloc"));
+        ObjcObject::from_owned(msg_0(alloc, sel(c"init")))
+    }
+    .ok_or_else(|| metal_err("failed to allocate MTLRenderPipelineDescriptor"))?;
+
+    // SAFETY: Valid descriptor and shader functions.
+    unsafe {
+        msg_void_1_id(desc.as_ptr(), sel(c"setVertexFunction:"), vert_fn.as_ptr());
+        msg_void_1_id(
+            desc.as_ptr(),
+            sel(c"setFragmentFunction:"),
+            frag_fn.as_ptr(),
+        );
+        let attachments = msg_0(desc.as_ptr(), sel(c"colorAttachments"));
+        let get_idx: unsafe extern "C" fn(Id, Sel, NSUInteger) -> Id =
+            transmute(objc_msgSend as *const ());
+        let att0 = get_idx(attachments, sel(c"objectAtIndexedSubscript:"), 0);
+        msg_void_1_usize(att0, sel(c"setPixelFormat:"), MTL_PIXEL_FORMAT_BGRA8_UNORM);
+    }
+
+    let mut pipe_err: Id = ptr::null_mut();
+    // SAFETY: `newRenderPipelineStateWithDescriptor:error:` returns owned pipeline state.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+            transmute(objc_msgSend as *const ());
+        ObjcObject::from_owned(f(
+            device.as_ptr(),
+            sel(c"newRenderPipelineStateWithDescriptor:error:"),
+            desc.as_ptr(),
+            &mut pipe_err,
+        ))
+    }
+    .ok_or_else(|| metal_err("failed to create Metal render pipeline state"))
+}
+
 /// Owned `CVMetalTextureCacheRef` shared between decoder/presenter on one Metal device.
 struct MetalTextureCache(NonNull<c_void>);
 
@@ -276,12 +388,13 @@ impl Drop for MetalTextureCache {
 }
 
 /// Shared Metal GPU device, command queue, zero-copy `CVMetalTextureCache`, and
-/// compiled BT.709 NV12 -> BGRA8Unorm render pipeline state.
+/// compiled BT.709 NV12 -> BGRA8Unorm (opaque & premultiplied alpha) pipelines.
 #[derive(Clone)]
 pub struct MetalRenderer {
     device: ObjcObject,
     queue: ObjcObject,
-    pipeline: ObjcObject,
+    pipeline_opaque: ObjcObject,
+    pipeline_alpha: ObjcObject,
     cache: std::sync::Arc<MetalTextureCache>,
 }
 
@@ -295,7 +408,7 @@ impl fmt::Debug for MetalRenderer {
 
 impl MetalRenderer {
     /// Initializes the system default Metal GPU device, zero-copy texture cache,
-    /// and compiles the BT.709 NV12 -> BGRA8Unorm Metal render pipeline.
+    /// and compiles both opaque and premultiplied-alpha BT.709 NV12 render pipelines.
     pub fn new() -> Result<Self, PlatformError> {
         let _pool = AutoreleasePool::push();
 
@@ -346,7 +459,9 @@ impl MetalRenderer {
         .ok_or_else(|| metal_err("Metal shader library compilation failed"))?;
 
         let vert_name = nsstring("nv12_vertex")?;
-        let frag_name = nsstring("nv12_fragment")?;
+        let frag_opaque_name = nsstring("nv12_fragment")?;
+        let frag_alpha_name = nsstring("nv12_alpha_fragment")?;
+
         // SAFETY: `newFunctionWithName:` returns owned `id<MTLFunction>` objects.
         let vert_fn = unsafe {
             ObjcObject::from_owned(msg_1_id(
@@ -357,56 +472,32 @@ impl MetalRenderer {
         }
         .ok_or_else(|| metal_err("missing nv12_vertex shader function"))?;
         // SAFETY: `newFunctionWithName:` returns an owned `id<MTLFunction>`.
-        let frag_fn = unsafe {
+        let frag_opaque_fn = unsafe {
             ObjcObject::from_owned(msg_1_id(
                 library.as_ptr(),
                 sel(c"newFunctionWithName:"),
-                frag_name.as_ptr(),
+                frag_opaque_name.as_ptr(),
             ))
         }
         .ok_or_else(|| metal_err("missing nv12_fragment shader function"))?;
-
-        // Build `MTLRenderPipelineDescriptor` targeting `BGRA8Unorm`.
-        // SAFETY: Standard Metal pipeline descriptor creation & release.
-        let desc = unsafe {
-            let alloc = msg_0(cls(c"MTLRenderPipelineDescriptor") as Id, sel(c"alloc"));
-            ObjcObject::from_owned(msg_0(alloc, sel(c"init")))
-        }
-        .ok_or_else(|| metal_err("failed to allocate MTLRenderPipelineDescriptor"))?;
-
-        // SAFETY: Valid descriptor and shader functions.
-        unsafe {
-            msg_void_1_id(desc.as_ptr(), sel(c"setVertexFunction:"), vert_fn.as_ptr());
-            msg_void_1_id(
-                desc.as_ptr(),
-                sel(c"setFragmentFunction:"),
-                frag_fn.as_ptr(),
-            );
-            let attachments = msg_0(desc.as_ptr(), sel(c"colorAttachments"));
-            let get_idx: unsafe extern "C" fn(Id, Sel, NSUInteger) -> Id =
-                transmute(objc_msgSend as *const ());
-            let att0 = get_idx(attachments, sel(c"objectAtIndexedSubscript:"), 0);
-            msg_void_1_usize(att0, sel(c"setPixelFormat:"), MTL_PIXEL_FORMAT_BGRA8_UNORM);
-        }
-
-        let mut pipe_err: Id = ptr::null_mut();
-        // SAFETY: `newRenderPipelineStateWithDescriptor:error:` returns owned pipeline state.
-        let pipeline = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
-                transmute(objc_msgSend as *const ());
-            ObjcObject::from_owned(f(
-                device.as_ptr(),
-                sel(c"newRenderPipelineStateWithDescriptor:error:"),
-                desc.as_ptr(),
-                &mut pipe_err,
+        // SAFETY: `newFunctionWithName:` returns an owned `id<MTLFunction>`.
+        let frag_alpha_fn = unsafe {
+            ObjcObject::from_owned(msg_1_id(
+                library.as_ptr(),
+                sel(c"newFunctionWithName:"),
+                frag_alpha_name.as_ptr(),
             ))
         }
-        .ok_or_else(|| metal_err("failed to create Metal render pipeline state"))?;
+        .ok_or_else(|| metal_err("missing nv12_alpha_fragment shader function"))?;
+
+        let pipeline_opaque = build_pipeline(&device, &vert_fn, &frag_opaque_fn)?;
+        let pipeline_alpha = build_pipeline(&device, &vert_fn, &frag_alpha_fn)?;
 
         Ok(Self {
             device,
             queue,
-            pipeline,
+            pipeline_opaque,
+            pipeline_alpha,
             cache,
         })
     }
@@ -415,16 +506,89 @@ impl MetalRenderer {
         self.device.as_ptr()
     }
 
-    /// Zero-copy renders an IOSurface-backed NV12 `CvPixelBuffer` into a target
-    /// `BGRA8Unorm` `id<MTLTexture>` using `CVMetalTextureCache` and our BT.709 shader.
+    fn upload_alpha_texture(
+        &self,
+        width: usize,
+        height: usize,
+        alpha: &[u8],
+    ) -> Result<ObjcObject, PlatformError> {
+        if alpha.len() < width * height {
+            return Err(metal_err(format!(
+                "alpha plane too small ({} < {}x{})",
+                alpha.len(),
+                width,
+                height
+            )));
+        }
+        // SAFETY: Standard `MTLTextureDescriptor` + `newTextureWithDescriptor:` + `replaceRegion:...`.
+        unsafe {
+            let desc_fn: unsafe extern "C" fn(
+                Id,
+                Sel,
+                NSUInteger,
+                NSUInteger,
+                NSUInteger,
+                u8,
+            ) -> Id = transmute(objc_msgSend as *const ());
+            let desc = desc_fn(
+                cls(c"MTLTextureDescriptor") as Id,
+                sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                MTL_PIXEL_FORMAT_R8_UNORM,
+                width,
+                height,
+                0,
+            );
+            msg_void_1_usize(desc, sel(c"setUsage:"), MTL_TEXTURE_USAGE_SHADER_READ);
+            msg_void_1_usize(desc, sel(c"setStorageMode:"), MTL_STORAGE_MODE_SHARED);
+            let tex = ObjcObject::from_owned(msg_1_id(
+                self.device.as_ptr(),
+                sel(c"newTextureWithDescriptor:"),
+                desc,
+            ))
+            .ok_or_else(|| metal_err("failed to allocate R8 alpha MTLTexture"))?;
+
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            };
+            let replace: unsafe extern "C" fn(
+                Id,
+                Sel,
+                MTLRegion,
+                NSUInteger,
+                *const c_void,
+                NSUInteger,
+            ) = transmute(objc_msgSend as *const ());
+            replace(
+                tex.as_ptr(),
+                sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+                region,
+                0,
+                alpha.as_ptr().cast(),
+                width,
+            );
+            Ok(tex)
+        }
+    }
+
+    /// Zero-copy renders an IOSurface-backed NV12 `CvPixelBuffer` (plus optional
+    /// R8 alpha plane for premultiplied transparency) into a target `BGRA8Unorm`
+    /// `id<MTLTexture>`, optionally presenting `drawable` before committing.
     ///
     /// # Safety
     /// `target_texture` must be a valid `id<MTLTexture>` with `BGRA8Unorm` pixel format
-    /// and `MTLTextureUsageRenderTarget`.
-    pub unsafe fn render_nv12_to_texture(
+    /// and `MTLTextureUsageRenderTarget`. If `drawable` is non-null it must be a valid
+    /// `id<MTLDrawable>` matching `target_texture`.
+    pub unsafe fn render_nv12_to_target(
         &self,
         pixel_buffer: &CvPixelBuffer,
+        alpha: Option<&[u8]>,
         target_texture: Id,
+        drawable: Id,
         crop: SurfaceRectPx,
         wait_until_completed: bool,
     ) -> Result<(), PlatformError> {
@@ -441,7 +605,13 @@ impl MetalRenderer {
             return Err(metal_err("empty CVPixelBuffer"));
         }
 
-        // Zero-copy bind Y (plane 0, R8Unorm) and UV (plane 1, RG8Unorm) textures.
+        let alpha_tex = match alpha {
+            Some(plane) if !plane.is_empty() => {
+                Some(self.upload_alpha_texture(width, height, plane)?)
+            }
+            _ => None,
+        };
+
         let mut cv_tex_y: *mut c_void = ptr::null_mut();
         let mut cv_tex_uv: *mut c_void = ptr::null_mut();
         // SAFETY: `self.cache` and `pixel_buffer` are valid; created CVMetalTextures are released below.
@@ -489,7 +659,7 @@ impl MetalRenderer {
             )));
         }
 
-        // SAFETY: Both CVMetalTextures are non-null and kept alive until command buffer finishes.
+        // SAFETY: Both CVMetalTextures are non-null and kept alive until command buffer submission.
         let (mtl_y, mtl_uv) = unsafe {
             (
                 CVMetalTextureGetTexture(cv_tex_y),
@@ -534,11 +704,12 @@ impl MetalRenderer {
                         "renderCommandEncoderWithDescriptor returned null",
                     ))
                 } else {
-                    msg_void_1_id(
-                        encoder,
-                        sel(c"setRenderPipelineState:"),
-                        self.pipeline.as_ptr(),
-                    );
+                    let pipe = if alpha_tex.is_some() {
+                        self.pipeline_alpha.as_ptr()
+                    } else {
+                        self.pipeline_opaque.as_ptr()
+                    };
+                    msg_void_1_id(encoder, sel(c"setRenderPipelineState:"), pipe);
                     let set_vbytes: unsafe extern "C" fn(
                         Id,
                         Sel,
@@ -557,6 +728,14 @@ impl MetalRenderer {
                         transmute(objc_msgSend as *const ());
                     set_ftex(encoder, sel(c"setFragmentTexture:atIndex:"), mtl_y, 0);
                     set_ftex(encoder, sel(c"setFragmentTexture:atIndex:"), mtl_uv, 1);
+                    if let Some(ref atex) = alpha_tex {
+                        set_ftex(
+                            encoder,
+                            sel(c"setFragmentTexture:atIndex:"),
+                            atex.as_ptr(),
+                            2,
+                        );
+                    }
 
                     let draw: unsafe extern "C" fn(Id, Sel, NSUInteger, NSUInteger, NSUInteger) =
                         transmute(objc_msgSend as *const ());
@@ -568,6 +747,9 @@ impl MetalRenderer {
                         4,
                     );
                     msg_void_0(encoder, sel(c"endEncoding"));
+                    if !drawable.is_null() {
+                        msg_void_1_id(cmd_buf, sel(c"presentDrawable:"), drawable);
+                    }
                     msg_void_0(cmd_buf, sel(c"commit"));
                     if wait_until_completed {
                         msg_void_0(cmd_buf, sel(c"waitUntilCompleted"));
@@ -585,8 +767,31 @@ impl MetalRenderer {
         encode_result
     }
 
-    /// Allocates a shared offscreen `BGRA8Unorm` render-target texture (used for
-    /// headless GPU tests and thumbnail capture).
+    /// Convenience wrapper rendering to a standalone `MTLTexture` (no drawable).
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Self::render_nv12_to_target`].
+    pub unsafe fn render_nv12_to_texture(
+        &self,
+        pixel_buffer: &CvPixelBuffer,
+        alpha: Option<&[u8]>,
+        target_texture: Id,
+        crop: SurfaceRectPx,
+        wait_until_completed: bool,
+    ) -> Result<(), PlatformError> {
+        // SAFETY: Forwarded to `render_nv12_to_target` with null drawable.
+        unsafe {
+            self.render_nv12_to_target(
+                pixel_buffer,
+                alpha,
+                target_texture,
+                ptr::null_mut(),
+                crop,
+                wait_until_completed,
+            )
+        }
+    }
+
     #[cfg(test)]
     fn create_offscreen_bgra_texture(
         &self,
@@ -628,65 +833,149 @@ impl MetalRenderer {
     }
 }
 
+/// Non-blocking `CAMetalLayer` swapchain wrapper configured for triple-buffered
+/// low-latency presentation (`allowsNextDrawableTimeout = NO`) and optional
+/// per-pixel transparency (`opaque = NO`).
+pub struct MetalLayerSurface {
+    layer: ObjcObject,
+    renderer: MetalRenderer,
+}
+
+impl MetalLayerSurface {
+    /// Creates a new standalone `CAMetalLayer` bound to `renderer`'s Metal device.
+    pub fn new(
+        renderer: MetalRenderer,
+        width: u32,
+        height: u32,
+        opaque: bool,
+    ) -> Result<Self, PlatformError> {
+        let _pool = AutoreleasePool::push();
+        // SAFETY: `CAMetalLayer layer` returns an autoreleased `CAMetalLayer`; we retain it.
+        let layer = unsafe {
+            let raw = msg_0(cls(c"CAMetalLayer") as Id, sel(c"layer"));
+            ObjcObject::from_retained(raw)
+        }
+        .ok_or_else(|| metal_err("failed to allocate CAMetalLayer"))?;
+
+        let surface = Self { layer, renderer };
+        surface.configure(width, height, opaque);
+        Ok(surface)
+    }
+
+    /// Wraps an existing `CAMetalLayer` pointer (e.g. from an AppKit `NSView`'s
+    /// backing layer) and configures it for non-blocking low-latency presentation.
+    ///
+    /// # Safety
+    /// `raw_layer` must be a valid `CAMetalLayer *`.
+    pub unsafe fn from_raw_layer(
+        renderer: MetalRenderer,
+        raw_layer: Id,
+        width: u32,
+        height: u32,
+        opaque: bool,
+    ) -> Result<Self, PlatformError> {
+        // SAFETY: Caller guarantees `raw_layer` is a valid `CAMetalLayer *`.
+        let layer = unsafe { ObjcObject::from_retained(raw_layer) }
+            .ok_or_else(|| PlatformError::SurfaceLost("null CAMetalLayer".into()))?;
+        let surface = Self { layer, renderer };
+        surface.configure(width, height, opaque);
+        Ok(surface)
+    }
+
+    fn configure(&self, width: u32, height: u32, opaque: bool) {
+        // SAFETY: `self.layer` is a live `CAMetalLayer` and `self.renderer.device` is a live `MTLDevice`.
+        unsafe {
+            msg_void_1_id(
+                self.layer.as_ptr(),
+                sel(c"setDevice:"),
+                self.renderer.device_ptr(),
+            );
+            msg_void_1_usize(
+                self.layer.as_ptr(),
+                sel(c"setPixelFormat:"),
+                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+            );
+            msg_void_1_bool(self.layer.as_ptr(), sel(c"setFramebufferOnly:"), true);
+            msg_void_1_bool(self.layer.as_ptr(), sel(c"setOpaque:"), opaque);
+            msg_void_1_usize(self.layer.as_ptr(), sel(c"setMaximumDrawableCount:"), 3);
+            // Critical: never block the AppKit main thread inside `nextDrawable`.
+            msg_void_1_bool(
+                self.layer.as_ptr(),
+                sel(c"setAllowsNextDrawableTimeout:"),
+                false,
+            );
+        }
+        self.set_drawable_size(width, height);
+    }
+
+    pub fn set_drawable_size(&self, width: u32, height: u32) {
+        let size = CGSize {
+            width: f64::from(width.max(1)),
+            height: f64::from(height.max(1)),
+        };
+        // SAFETY: `setDrawableSize:` takes a `CGSize` by value on macOS ARM64/x86_64.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, CGSize) = transmute(objc_msgSend as *const ());
+            f(self.layer.as_ptr(), sel(c"setDrawableSize:"), size);
+        }
+    }
+
+    pub fn raw_layer_ptr(&self) -> Id {
+        self.layer.as_ptr()
+    }
+
+    /// Acquires the next swapchain drawable without blocking and renders `pixel_buffer`
+    /// into it. Returns `PresentOutcome::Busy` if all 3 drawables are in flight.
+    pub fn present_nv12(
+        &self,
+        pixel_buffer: &CvPixelBuffer,
+        alpha: Option<&[u8]>,
+        crop: SurfaceRectPx,
+    ) -> Result<PresentOutcome, PlatformError> {
+        let _pool = AutoreleasePool::push();
+        let start = Instant::now();
+        // SAFETY: `nextDrawable` is non-blocking because `allowsNextDrawableTimeout = NO`.
+        let drawable = unsafe { msg_0(self.layer.as_ptr(), sel(c"nextDrawable")) };
+        if drawable.is_null() {
+            return Ok(PresentOutcome::Busy { will_wake: false });
+        }
+        // SAFETY: `drawable` is a live `id<CAMetalDrawable>`.
+        let texture = unsafe { msg_0(drawable, sel(c"texture")) };
+        // SAFETY: `texture` belongs to `drawable` and uses `BGRA8Unorm`.
+        unsafe {
+            self.renderer.render_nv12_to_target(
+                pixel_buffer,
+                alpha,
+                texture,
+                drawable,
+                crop,
+                false,
+            )?;
+        }
+        let elapsed_us = start.elapsed().as_micros();
+        Ok(PresentOutcome::Presented {
+            draw_us: elapsed_us,
+            flip_us: 0,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::videotoolbox::create_test_nv12_pixel_buffer;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MTLOrigin {
-        x: NSUInteger,
-        y: NSUInteger,
-        z: NSUInteger,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MTLSize {
-        width: NSUInteger,
-        height: NSUInteger,
-        depth: NSUInteger,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MTLRegion {
-        origin: MTLOrigin,
-        size: MTLSize,
-    }
-
-    #[test]
-    fn metal_zero_copy_nv12_bt709_shader_renders_accurate_bgra_pixels_on_real_gpu() {
-        let renderer = MetalRenderer::new().expect("real Metal GPU device available on macOS");
-        let nv12 = create_test_nv12_pixel_buffer(64, 64).expect("IOSurface NV12 buffer");
-        let target = renderer
-            .create_offscreen_bgra_texture(64, 64)
-            .expect("offscreen BGRA target");
-
-        // SAFETY: `target` is a valid shared BGRA8Unorm render-target MTLTexture.
-        unsafe {
-            renderer
-                .render_nv12_to_texture(
-                    &nv12,
-                    target.as_ptr(),
-                    SurfaceRectPx::new(0, 0, 64, 64),
-                    true,
-                )
-                .expect("GPU render pass succeeded");
-        }
-
-        // Read back the rendered 64x64 BGRA texture to verify BT.709 white (Y=235, Cb=Cr=128) -> (255,255,255,255).
-        let mut pixels = vec![0u8; 64 * 64 * 4];
+    fn read_bgra_pixels(target: &ObjcObject, width: usize, height: usize) -> Vec<u8> {
+        let mut pixels = vec![0u8; width * height * 4];
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
             size: MTLSize {
-                width: 64,
-                height: 64,
+                width,
+                height,
                 depth: 1,
             },
         };
-        // SAFETY: `target` is a `MTLStorageModeShared` 64x64 BGRA8Unorm texture.
+        // SAFETY: `target` is a `MTLStorageModeShared` BGRA8Unorm texture.
         unsafe {
             let get_bytes: unsafe extern "C" fn(
                 Id,
@@ -700,18 +989,79 @@ mod tests {
                 target.as_ptr(),
                 sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
                 pixels.as_mut_ptr().cast(),
-                64 * 4,
+                width * 4,
                 region,
                 0,
             );
         }
+        pixels
+    }
 
-        // Check center pixel (32, 32): BGRA should be ~(255, 255, 255, 255).
+    #[test]
+    fn metal_zero_copy_nv12_bt709_shader_renders_opaque_and_premultiplied_alpha_on_real_gpu() {
+        let renderer = MetalRenderer::new().expect("real Metal GPU device available on macOS");
+        let nv12 = create_test_nv12_pixel_buffer(64, 64).expect("IOSurface NV12 buffer");
+        let target = renderer
+            .create_offscreen_bgra_texture(64, 64)
+            .expect("offscreen BGRA target");
+
+        // 1. Opaque path: BT.709 white (Y=235, Cb=Cr=128) -> BGRA (255, 255, 255, 255).
+        // SAFETY: `target` is a valid shared BGRA8Unorm render-target MTLTexture.
+        unsafe {
+            renderer
+                .render_nv12_to_texture(
+                    &nv12,
+                    None,
+                    target.as_ptr(),
+                    SurfaceRectPx::new(0, 0, 64, 64),
+                    true,
+                )
+                .expect("opaque GPU render pass succeeded");
+        }
+        let pixels = read_bgra_pixels(&target, 64, 64);
         let idx = (32 * 64 + 32) * 4;
         let bgra = &pixels[idx..idx + 4];
         assert!(
             bgra[0] >= 253 && bgra[1] >= 253 && bgra[2] >= 253 && bgra[3] == 255,
-            "expected BT.709 white BGRA ~(255,255,255,255), got {bgra:?}"
+            "expected BT.709 opaque white BGRA ~(255,255,255,255), got {bgra:?}"
         );
+
+        // 2. Premultiplied alpha path: R8 alpha = 128 (~0.502) -> premultiplied white ~(128, 128, 128, 128).
+        let half_alpha = vec![128u8; 64 * 64];
+        // SAFETY: `target` is a valid shared BGRA8Unorm render-target MTLTexture.
+        unsafe {
+            renderer
+                .render_nv12_to_texture(
+                    &nv12,
+                    Some(&half_alpha),
+                    target.as_ptr(),
+                    SurfaceRectPx::new(0, 0, 64, 64),
+                    true,
+                )
+                .expect("alpha GPU render pass succeeded");
+        }
+        let alpha_pixels = read_bgra_pixels(&target, 64, 64);
+        let abgra = &alpha_pixels[idx..idx + 4];
+        for (ch, &val) in abgra.iter().enumerate() {
+            assert!(
+                (125..=131).contains(&val),
+                "channel {ch} expected premultiplied ~128, got {abgra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cametal_layer_surface_configures_and_presents_nv12_frame_without_blocking() {
+        let renderer = MetalRenderer::new().expect("real Metal GPU device");
+        let layer_surface = MetalLayerSurface::new(renderer, 128, 128, false)
+            .expect("CAMetalLayer allocated and configured");
+        let nv12 = create_test_nv12_pixel_buffer(128, 128).expect("NV12 pixel buffer");
+        let outcome = layer_surface
+            .present_nv12(&nv12, None, SurfaceRectPx::new(0, 0, 128, 128))
+            .expect("non-blocking CAMetalLayer presentation succeeded");
+        assert!(matches!(
+            outcome,
+            PresentOutcome::Presented { .. } | PresentOutcome::Busy { .. }
+        ));
     }
 }

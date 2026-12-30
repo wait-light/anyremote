@@ -699,4 +699,278 @@ mod tests {
         );
         decoder.reset();
     }
+
+    #[test]
+    fn videotoolbox_hardware_h264_encode_decode_and_metal_layer_present_roundtrip() {
+        use crate::{
+            graphics::MacGraphicsPipeline, metal::MetalLayerSurface, window::MacSurfaceId,
+        };
+        use anyremote_client_core::platform::{
+            GraphicsPipeline, PresentOutcome, PresentTarget, SurfaceRectPx, VideoDecoder,
+            VideoPresenter,
+        };
+        use anyremote_session::media::{VideoCodec, VideoHeader, ViewMapping};
+        use std::time::{Duration, Instant};
+
+        type VTCompressionSessionRef = *mut c_void;
+        const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
+
+        #[link(name = "CoreMedia", kind = "framework")]
+        unsafe extern "C" {
+            fn CMSampleBufferGetFormatDescription(
+                sbuf: CMSampleBufferRef,
+            ) -> CMVideoFormatDescriptionRef;
+            fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                video_desc: CMVideoFormatDescriptionRef,
+                parameter_set_index: usize,
+                parameter_set_pointer_out: *mut *const u8,
+                parameter_set_size_out: *mut usize,
+                parameter_set_count_out: *mut usize,
+                nal_unit_header_length_out: *mut i32,
+            ) -> OSStatus;
+            fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
+            fn CMBlockBufferGetDataPointer(
+                the_buffer: CMBlockBufferRef,
+                at_offset: usize,
+                length_at_offset_out: *mut usize,
+                total_length_out: *mut usize,
+                data_pointer_out: *mut *const u8,
+            ) -> OSStatus;
+        }
+
+        #[link(name = "VideoToolbox", kind = "framework")]
+        unsafe extern "C" {
+            fn VTCompressionSessionCreate(
+                allocator: CFAllocatorRef,
+                width: i32,
+                height: i32,
+                codec_type: u32,
+                encoder_specification: CFDictionaryRef,
+                source_image_buffer_attributes: CFDictionaryRef,
+                compressed_data_allocator: CFAllocatorRef,
+                output_callback: unsafe extern "C" fn(
+                    output_callback_refcon: *mut c_void,
+                    source_frame_refcon: *mut c_void,
+                    status: OSStatus,
+                    info_flags: u32,
+                    sample_buffer: CMSampleBufferRef,
+                ),
+                output_callback_refcon: *mut c_void,
+                compression_session_out: *mut VTCompressionSessionRef,
+            ) -> OSStatus;
+            fn VTCompressionSessionEncodeFrame(
+                session: VTCompressionSessionRef,
+                image_buffer: CVPixelBufferRef,
+                presentation_timestamp: CMTime,
+                duration: CMTime,
+                frame_properties: CFDictionaryRef,
+                source_frame_refcon: *mut c_void,
+                info_flags_out: *mut u32,
+            ) -> OSStatus;
+            fn VTCompressionSessionCompleteFrames(
+                session: VTCompressionSessionRef,
+                complete_until_pts: CMTime,
+            ) -> OSStatus;
+            fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
+        }
+
+        unsafe extern "C" fn encode_cb(
+            refcon: *mut c_void,
+            _source_refcon: *mut c_void,
+            status: OSStatus,
+            _info_flags: u32,
+            sample_buffer: CMSampleBufferRef,
+        ) {
+            if status != 0 || sample_buffer.is_null() || refcon.is_null() {
+                return;
+            }
+            // SAFETY: `refcon` points to the stack-local `Mutex<Vec<u8>>` alive until
+            // `VTCompressionSessionCompleteFrames` returns.
+            let out = unsafe { &*(refcon as *const Mutex<Vec<u8>>) };
+            let mut annex_b = Vec::new();
+            // SAFETY: Extract SPS/PPS and AVCC NAL units from VideoToolbox's CMSampleBuffer.
+            unsafe {
+                let fmt = CMSampleBufferGetFormatDescription(sample_buffer);
+                for idx in 0..2 {
+                    let mut p: *const u8 = ptr::null();
+                    let mut sz: usize = 0;
+                    if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                        fmt,
+                        idx,
+                        &mut p,
+                        &mut sz,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    ) == 0
+                        && !p.is_null()
+                        && sz > 0
+                    {
+                        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                        annex_b.extend_from_slice(std::slice::from_raw_parts(p, sz));
+                    }
+                }
+                let block = CMSampleBufferGetDataBuffer(sample_buffer);
+                if !block.is_null() {
+                    let mut total: usize = 0;
+                    let mut data_ptr: *const u8 = ptr::null();
+                    if CMBlockBufferGetDataPointer(
+                        block,
+                        0,
+                        ptr::null_mut(),
+                        &mut total,
+                        &mut data_ptr,
+                    ) == 0
+                        && !data_ptr.is_null()
+                    {
+                        let bytes = std::slice::from_raw_parts(data_ptr, total);
+                        let mut off = 0usize;
+                        while off + 4 <= bytes.len() {
+                            let nal_len = u32::from_be_bytes([
+                                bytes[off],
+                                bytes[off + 1],
+                                bytes[off + 2],
+                                bytes[off + 3],
+                            ]) as usize;
+                            off += 4;
+                            if off + nal_len <= bytes.len() {
+                                annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                                annex_b.extend_from_slice(&bytes[off..off + nal_len]);
+                                off += nal_len;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !annex_b.is_empty() {
+                *out.lock().unwrap() = annex_b;
+            }
+        }
+
+        // 1. Hardware encode a real 128x64 NV12 frame into Annex-B H.264 IDR.
+        let src_nv12 = create_test_nv12_pixel_buffer(128, 64).expect("source NV12 buffer");
+        let encoded_annex_b = Mutex::new(Vec::<u8>::new());
+        let mut comp_session: VTCompressionSessionRef = ptr::null_mut();
+        // SAFETY: Standard VideoToolbox H.264 compression session lifecycle.
+        unsafe {
+            let st = VTCompressionSessionCreate(
+                ptr::null(),
+                128,
+                64,
+                K_CM_VIDEO_CODEC_TYPE_H264,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                encode_cb,
+                &encoded_annex_b as *const Mutex<Vec<u8>> as *mut c_void,
+                &mut comp_session,
+            );
+            assert_eq!(st, 0, "VTCompressionSessionCreate failed: {st}");
+            let pts = CMTime {
+                value: 0,
+                timescale: 60,
+                flags: 1,
+                epoch: 0,
+            };
+            let dur = CMTime {
+                value: 1,
+                timescale: 60,
+                flags: 1,
+                epoch: 0,
+            };
+            let est = VTCompressionSessionEncodeFrame(
+                comp_session,
+                src_nv12.as_raw(),
+                pts,
+                dur,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(est, 0, "VTCompressionSessionEncodeFrame failed: {est}");
+            let invalid_time = CMTime {
+                value: 0,
+                timescale: 0,
+                flags: 0,
+                epoch: 0,
+            };
+            let cst = VTCompressionSessionCompleteFrames(comp_session, invalid_time);
+            assert_eq!(cst, 0, "VTCompressionSessionCompleteFrames failed: {cst}");
+            VTCompressionSessionInvalidate(comp_session);
+            CFRelease(comp_session.cast());
+        }
+
+        let bitstream = encoded_annex_b.into_inner().unwrap();
+        assert!(
+            !bitstream.is_empty(),
+            "VideoToolbox must emit H.264 Annex-B bytes"
+        );
+
+        // 2. Decode through MacGraphicsPipeline (VtH264Decoder) -> zero-copy CvPixelBuffer.
+        let pipeline = MacGraphicsPipeline;
+        let ctx = pipeline.create_context().unwrap();
+        let mut decoder = pipeline.create_decoder(&ctx, VideoCodec::H264).unwrap();
+        let mut presenter = pipeline.create_presenter(&ctx).unwrap();
+
+        let header = VideoHeader {
+            attachment: 1,
+            mapping_id: 1,
+            stream_id: 1,
+            generation: 1,
+            sequence: 1,
+            codec: VideoCodec::H264,
+            frame_rate: [60, 1],
+            timestamp_100ns: 0,
+            capture_timestamp_100ns: 0,
+            duration_100ns: 166_667,
+            size: [128, 64],
+            keyframe: true,
+            mapping: ViewMapping::Desktop {
+                display_id: 1,
+                revision: 1,
+                bounds: [0, 0, 128, 64],
+                dpi: 192,
+            },
+        };
+        let half_alpha = vec![192u8; 128 * 64];
+        let decoded = decoder
+            .decode(
+                &header,
+                &bitstream,
+                Some(&half_alpha),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .expect("VideoToolbox H.264 decode succeeded")
+            .expect("decoded MacFrame returned");
+        let pb = decoded
+            .pixel_buffer
+            .as_ref()
+            .expect("real zero-copy CvPixelBuffer attached");
+        assert_eq!(pb.width(), 128);
+        assert_eq!(pb.height(), 64);
+        assert!(pb.has_io_surface());
+
+        // 3. Present the decoded frame to a real CAMetalLayer with premultiplied alpha.
+        let renderer = ctx.metal_renderer().expect("MetalRenderer active").clone();
+        let surface_id = MacSurfaceId::new(99);
+        let layer = MetalLayerSurface::new(renderer, 128, 64, false).unwrap();
+        presenter.attach_metal_layer(surface_id, layer);
+
+        let outcome = presenter
+            .present_batch(
+                &header,
+                &decoded,
+                &[PresentTarget {
+                    surface: surface_id,
+                    crop: SurfaceRectPx::new(0, 0, 128, 64),
+                    alpha_composed: true,
+                }],
+            )
+            .expect("MacVideoPresenter presented real VideoToolbox frame to CAMetalLayer");
+        assert!(matches!(
+            outcome,
+            PresentOutcome::Presented { .. } | PresentOutcome::Busy { .. }
+        ));
+    }
 }
