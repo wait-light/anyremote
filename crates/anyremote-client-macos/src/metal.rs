@@ -836,6 +836,7 @@ impl MetalRenderer {
 /// Non-blocking `CAMetalLayer` swapchain wrapper configured for triple-buffered
 /// low-latency presentation (`allowsNextDrawableTimeout = NO`) and optional
 /// per-pixel transparency (`opaque = NO`).
+#[derive(Clone)]
 pub struct MetalLayerSurface {
     layer: ObjcObject,
     renderer: MetalRenderer,
@@ -917,6 +918,19 @@ impl MetalLayerSurface {
         unsafe {
             let f: unsafe extern "C" fn(Id, Sel, CGSize) = transmute(objc_msgSend as *const ());
             f(self.layer.as_ptr(), sel(c"setDrawableSize:"), size);
+        }
+    }
+
+    pub fn set_contents_scale(&self, scale: f64) {
+        let clamped = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        // SAFETY: `setContentsScale:` takes `CGFloat` (`f64` on 64-bit macOS).
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, f64) = transmute(objc_msgSend as *const ());
+            f(self.layer.as_ptr(), sel(c"setContentsScale:"), clamped);
         }
     }
 

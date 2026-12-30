@@ -1,5 +1,7 @@
 //! macOS client platform adapter implementing [`anyremote_client_core::platform`].
 
+#[cfg(target_os = "macos")]
+pub mod appkit;
 pub mod geometry;
 pub mod graphics;
 pub mod ime;
@@ -12,6 +14,8 @@ pub mod nal;
 pub mod videotoolbox;
 pub mod window;
 
+#[cfg(target_os = "macos")]
+pub use appkit::AppKitWindow;
 pub use geometry::{
     AppKitRectPt, appkit_screen_pt_to_virtual_px, surface_px_to_appkit_view_pt,
     virtual_px_to_appkit_screen_pt,

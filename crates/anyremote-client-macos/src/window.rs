@@ -75,16 +75,23 @@ struct SurfaceRecord {
     bounds: Option<VirtualRectPx>,
     scale: DisplayScale,
     cursor: CursorShape,
+    #[cfg(target_os = "macos")]
+    native: Option<crate::appkit::AppKitWindow>,
 }
 
 /// macOS `MappedWindowHost` tracking native surface metadata, Retina scale,
 /// cursor shape, and focus state on the AppKit main thread (`!Send`).
+///
+/// Construct with [`Self::with_native_appkit`] for real `NSWindow` + `CAMetalLayer`
+/// surfaces, or [`Self::new`] for headless testing.
 pub struct MacWindowHost {
     next_id: u64,
     default_scale: DisplayScale,
     waker: Arc<MacEventLoopWaker>,
     surfaces: HashMap<MacSurfaceId, SurfaceRecord>,
     focused: Option<MacSurfaceId>,
+    #[cfg(target_os = "macos")]
+    renderer: Option<crate::metal::MetalRenderer>,
 }
 
 impl MacWindowHost {
@@ -95,7 +102,34 @@ impl MacWindowHost {
             waker: Arc::new(MacEventLoopWaker::default()),
             surfaces: HashMap::new(),
             focused: None,
+            #[cfg(target_os = "macos")]
+            renderer: None,
         }
+    }
+
+    /// Creates a native AppKit-backed window host that spawns real `NSWindow`
+    /// surfaces bound to `renderer`'s `CAMetalLayer` swapchains.
+    #[cfg(target_os = "macos")]
+    pub fn with_native_appkit(renderer: crate::metal::MetalRenderer) -> Self {
+        Self {
+            next_id: 1,
+            default_scale: DisplayScale::new(2.0),
+            waker: Arc::new(MacEventLoopWaker::default()),
+            surfaces: HashMap::new(),
+            focused: None,
+            renderer: Some(renderer),
+        }
+    }
+
+    /// Returns a cloned handle to the surface's `CAMetalLayer` swapchain when
+    /// running in native AppKit mode, ready for `MacVideoPresenter::attach_metal_layer`.
+    #[cfg(target_os = "macos")]
+    pub fn surface_metal_layer(&self, id: MacSurfaceId) -> Option<crate::metal::MetalLayerSurface> {
+        self.surfaces
+            .get(&id)?
+            .native
+            .as_ref()
+            .map(crate::appkit::AppKitWindow::metal_layer)
     }
 
     pub const fn focused_surface(&self) -> Option<MacSurfaceId> {
@@ -115,14 +149,32 @@ impl MappedWindowHost<MacSurfaceId> for MacWindowHost {
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
             PlatformError::Native("macOS surface identifier space exhausted".into())
         })?;
+        #[cfg(target_os = "macos")]
+        let native = if let Some(renderer) = &self.renderer {
+            let win = crate::appkit::AppKitWindow::new(renderer.clone(), spec)?;
+            win.set_visible(true);
+            Some(win)
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let scale = native.as_ref().map_or(
+            self.default_scale,
+            crate::appkit::AppKitWindow::backing_scale,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let scale = self.default_scale;
+
         self.surfaces.insert(
             id,
             SurfaceRecord {
                 spec: spec.clone(),
                 visible: true,
                 bounds: spec.initial_bounds,
-                scale: self.default_scale,
+                scale,
                 cursor: CursorShape::Default,
+                #[cfg(target_os = "macos")]
+                native,
             },
         );
         Ok(id)
@@ -137,6 +189,11 @@ impl MappedWindowHost<MacSurfaceId> for MacWindowHost {
             .surfaces
             .get_mut(&id)
             .ok_or_else(|| PlatformError::SurfaceLost("macOS surface not found".into()))?;
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &mut record.native {
+            native.apply_patch(patch)?;
+            record.scale = native.backing_scale();
+        }
         if let Some(title) = &patch.title {
             record.spec.title.clone_from(title);
         }
@@ -163,11 +220,14 @@ impl MappedWindowHost<MacSurfaceId> for MacWindowHost {
     }
 
     fn focus_surface(&mut self, id: MacSurfaceId) -> Result<(), PlatformError> {
-        if !self.surfaces.contains_key(&id) {
-            return Err(PlatformError::SurfaceLost(
-                "cannot focus destroyed macOS surface".into(),
-            ));
+        let record = self.surfaces.get(&id).ok_or_else(|| {
+            PlatformError::SurfaceLost("cannot focus destroyed macOS surface".into())
+        })?;
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &record.native {
+            native.focus();
         }
+        let _ = record;
         self.focused = Some(id);
         Ok(())
     }
@@ -179,20 +239,35 @@ impl MappedWindowHost<MacSurfaceId> for MacWindowHost {
     }
 
     fn surface_scale(&self, id: MacSurfaceId) -> DisplayScale {
-        self.surfaces
-            .get(&id)
-            .map_or(self.default_scale, |r| r.scale)
+        let Some(record) = self.surfaces.get(&id) else {
+            return self.default_scale;
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &record.native {
+            return native.backing_scale();
+        }
+        record.scale
     }
 
     fn surface_client_size_px(&self, id: MacSurfaceId) -> Option<[u32; 2]> {
-        let bounds = self.surfaces.get(&id)?.bounds?;
+        let record = self.surfaces.get(&id)?;
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &record.native {
+            return native.client_size_px();
+        }
+        let bounds = record.bounds?;
         let w = bounds.right.saturating_sub(bounds.left).max(0) as u32;
         let h = bounds.bottom.saturating_sub(bounds.top).max(0) as u32;
         Some([w, h])
     }
 
     fn surface_virtual_rect(&self, id: MacSurfaceId) -> Option<VirtualRectPx> {
-        self.surfaces.get(&id)?.bounds
+        let record = self.surfaces.get(&id)?;
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &record.native {
+            return Some(native.virtual_rect());
+        }
+        record.bounds
     }
 
     fn wake_handle(&self) -> Arc<dyn EventLoopWaker> {
