@@ -5,6 +5,11 @@ pub mod graphics;
 pub mod ime;
 pub mod input;
 pub mod keymap;
+#[cfg(target_os = "macos")]
+pub mod metal;
+pub mod nal;
+#[cfg(target_os = "macos")]
+pub mod videotoolbox;
 pub mod window;
 
 pub use geometry::{
@@ -19,6 +24,10 @@ pub use input::MacInputAdapter;
 pub use keymap::{
     ModifierPolicy, hid_to_macos_keycode, macos_keycode_to_hid, macos_keycode_to_win32,
 };
+#[cfg(target_os = "macos")]
+pub use metal::MetalRenderer;
+#[cfg(target_os = "macos")]
+pub use videotoolbox::{CvPixelBuffer, VtH264Decoder};
 pub use window::{MacEventLoopWaker, MacSurfaceId, MacWindowHost};
 
 use anyremote_session::{PeerCapabilities, PeerOs};

@@ -18,22 +18,33 @@ use std::{
 
 static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Shared macOS graphics device context (owns the logical Metal device &
-/// `CVMetalTextureCache` identity shared between decoder worker and GUI presenter).
+/// Shared macOS graphics device context owning the Metal device, command queue,
+/// `CVMetalTextureCache`, and compiled BT.709 NV12 shader pipeline.
 #[derive(Clone, Debug)]
 pub struct MacGraphicsContext {
     device_id: u64,
+    #[cfg(target_os = "macos")]
+    renderer: Option<crate::metal::MetalRenderer>,
 }
 
 impl MacGraphicsContext {
+    /// Creates a real Metal-backed graphics context on macOS (falling back to a
+    /// headless context on non-macOS targets for cross-platform contract tests).
     pub fn new() -> Self {
         Self {
             device_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            #[cfg(target_os = "macos")]
+            renderer: crate::metal::MetalRenderer::new().ok(),
         }
     }
 
     pub const fn device_id(&self) -> u64 {
         self.device_id
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn metal_renderer(&self) -> Option<&crate::metal::MetalRenderer> {
+        self.renderer.as_ref()
     }
 }
 
@@ -43,9 +54,8 @@ impl Default for MacGraphicsContext {
     }
 }
 
-/// Decoded GPU frame handle owned by the macOS pipeline (carries stream/device
-/// identity and dimensions; will wrap a retained `CVPixelBufferRef` once
-/// VideoToolbox decompression is wired in).
+/// Decoded GPU frame handle owned by the macOS pipeline.
+/// Carries a zero-copy retained `CvPixelBuffer` when decoded by VideoToolbox.
 #[derive(Debug)]
 pub struct MacFrame {
     pub device_id: u64,
@@ -53,6 +63,8 @@ pub struct MacFrame {
     pub sequence: u64,
     pub size: [u32; 2],
     pub has_alpha: bool,
+    #[cfg(target_os = "macos")]
+    pub pixel_buffer: Option<crate::videotoolbox::CvPixelBuffer>,
 }
 
 impl GraphicsContext for MacGraphicsContext {
@@ -60,11 +72,14 @@ impl GraphicsContext for MacGraphicsContext {
     type SurfaceId = MacSurfaceId;
 }
 
-/// macOS H.264 / HEVC decoder adapter implementing single-frame synchronous backpressure.
+/// macOS H.264 / HEVC decoder adapter backed by VideoToolbox (`VtH264Decoder`)
+/// with single-frame synchronous backpressure.
 pub struct MacVideoDecoder {
     ctx: MacGraphicsContext,
     codec: VideoCodec,
     active_generation: Option<u64>,
+    #[cfg(target_os = "macos")]
+    vt_h264: crate::videotoolbox::VtH264Decoder,
 }
 
 impl MacVideoDecoder {
@@ -73,6 +88,8 @@ impl MacVideoDecoder {
             ctx,
             codec,
             active_generation: None,
+            #[cfg(target_os = "macos")]
+            vt_h264: crate::videotoolbox::VtH264Decoder::new(),
         }
     }
 
@@ -95,6 +112,8 @@ impl VideoDecoder<MacGraphicsContext> for MacVideoDecoder {
         if header.codec != self.codec {
             self.codec = header.codec;
             self.active_generation = None;
+            #[cfg(target_os = "macos")]
+            self.vt_h264.reset();
         }
         if self.active_generation != Some(header.generation) {
             if !header.keyframe {
@@ -102,17 +121,32 @@ impl VideoDecoder<MacGraphicsContext> for MacVideoDecoder {
             }
             self.active_generation = Some(header.generation);
         }
+        #[cfg(target_os = "macos")]
+        let pixel_buffer = if self.codec == VideoCodec::H264 {
+            let parsed = crate::nal::parse_h264_annex_b(bitstream);
+            if parsed.sps.is_some() && parsed.pps.is_some() {
+                self.vt_h264.decode_annex_b(bitstream)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Some(MacFrame {
             device_id: self.ctx.device_id(),
             generation: header.generation,
             sequence: header.sequence,
             size: header.size,
             has_alpha: alpha.is_some_and(|plane| !plane.is_empty()),
+            #[cfg(target_os = "macos")]
+            pixel_buffer,
         }))
     }
 
     fn reset(&mut self) {
         self.active_generation = None;
+        #[cfg(target_os = "macos")]
+        self.vt_h264.reset();
     }
 }
 
