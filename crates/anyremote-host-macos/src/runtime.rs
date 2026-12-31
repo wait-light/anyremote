@@ -336,11 +336,11 @@ impl MacHostServer {
         // Spawn bidirectional lazy clipboard sync (`ARC1`) acceptor for this link.
         let clipboard_task = spawn_clipboard_sync_task(link.connection.clone());
 
-        // Shared map of active attachment ID -> macOS global capture origin `[x, y]`
-        // so the input task translates image-local pointer coordinates into global
-        // CoreGraphics screen points before calling `CGEventPost`.
-        let attachment_origins: Arc<Mutex<HashMap<u64, [i32; 2]>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        type AttachmentOriginMap = Arc<Mutex<HashMap<u64, ([i32; 2], f64)>>>;
+        // Shared map of active attachment ID -> `(origin_pt, input_scale)` so the
+        // input task translates image-local pixels into macOS global 1x CoreGraphics
+        // screen points (window streams are 1x points; Retina desktop streams are `dpi/96`x pixels).
+        let attachment_origins: AttachmentOriginMap = Arc::new(Mutex::new(HashMap::new()));
         let input_origins = attachment_origins.clone();
 
         // Spawn dedicated input channel handler preserving key/button ownership.
@@ -353,12 +353,12 @@ impl MacHostServer {
             let mut text_window_id = 1u64;
 
             while let Ok(req) = read_message::<_, InputRequest>(&mut input_recv).await {
-                let origin = input_origins
+                let (origin, input_scale) = input_origins
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&req.attachment)
                     .copied()
-                    .unwrap_or([0, 0]);
+                    .unwrap_or(([0, 0], 1.0));
                 if let InputCommand::Text { command, .. } = &req.command {
                     // Expose a `can_insert: true, supported: false` virtual text context so
                     // Windows activates its native IME candidate window locally and delivers
@@ -447,6 +447,7 @@ impl MacHostServer {
                     &mut text_host,
                     &mut buttons,
                     origin,
+                    input_scale,
                     &req.command,
                 );
                 let snapshot = InputSnapshot {
@@ -535,7 +536,10 @@ impl MacHostServer {
                                 for (att_id, win_info) in attachment_windows.iter_mut() {
                                     if win_info.window_id == updated.window_id {
                                         *win_info = updated.clone();
-                                        origins.insert(*att_id, updated.geometry.capture_origin);
+                                        origins.insert(
+                                            *att_id,
+                                            (updated.geometry.capture_origin, 1.0),
+                                        );
                                     }
                                 }
                             }
@@ -747,10 +751,15 @@ impl MacHostServer {
 
                     let att_id = next_attachment_id;
                     next_attachment_id += 1;
+                    let display_scale = (f64::from(disp.dpi) / 96.0).clamp(1.0, 4.0);
+                    let display_origin_pt = [
+                        (f64::from(disp.bounds[0]) / display_scale).round() as i32,
+                        (f64::from(disp.bounds[1]) / display_scale).round() as i32,
+                    ];
                     attachment_origins
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(att_id, [disp.bounds[0], disp.bounds[1]]);
+                        .insert(att_id, (display_origin_pt, display_scale));
                     let attachment = Attachment {
                         id: att_id,
                         connection_id,
@@ -825,7 +834,7 @@ impl MacHostServer {
                     attachment_origins
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(att_id, win.geometry.capture_origin);
+                        .insert(att_id, (win.geometry.capture_origin, 1.0));
                     let attachment = Attachment {
                         id: att_id,
                         connection_id,
@@ -1393,12 +1402,18 @@ fn apply_input_command(
     text_host: &mut MacRemoteTextHost,
     buttons: &mut Buttons,
     origin: [i32; 2],
+    input_scale: f64,
     cmd: &InputCommand,
 ) -> (Option<u64>, InputOutcome) {
+    let scale = if input_scale.is_finite() && input_scale > 0.0 {
+        input_scale
+    } else {
+        1.0
+    };
     let to_screen = |point: [i32; 2]| -> [f64; 2] {
         [
-            f64::from(origin[0].saturating_add(point[0])),
-            f64::from(origin[1].saturating_add(point[1])),
+            f64::from(origin[0]) + f64::from(point[0]) / scale,
+            f64::from(origin[1]) + f64::from(point[1]) / scale,
         ]
     };
     match cmd {
