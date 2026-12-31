@@ -1,0 +1,788 @@
+//! macOS local AnyRemote Server management wired to `anyremote-host-macos` (`MacHostServer`).
+//!
+//! Exposes the same Tauri command contract and JSON snapshot shape as the Windows
+//! `local_server` module so the React "Local Hosting" settings UI works seamlessly on macOS.
+
+#![cfg(target_os = "macos")]
+
+use crate::host::authorize;
+use anyremote_host_core::SessionAuthority;
+use anyremote_host_macos::{MacHostServer, MacSessionAuthority};
+use anyremote_session::{Identity, ServerTrust, format_pairing_uri, pairing::unix_now_ms};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr, UdpSocket},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+
+const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:24946";
+const SERVER_CONFIG_FILE: &str = "server-config.json";
+const SERVER_IDENTITY_FILE: &str = "server-identity.json";
+const PAIRING_TTL: Duration = Duration::from_secs(300);
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub listen_address: String,
+    #[serde(default = "default_true")]
+    pub allow_app_audio: bool,
+    #[serde(default = "default_true")]
+    pub allow_microphone: bool,
+    #[serde(default = "default_true")]
+    pub allow_clipboard_exchange: bool,
+    #[serde(default)]
+    pub allow_passkey: bool,
+    #[serde(default)]
+    pub exclusive_user: Option<String>,
+    #[serde(default)]
+    pub exclusive_domain: Option<String>,
+    #[serde(default)]
+    pub owner_sid: Option<String>,
+    #[serde(default)]
+    pub config_schema_version: u32,
+}
+
+impl ServerConfig {
+    fn default_server_name() -> String {
+        std::env::var("HOSTNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "macOS Host".to_owned())
+    }
+
+    fn effective_server_name(&self) -> String {
+        let trimmed = self.server_name.trim();
+        if trimmed.is_empty() {
+            Self::default_server_name()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    fn effective_listen_address(&self) -> &str {
+        let trimmed = self.listen_address.trim();
+        if trimmed.is_empty() {
+            DEFAULT_LISTEN_ADDRESS
+        } else {
+            trimmed
+        }
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_name: String::new(),
+            listen_address: String::new(),
+            allow_app_audio: true,
+            allow_microphone: true,
+            allow_clipboard_exchange: true,
+            allow_passkey: false,
+            exclusive_user: std::env::var("USER").ok(),
+            exclusive_domain: None,
+            owner_sid: None,
+            config_schema_version: 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfigDraft {
+    pub enabled: bool,
+    pub server_name: String,
+    pub listen_address: String,
+    #[serde(default)]
+    pub exclusive_user: Option<String>,
+    #[serde(default)]
+    pub exclusive_domain: Option<String>,
+    #[serde(default)]
+    pub auto_start_user_login: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupServiceDraft {
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub exclusive_user: Option<String>,
+    #[serde(default)]
+    pub exclusive_domain: Option<String>,
+    #[serde(default = "default_true")]
+    pub enable_rds: bool,
+    #[serde(default)]
+    pub auto_enable: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivePairingView {
+    pub code: String,
+    pub uri: String,
+    pub addresses: Vec<String>,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedClientView {
+    pub id: String,
+    pub name: String,
+    pub fingerprint: String,
+    pub paired_at_ms: u64,
+    pub last_connected_at_ms: Option<u64>,
+    pub online: bool,
+    pub remote_address: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExclusiveReadiness {
+    pub service_installed: bool,
+    pub service_running: bool,
+    pub credential_configured: bool,
+    pub rds_service_available: bool,
+    pub rds_allowed: bool,
+    pub ready: bool,
+    pub host_binary_found: bool,
+    pub tip_registered: bool,
+    pub service_update_available: bool,
+    pub service_update_reasons: Vec<String>,
+    pub installed_host_version: Option<String>,
+    pub installed_host_build: Option<String>,
+    pub bundled_app_version: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalServerSnapshot {
+    pub config: ServerConfig,
+    pub default_server_name: String,
+    pub default_listen_address: &'static str,
+    pub session_account: Option<String>,
+    pub status: &'static str,
+    pub status_detail: String,
+    pub auto_start_user_login: bool,
+    pub server_fingerprint: String,
+    pub candidate_addresses: Vec<String>,
+    pub active_client_count: usize,
+    pub active_pairing: Option<ActivePairingView>,
+    pub authorized_clients: Vec<AuthorizedClientView>,
+    pub exclusive_readiness: ExclusiveReadiness,
+}
+
+struct RunningHost {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RunningHost {
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct CachedPairing {
+    code: String,
+    expires_at_ms: u64,
+}
+
+/// Tauri-managed macOS local host server controller.
+pub(crate) struct MacLocalServer {
+    root_dir: PathBuf,
+    trust: Arc<ServerTrust>,
+    running: Mutex<Option<RunningHost>>,
+    pairing: Mutex<Option<CachedPairing>>,
+    last_error: Mutex<Option<String>>,
+    next_conn_id: Arc<AtomicU64>,
+}
+
+impl MacLocalServer {
+    pub(crate) fn new(config_dir: PathBuf) -> Self {
+        let root_dir = config_dir.join("macos-server");
+        let _ = fs::create_dir_all(&root_dir);
+        let trust = load_or_create_trust(&root_dir);
+        Self {
+            root_dir,
+            trust,
+            running: Mutex::new(None),
+            pairing: Mutex::new(None),
+            last_error: Mutex::new(None),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub(crate) fn initialize(&self, app: &AppHandle) {
+        let cfg = self.load_config();
+        if cfg.enabled
+            && let Err(err) = self.start_host(&cfg)
+        {
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+        }
+        self.emit_changed(app);
+    }
+
+    fn emit_changed(&self, app: &AppHandle) {
+        if let Ok(snap) = self.snapshot() {
+            let _ = app.emit("local-server-changed", &snap);
+        }
+    }
+
+    fn load_config(&self) -> ServerConfig {
+        let path = self.root_dir.join(SERVER_CONFIG_FILE);
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn store_config(&self, cfg: &ServerConfig) -> Result<(), String> {
+        fs::create_dir_all(&self.root_dir).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+        fs::write(self.root_dir.join(SERVER_CONFIG_FILE), json).map_err(|e| e.to_string())
+    }
+
+    fn start_host(&self, cfg: &ServerConfig) -> Result<(), String> {
+        self.stop_host();
+        let listen_addr: SocketAddr = cfg
+            .effective_listen_address()
+            .parse()
+            .map_err(|e| format!("invalid listen address: {e}"))?;
+        let trust = self.trust.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let conn_counter = self.next_conn_id.clone();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let handle = thread::Builder::new()
+            .name("anyremote-macos-host".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = ready_tx.send(Err("failed to start Tokio runtime".into()));
+                    return;
+                };
+                rt.block_on(async move {
+                    let mut host = match MacHostServer::bind(listen_addr, trust) {
+                        Ok(h) => {
+                            let _ = ready_tx.send(Ok(()));
+                            h
+                        }
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(format!("{err:#}")));
+                            return;
+                        }
+                    };
+                    while !stop_flag.load(Ordering::Acquire) {
+                        let cid = conn_counter.fetch_add(1, Ordering::Relaxed);
+                        let accept = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            host.serve_next_client(cid),
+                        )
+                        .await;
+                        if let Ok(Err(_)) = accept {
+                            break;
+                        }
+                    }
+                    host.close();
+                });
+            })
+            .map_err(|e| format!("spawn macOS host thread: {e}"))?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => {
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningHost {
+                    stop,
+                    handle: Some(handle),
+                });
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                stop.store(true, Ordering::Release);
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                Err("macOS host startup timed out".into())
+            }
+        }
+    }
+
+    fn stop_host(&self) {
+        if let Some(running) = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            running.shutdown();
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<LocalServerSnapshot, String> {
+        let config = self.load_config();
+        let is_running = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let last_err = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let authority = MacSessionAuthority::new();
+        let perms = authority.check_permissions();
+
+        let status = if last_err.is_some() {
+            "error"
+        } else if is_running {
+            "running"
+        } else {
+            "stopped"
+        };
+        let status_detail = if let Some(err) = last_err {
+            err
+        } else if is_running {
+            if perms.fully_ready() {
+                "macOS 被控服务运行中（已授权屏幕录制与辅助功能）".into()
+            } else {
+                format!(
+                    "macOS 被控服务运行中，请在系统设置中授权：{}",
+                    perms.detail.as_deref().unwrap_or_default()
+                )
+            }
+        } else {
+            "macOS 被控服务未开启".into()
+        };
+
+        let server_fingerprint = self.trust.server_fingerprint().to_owned();
+        let port = config
+            .effective_listen_address()
+            .parse::<SocketAddr>()
+            .map(|a| a.port())
+            .unwrap_or(24946);
+        let candidate_addresses = detect_candidate_addresses(port);
+
+        let now = unix_now_ms();
+        let active_pairing = {
+            let mut guard = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|p| p.expires_at_ms <= now) {
+                *guard = None;
+            }
+            guard.as_ref().map(|p| {
+                let primary_addr = candidate_addresses
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+                let uri = format_pairing_uri(
+                    &primary_addr,
+                    &server_fingerprint,
+                    &p.code,
+                    &config.effective_server_name(),
+                );
+                ActivePairingView {
+                    code: p.code.clone(),
+                    uri,
+                    addresses: candidate_addresses.clone(),
+                    expires_at_ms: p.expires_at_ms,
+                }
+            })
+        };
+
+        let authorized_clients = self
+            .trust
+            .list_clients()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| AuthorizedClientView {
+                id: c.id,
+                name: c.name,
+                fingerprint: c.fingerprint,
+                paired_at_ms: c.paired_at_ms,
+                last_connected_at_ms: c.last_connected_at_ms,
+                online: false,
+                remote_address: None,
+            })
+            .collect();
+
+        Ok(LocalServerSnapshot {
+            default_server_name: ServerConfig::default_server_name(),
+            default_listen_address: DEFAULT_LISTEN_ADDRESS,
+            session_account: config.exclusive_user.clone(),
+            status,
+            status_detail,
+            auto_start_user_login: false,
+            server_fingerprint,
+            candidate_addresses,
+            active_client_count: 0,
+            active_pairing,
+            authorized_clients,
+            exclusive_readiness: ExclusiveReadiness {
+                service_installed: true,
+                service_running: is_running,
+                credential_configured: true,
+                rds_service_available: true,
+                rds_allowed: true,
+                ready: perms.fully_ready(),
+                host_binary_found: true,
+                tip_registered: true,
+                service_update_available: false,
+                service_update_reasons: Vec::new(),
+                installed_host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                installed_host_build: Some("macos-host".to_owned()),
+                bundled_app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+            config,
+        })
+    }
+
+    pub(crate) fn save_config(
+        &self,
+        app: &AppHandle,
+        draft: ServerConfigDraft,
+    ) -> Result<LocalServerSnapshot, String> {
+        let mut cfg = self.load_config();
+        cfg.enabled = draft.enabled;
+        cfg.server_name = draft.server_name;
+        cfg.listen_address = draft.listen_address;
+        if draft.exclusive_user.is_some() {
+            cfg.exclusive_user = draft.exclusive_user;
+        }
+        if draft.exclusive_domain.is_some() {
+            cfg.exclusive_domain = draft.exclusive_domain;
+        }
+        self.store_config(&cfg)?;
+        if cfg.enabled {
+            if let Err(err) = self.start_host(&cfg) {
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            }
+        } else {
+            self.stop_host();
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        self.emit_changed(app);
+        self.snapshot()
+    }
+
+    pub(crate) fn generate_pairing_code(
+        &self,
+        app: &AppHandle,
+    ) -> Result<LocalServerSnapshot, String> {
+        let issued = self
+            .trust
+            .issue_pairing_code(PAIRING_TTL)
+            .map_err(|e| format!("{e:#}"))?;
+        *self.pairing.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedPairing {
+            code: issued.code,
+            expires_at_ms: issued.expires_at_ms,
+        });
+        self.emit_changed(app);
+        self.snapshot()
+    }
+
+    pub(crate) fn clear_pairing_code(
+        &self,
+        app: &AppHandle,
+    ) -> Result<LocalServerSnapshot, String> {
+        self.trust
+            .clear_pairing_code()
+            .map_err(|e| format!("{e:#}"))?;
+        *self.pairing.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.emit_changed(app);
+        self.snapshot()
+    }
+
+    pub(crate) fn revoke_client(
+        &self,
+        app: &AppHandle,
+        client_id: &str,
+    ) -> Result<LocalServerSnapshot, String> {
+        self.trust
+            .revoke_client(client_id)
+            .map_err(|e| format!("{e:#}"))?;
+        self.emit_changed(app);
+        self.snapshot()
+    }
+
+    pub(crate) fn disconnect_clients(
+        &self,
+        app: &AppHandle,
+    ) -> Result<LocalServerSnapshot, String> {
+        let cfg = self.load_config();
+        self.stop_host();
+        if cfg.enabled {
+            let _ = self.start_host(&cfg);
+        }
+        self.emit_changed(app);
+        self.snapshot()
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.stop_host();
+    }
+}
+
+fn load_or_create_trust(root_dir: &Path) -> Arc<ServerTrust> {
+    let id_path = root_dir.join(SERVER_IDENTITY_FILE);
+    let identity = fs::read_to_string(&id_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Identity>(&s).ok())
+        .unwrap_or_else(|| {
+            let generated = Identity::generate_server().expect("generate macOS server identity");
+            if let Ok(json) = serde_json::to_string_pretty(&generated) {
+                let _ = fs::write(&id_path, json);
+            }
+            generated
+        });
+    ServerTrust::open_directory(
+        identity,
+        ServerConfig::default_server_name(),
+        root_dir.to_path_buf(),
+    )
+    .unwrap_or_else(|_| ServerTrust::legacy_identity(Identity::generate_server().unwrap()))
+}
+
+fn detect_candidate_addresses(port: u16) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("8.8.8.8:80").is_ok()
+        && let Ok(local) = sock.local_addr()
+        && let IpAddr::V4(ip) = local.ip()
+        && !ip.is_loopback()
+    {
+        out.push(format!("{ip}:{port}"));
+    }
+    if out.is_empty() {
+        out.push(format!("127.0.0.1:{port}"));
+    }
+    out
+}
+
+#[tauri::command]
+pub(crate) async fn get_local_server_snapshot(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.snapshot()
+}
+
+#[tauri::command]
+pub(crate) async fn save_local_server_config(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+    draft: ServerConfigDraft,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.save_config(view.app_handle(), draft)
+}
+
+#[tauri::command]
+pub(crate) async fn generate_local_pairing_code(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.generate_pairing_code(view.app_handle())
+}
+
+#[tauri::command]
+pub(crate) async fn clear_local_pairing_code(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.clear_pairing_code(view.app_handle())
+}
+
+#[tauri::command]
+pub(crate) async fn export_local_pairing_bundle(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+    device_name: String,
+) -> Result<Option<PathBuf>, String> {
+    authorize(&view, None)?;
+    let cfg = server.load_config();
+    let port = cfg
+        .effective_listen_address()
+        .parse::<SocketAddr>()
+        .map(|a| a.port())
+        .unwrap_or(24946);
+    let addresses = detect_candidate_addresses(port);
+    let (_authorized, bundle) = server
+        .trust
+        .issue_pairing_bundle(&device_name, addresses)
+        .map_err(|e| format!("{e:#}"))?;
+    let out_path = server.root_dir.join("pairing-bundle.anyremote.json");
+    bundle
+        .save_atomic(&out_path)
+        .map_err(|e| format!("{e:#}"))?;
+    server.emit_changed(view.app_handle());
+    Ok(Some(out_path))
+}
+
+#[tauri::command]
+pub(crate) async fn revoke_local_authorized_client(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+    client_id: String,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.revoke_client(view.app_handle(), &client_id)
+}
+
+#[tauri::command]
+pub(crate) async fn disconnect_local_server_clients(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.disconnect_clients(view.app_handle())
+}
+
+#[tauri::command]
+pub(crate) async fn control_local_server_session(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+    action: String,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    if action == "restart" {
+        return server.disconnect_clients(view.app_handle());
+    }
+    server.snapshot()
+}
+
+#[tauri::command]
+pub(crate) async fn setup_local_server_service(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+    draft: SetupServiceDraft,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    let mut cfg = server.load_config();
+    if draft.auto_enable {
+        cfg.enabled = true;
+    }
+    server.store_config(&cfg)?;
+    if cfg.enabled {
+        let _ = server.start_host(&cfg);
+    }
+    server.emit_changed(view.app_handle());
+    server.snapshot()
+}
+
+#[tauri::command]
+pub(crate) async fn reset_local_server_service(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    let mut cfg = server.load_config();
+    cfg.enabled = false;
+    server.store_config(&cfg)?;
+    server.stop_host();
+    server.emit_changed(view.app_handle());
+    server.snapshot()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-macos-local-server-{label}-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn snapshot_and_pairing_lifecycle_work() {
+        let root = temp_root("lifecycle");
+        let server = MacLocalServer::new(root.clone());
+
+        let snap = server.snapshot().expect("initial snapshot");
+        assert_eq!(snap.status, "stopped");
+        assert!(!snap.server_fingerprint.is_empty());
+        assert!(!snap.candidate_addresses.is_empty());
+        assert!(snap.active_pairing.is_none());
+        assert!(snap.authorized_clients.is_empty());
+
+        // Persist config draft and verify reload.
+        let mut cfg = server.load_config();
+        cfg.server_name = "Test Mac Studio".to_owned();
+        cfg.listen_address = "127.0.0.1:25999".to_owned();
+        server.store_config(&cfg).expect("store config");
+        let reloaded = server.load_config();
+        assert_eq!(reloaded.server_name, "Test Mac Studio");
+        assert_eq!(reloaded.listen_address, "127.0.0.1:25999");
+
+        // Issue pairing code and verify snapshot renders URI.
+        let issued = server
+            .trust
+            .issue_pairing_code(PAIRING_TTL)
+            .expect("issue pairing code");
+        *server.pairing.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedPairing {
+            code: issued.code.clone(),
+            expires_at_ms: issued.expires_at_ms,
+        });
+        let snap_with_code = server.snapshot().expect("snapshot with code");
+        let active = snap_with_code
+            .active_pairing
+            .expect("active pairing present");
+        assert_eq!(active.code, issued.code);
+        assert!(active.uri.starts_with("anyremote://pair?"));
+
+        // Issue pairing bundle -> authorized client appears -> revoke removes it.
+        let (client, _bundle) = server
+            .trust
+            .issue_pairing_bundle("iPad Pro", vec!["127.0.0.1:25999".to_owned()])
+            .expect("issue bundle");
+        let snap_with_client = server.snapshot().expect("snapshot with client");
+        assert_eq!(snap_with_client.authorized_clients.len(), 1);
+        assert_eq!(snap_with_client.authorized_clients[0].id, client.id);
+
+        assert!(
+            server
+                .trust
+                .revoke_client(&client.id)
+                .expect("revoke client")
+        );
+        let snap_after_revoke = server.snapshot().expect("snapshot after revoke");
+        assert!(snap_after_revoke.authorized_clients.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

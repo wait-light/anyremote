@@ -22,6 +22,8 @@ mod launcher;
 #[cfg(windows)]
 mod local_server;
 #[cfg(target_os = "macos")]
+mod macos_local_server;
+#[cfg(target_os = "macos")]
 mod macos_remote;
 mod model;
 #[cfg(windows)]
@@ -89,6 +91,10 @@ fn main() {
                 ));
                 #[cfg(target_os = "macos")]
                 {
+                    let mac_local_server =
+                        macos_local_server::MacLocalServer::new(config_dir.clone());
+                    mac_local_server.initialize(app.handle());
+                    app.manage(mac_local_server);
                     let mac_remotes = macos_remote::MacRemotes::new(config_dir.clone());
                     mac_remotes.initialize(app.handle());
                     app.manage(mac_remotes);
@@ -206,6 +212,26 @@ fn main() {
                 local_server::setup_local_server_service,
                 #[cfg(windows)]
                 local_server::reset_local_server_service,
+                #[cfg(target_os = "macos")]
+                macos_local_server::get_local_server_snapshot,
+                #[cfg(target_os = "macos")]
+                macos_local_server::save_local_server_config,
+                #[cfg(target_os = "macos")]
+                macos_local_server::generate_local_pairing_code,
+                #[cfg(target_os = "macos")]
+                macos_local_server::clear_local_pairing_code,
+                #[cfg(target_os = "macos")]
+                macos_local_server::export_local_pairing_bundle,
+                #[cfg(target_os = "macos")]
+                macos_local_server::revoke_local_authorized_client,
+                #[cfg(target_os = "macos")]
+                macos_local_server::disconnect_local_server_clients,
+                #[cfg(target_os = "macos")]
+                macos_local_server::control_local_server_session,
+                #[cfg(target_os = "macos")]
+                macos_local_server::setup_local_server_service,
+                #[cfg(target_os = "macos")]
+                macos_local_server::reset_local_server_service,
             ])
             .build(tauri::generate_context!())?
             .run(|app, event| {
@@ -222,6 +248,7 @@ fn main() {
                     #[cfg(target_os = "macos")]
                     {
                         app.state::<macos_remote::MacRemotes>().shutdown();
+                        app.state::<macos_local_server::MacLocalServer>().shutdown();
                     }
                     launcher::shutdown(app);
                 }

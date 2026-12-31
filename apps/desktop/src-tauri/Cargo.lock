@@ -107,6 +107,8 @@ dependencies = [
  "anyremote-client-core",
  "anyremote-client-macos",
  "anyremote-debug-client",
+ "anyremote-host-core",
+ "anyremote-host-macos",
  "anyremote-session",
  "base64 0.22.1",
  "image",
@@ -125,6 +127,31 @@ dependencies = [
  "windows-core 0.58.0",
  "windows-core 0.62.2",
  "winvd",
+]
+
+[[package]]
+name = "anyremote-host-core"
+version = "0.1.0"
+dependencies = [
+ "anyremote-input",
+ "anyremote-session",
+ "anyremote-text",
+ "bytes",
+ "serde",
+]
+
+[[package]]
+name = "anyremote-host-macos"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-host-core",
+ "anyremote-input",
+ "anyremote-session",
+ "anyremote-text",
+ "bytes",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
