@@ -7,7 +7,10 @@ use anyremote_host_core::{
     CaptureTargetDescriptor, DesktopObserver, EncodedFramePacket, HostError, HostMediaPipeline,
     StaticRefinement,
 };
-use anyremote_session::media::{VideoCodec, VideoHeader, ViewMapping};
+use anyremote_session::{
+    Geometry,
+    media::{SurfaceMapping, VideoCodec, VideoHeader, ViewMapping},
+};
 use bytes::Bytes;
 use std::time::Instant;
 
@@ -797,22 +800,39 @@ impl HostMediaPipeline for MacHostMediaPipeline {
             ),
             CaptureTargetDescriptor::WindowFamily {
                 attachment,
+                root_window_id,
                 codec,
                 tier,
                 ..
-            } => (
-                *attachment,
-                0u32,
-                self.resolved_size,
-                ViewMapping::Desktop {
-                    display_id: 1,
-                    revision: 1,
-                    bounds: self.resolved_bounds,
-                    dpi: 192,
-                },
-                *codec,
-                *tier,
-            ),
+            } => {
+                let geom = Geometry {
+                    position_revision: self.generation.max(1),
+                    layout_revision: self.generation.max(1),
+                    input_revision: self.generation.max(1),
+                    window: self.resolved_bounds,
+                    client: self.resolved_bounds,
+                    capture_origin: [self.resolved_bounds[0], self.resolved_bounds[1]],
+                };
+                let surface = SurfaceMapping {
+                    window_id: *root_window_id,
+                    geometry: geom.clone(),
+                    enabled: true,
+                    foreground: true,
+                    capture_timestamp_100ns: (self.sequence + 1) as i64 * 166_667,
+                };
+                (
+                    *attachment,
+                    0u32,
+                    self.resolved_size,
+                    ViewMapping::Window {
+                        window_id: *root_window_id,
+                        geometry: geom,
+                        surfaces: vec![surface],
+                    },
+                    *codec,
+                    *tier,
+                )
+            }
         };
 
         let need_idr = force_keyframe || self.sequence == 0;

@@ -19,10 +19,10 @@ use anyremote_host_core::{
 };
 use anyremote_input::{Button, Buttons, KeyboardReceiver};
 use anyremote_session::{
-    Attachment, AudioSender, CleanupResult, Command, ControlRequest, ErrorCode, Failure,
-    InputCommand, InputDesktopState, InputOutcome, InputRequest, InputSnapshot, PROTOCOL_VERSION,
-    Server, ServerEvent, ServerTrust, VideoStreamSender, ViewInfo, ViewTarget, WindowsSessionInfo,
-    WindowsSessionState,
+    AppInfo, AppState, Attachment, AudioSender, CleanupResult, Command, ControlRequest, ErrorCode,
+    Failure, InputCommand, InputDesktopState, InputOutcome, InputRequest, InputSnapshot,
+    PROTOCOL_VERSION, Server, ServerEvent, ServerTrust, VideoStreamSender, ViewInfo, ViewTarget,
+    WindowsSessionInfo, WindowsSessionState,
     audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
     clipboard_sync::{self, ClientStream, ClipboardFormat, FetchReply, OfferMessage, StreamOpen},
     media::{VideoCodec, VideoFrame},
@@ -79,7 +79,6 @@ impl Drop for ActiveClientGuard {
 }
 
 struct ActiveStream {
-    attachment_id: u64,
     stop: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
@@ -276,20 +275,22 @@ impl MacHostServer {
         };
         write_message(&mut ctrl_send, &welcome).await?;
 
+        let session_status = WindowsSessionInfo {
+            windows_session_id: 1,
+            session_identity: self.server.trust().server_fingerprint().to_owned(),
+            generation: 1,
+            revision: 1,
+            state: WindowsSessionState::RemoteAllowed,
+            reason: None,
+            cleanup: CleanupResult::Complete,
+        };
+
         // Publish session authority & input-desktop readiness so `ClientCore`
         // transitions to `remote_allowed() == true` for both macOS and Windows clients.
         write_message(
             &mut ctrl_send,
             &ServerEvent::WindowsSessionChanged {
-                status: WindowsSessionInfo {
-                    windows_session_id: 1,
-                    session_identity: self.server.trust().server_fingerprint().to_owned(),
-                    generation: 1,
-                    revision: 1,
-                    state: WindowsSessionState::RemoteAllowed,
-                    reason: None,
-                    cleanup: CleanupResult::Complete,
-                },
+                status: session_status.clone(),
             },
         )
         .await?;
@@ -380,7 +381,7 @@ impl MacHostServer {
         let mut next_audio_generation = 1u64;
         let mut active_codec = VideoCodec::H264;
         let mut persistent_video = false;
-        let mut active_stream: Option<ActiveStream> = None;
+        let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
         let mut active_audio: Option<ActiveAudioStream> = None;
         let mut attachment_pids: HashMap<u64, u32> = HashMap::new();
         let mut directory_tick = tokio::time::interval(Duration::from_secs(2));
@@ -483,6 +484,73 @@ impl MacHostServer {
                     )
                     .await;
                 }
+                Command::WindowsSessionStatus => {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::WindowsSessionStatus {
+                            request_id: req.id,
+                            status: session_status.clone(),
+                        },
+                    )
+                    .await;
+                }
+                Command::ListApps => {
+                    let mut seen = std::collections::HashSet::new();
+                    let apps: Vec<AppInfo> = self
+                        .observer
+                        .snapshot_windows()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|w| {
+                            if seen.insert(w.info.app_id) {
+                                Some(AppInfo {
+                                    app_id: w.info.app_id,
+                                    launcher_id: Some(format!("macos-pid-{}", w.info.process_id)),
+                                    label: w
+                                        .info
+                                        .app_name
+                                        .clone()
+                                        .unwrap_or_else(|| w.info.title.clone()),
+                                    process_id: Some(w.info.process_id),
+                                    state: AppState::Running,
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Apps {
+                            request_id: req.id,
+                            apps,
+                        },
+                    )
+                    .await;
+                }
+                Command::ListLaunchers => {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Launchers {
+                            request_id: req.id,
+                            launchers: Vec::new(),
+                            launcher_icons: false,
+                            app_search: false,
+                            launch_by_path: false,
+                        },
+                    )
+                    .await;
+                }
+                Command::SelectView { attachment } => {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::ViewSelected {
+                            request_id: req.id,
+                            attachment,
+                        },
+                    )
+                    .await;
+                }
                 Command::ListDisplays => {
                     let displays: Vec<_> = self
                         .observer
@@ -518,9 +586,6 @@ impl MacHostServer {
                     .await;
                 }
                 Command::AttachDesktop { display_id } => {
-                    if let Some(old) = active_stream.take() {
-                        old.shutdown();
-                    }
                     let displays = self.observer.snapshot_displays().unwrap_or_default();
                     let Some(disp) = displays
                         .into_iter()
@@ -568,18 +633,18 @@ impl MacHostServer {
                         },
                     )
                     .await;
-                    active_stream = Some(spawn_stream_task(
+                    active_streams.insert(
                         att_id,
-                        target,
-                        media_sender.clone(),
-                        link.connection.clone(),
-                        persistent_video,
-                    ));
+                        spawn_stream_task(
+                            att_id,
+                            target,
+                            media_sender.clone(),
+                            link.connection.clone(),
+                            persistent_video,
+                        ),
+                    );
                 }
                 Command::Attach { window_id } => {
-                    if let Some(old) = active_stream.take() {
-                        old.shutdown();
-                    }
                     let windows = self.observer.snapshot_windows().unwrap_or_default();
                     let Some(win) = windows
                         .into_iter()
@@ -633,29 +698,27 @@ impl MacHostServer {
                         },
                     )
                     .await;
-                    active_stream = Some(spawn_stream_task(
+                    active_streams.insert(
                         att_id,
-                        target,
-                        media_sender.clone(),
-                        link.connection.clone(),
-                        persistent_video,
-                    ));
+                        spawn_stream_task(
+                            att_id,
+                            target,
+                            media_sender.clone(),
+                            link.connection.clone(),
+                            persistent_video,
+                        ),
+                    );
                 }
                 Command::RequestKeyframe { attachment } => {
-                    if let Some(stream) = &active_stream
-                        && stream.attachment_id == attachment
-                    {
+                    if let Some(stream) = active_streams.get(&attachment) {
                         stream.force_keyframe.store(true, Ordering::Release);
                     }
                 }
                 Command::Detach { attachment } => {
-                    if let Some(stream) = active_stream.take() {
-                        if stream.attachment_id == attachment {
-                            stream.shutdown();
-                        } else {
-                            active_stream = Some(stream);
-                        }
+                    if let Some(stream) = active_streams.remove(&attachment) {
+                        stream.shutdown();
                     }
+                    attachment_pids.remove(&attachment);
                     let _ = write_message(
                         &mut ctrl_send,
                         &ServerEvent::Detached {
@@ -736,14 +799,27 @@ impl MacHostServer {
                     )
                     .await;
                 }
-                _ => {}
+                _ => {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Error {
+                            request_id: req.id,
+                            attachment: None,
+                            error: Failure {
+                                code: ErrorCode::Unavailable,
+                                message: "command not supported by macOS host".into(),
+                            },
+                        },
+                    )
+                    .await;
+                }
             }
         }
 
         if let Some(audio) = active_audio.take() {
             audio.shutdown();
         }
-        if let Some(stream) = active_stream.take() {
+        for (_, stream) in active_streams.drain() {
             stream.shutdown();
         }
         clipboard_task.abort();
@@ -982,7 +1058,6 @@ fn spawn_stream_task(
     });
 
     ActiveStream {
-        attachment_id,
         stop,
         force_keyframe,
         task,

@@ -260,13 +260,41 @@ mod native {
                 let Some(rect) = dict_rect(dict, c"kCGWindowBounds") else {
                     continue;
                 };
-                if rect.size.width < 16.0 || rect.size.height < 16.0 {
+                if rect.size.width < 80.0 || rect.size.height < 60.0 {
+                    continue;
+                }
+                if pid <= 0 || pid == std::process::id() as i64 {
                     continue;
                 }
                 let owner = dict_string(dict, c"kCGWindowOwnerName").unwrap_or_default();
+                if owner.is_empty()
+                    || matches!(
+                        owner.as_str(),
+                        "Window Server"
+                            | "Dock"
+                            | "Control Center"
+                            | "Notification Center"
+                            | "Wallpaper"
+                            | "Spotlight"
+                            | "SystemUIServer"
+                            | "TextInputMenuAgent"
+                            | "CoreServicesUIAgent"
+                            | "loginwindow"
+                            | "AutoFill"
+                            | "OSDUIHelper"
+                            | "screencaptureui"
+                            | "UniversalControl"
+                            | "AnyRemote"
+                    )
+                {
+                    continue;
+                }
                 let title = dict_string(dict, c"kCGWindowName")
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| owner.clone());
+                if out.len() >= 32 {
+                    break;
+                }
 
                 let left = rect.origin.x.round() as i32;
                 let top = rect.origin.y.round() as i32;
