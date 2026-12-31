@@ -656,11 +656,14 @@ pub struct MacHostMediaPipeline {
     resolved_bounds: [i32; 4],
     generation: u64,
     sequence: u64,
+    mapping_id: u64,
     refinement: StaticRefinement,
     #[cfg(target_os = "macos")]
     encoder: Option<vt_encoder::VtHardwareEncoder>,
     #[cfg(target_os = "macos")]
     sck_stream: Option<crate::sck::SckCaptureStream>,
+    #[cfg(target_os = "macos")]
+    last_sck_frame: Option<crate::sck::RetainedPixelBuffer>,
 }
 
 impl MacHostMediaPipeline {
@@ -728,6 +731,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         #[cfg(target_os = "macos")]
         {
             self.sck_stream = None;
+            self.last_sck_frame = None;
             self.encoder = Some(vt_encoder::VtHardwareEncoder::new(width, height, codec)?);
             let sck_target = match target {
                 CaptureTargetDescriptor::Display { display_id, .. } => {
@@ -761,8 +765,10 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         let Some(target) = self.target.clone() else {
             return Err(HostError::SourceClosed);
         };
-        // Periodically check for window resize on `WindowFamily` targets and reconfigure
-        // the encoder + ScreenCaptureKit stream when bounds change.
+        // Periodically check for window resize/move on `WindowFamily` targets.
+        // Only tear down and reconfigure ScreenCaptureKit + VideoToolbox when
+        // the window's dimensions actually changed; a pure position move only
+        // updates `resolved_bounds` in place so capture never stalls or flashes black.
         if let CaptureTargetDescriptor::WindowFamily { root_window_id, .. } = &target
             && self.sequence > 0
             && self.sequence.is_multiple_of(30)
@@ -775,7 +781,18 @@ impl HostMediaPipeline for MacHostMediaPipeline {
             && bounds[3] > bounds[1]
             && bounds != self.resolved_bounds
         {
-            self.configure_target(&target)?;
+            let new_w = (((bounds[2].saturating_sub(bounds[0]).max(16)) as u32) & !1).max(16);
+            let new_h = (((bounds[3].saturating_sub(bounds[1]).max(16)) as u32) & !1).max(16);
+            if [new_w, new_h] != self.resolved_size {
+                self.configure_target(&target)?;
+            } else {
+                self.resolved_bounds = [
+                    bounds[0],
+                    bounds[1],
+                    bounds[0] + new_w as i32,
+                    bounds[1] + new_h as i32,
+                ];
+            }
         }
         let target = self.target.as_ref().expect("target present");
         let (attachment, capture_display_id, size, mapping, codec, tier) = match target {
@@ -853,21 +870,37 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                     deadline
                 };
                 if let Some(pb) = sck.wait_next_frame(wait_until) {
+                    let pts = pb.pts_100ns();
                     // SAFETY: `pb` is a valid retained `CVPixelBufferRef` from `SCStream`.
-                    let Some((bytes, kf)) =
-                        (unsafe { encoder.encode_pixel_buffer(pb.as_ptr(), need_idr)? })
-                    else {
+                    let encoded_opt =
+                        unsafe { encoder.encode_pixel_buffer(pb.as_ptr(), need_idr)? };
+                    // Retain the latest live IOSurface frame so future keyframe requests
+                    // (e.g. when the client moves/resizes the mapped window while the macOS
+                    // window is static) re-encode real pixels instead of a blank fallback frame.
+                    self.last_sck_frame = Some(pb);
+                    let Some((bytes, kf)) = encoded_opt else {
                         return Ok(None);
                     };
-                    (bytes, kf, Some(pb.pts_100ns()))
+                    (bytes, kf, Some(pts))
                 } else if need_idr {
-                    // Desktop was completely static on initial attach; send one immediate IDR.
-                    let Some((bytes, kf)) =
-                        encoder.encode_display_frame(capture_display_id, true)?
-                    else {
-                        return Ok(None);
-                    };
-                    (bytes, kf, None)
+                    if let Some(last_pb) = self.last_sck_frame.as_ref() {
+                        // SAFETY: `last_pb` is a valid retained `CVPixelBufferRef` matching the
+                        // current encoder dimensions.
+                        let Some((bytes, kf)) =
+                            (unsafe { encoder.encode_pixel_buffer(last_pb.as_ptr(), true)? })
+                        else {
+                            return Ok(None);
+                        };
+                        (bytes, kf, Some(last_pb.pts_100ns()))
+                    } else {
+                        // Desktop/window was completely static before the first SCK frame arrived.
+                        let Some((bytes, kf)) =
+                            encoder.encode_display_frame(capture_display_id, true)?
+                        else {
+                            return Ok(None);
+                        };
+                        (bytes, kf, None)
+                    }
                 } else {
                     return Ok(None);
                 }
@@ -887,6 +920,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         };
 
         self.sequence += 1;
+        self.mapping_id += 1;
         let now = Instant::now();
         self.refinement
             .on_settle_completed(tier, encoded.len(), now);
@@ -895,7 +929,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         Ok(Some(EncodedFramePacket {
             header: VideoHeader {
                 attachment,
-                mapping_id: self.sequence,
+                mapping_id: self.mapping_id,
                 stream_id: attachment,
                 generation: self.generation,
                 sequence: self.sequence,
