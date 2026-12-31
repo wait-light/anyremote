@@ -345,20 +345,12 @@ impl MacHostServer {
 
         // Spawn dedicated input channel handler preserving key/button ownership.
         let input_task = tokio::spawn(async move {
-            use std::io::Write as _;
-            let mut diag_log = std::fs::File::create("/tmp/anyremote-macos-host-input.log").ok();
-            let mut diag_count = 0u32;
-            if let Some(f) = diag_log.as_mut() {
-                let _ = writeln!(
-                    f,
-                    "post_event_access={}",
-                    MacInputInjector::has_post_event_access()
-                );
-            }
             let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
             let mut pointer_injector = MacInputInjector::new();
             let mut text_host = MacRemoteTextHost::new();
             let mut buttons = Buttons::default();
+            let mut text_generation = 0u64;
+            let mut text_window_id = 1u64;
 
             while let Ok(req) = read_message::<_, InputRequest>(&mut input_recv).await {
                 let origin = input_origins
@@ -368,31 +360,81 @@ impl MacHostServer {
                     .copied()
                     .unwrap_or([0, 0]);
                 if let InputCommand::Text { command, .. } = &req.command {
-                    // Text commands MUST reply with `ServerEvent::TextResult` rather than
-                    // `ServerEvent::InputResult` so a rejected inline TSF session never
-                    // invalidates the active keyboard/pointer input epoch on Windows.
-                    let outcome = match text_host.apply_text_command(MacWindowHandle(0), command) {
-                        Ok(TextOutcome::Applied | TextOutcome::Cleaned(_)) => {
-                            Err(anyremote_text::Failure::new(
-                                anyremote_text::FailureKind::Unavailable,
-                                "macOS host applies text directly without TSF session",
-                            ))
+                    // Expose a `can_insert: true, supported: false` virtual text context so
+                    // Windows activates its native IME candidate window locally and delivers
+                    // committed UTF-16 strings via `Operation::Insert`, which macOS injects
+                    // directly via `CGEventKeyboardSetUnicodeString`.
+                    let make_ctx = |epoch: u64, hwnd: u64| anyremote_text::Context {
+                        epoch: epoch.max(1),
+                        revision: 1,
+                        hwnd: hwnd.max(1),
+                        supported: false,
+                        can_insert: true,
+                        ..Default::default()
+                    };
+                    let (gen_out, outcome, cleanup) = match command {
+                        anyremote_session::TextCommand::Open { window_id }
+                        | anyremote_session::TextCommand::OpenDesktop { window_id, .. } => {
+                            text_generation = text_generation.saturating_add(1).max(1);
+                            text_window_id = (*window_id).max(1);
+                            (
+                                Some(text_generation),
+                                Ok(anyremote_text::Reply::accepted(make_ctx(
+                                    text_generation,
+                                    text_window_id,
+                                ))),
+                                None,
+                            )
                         }
-                        Ok(TextOutcome::Rejected { reason }) => Err(anyremote_text::Failure::new(
-                            anyremote_text::FailureKind::Unavailable,
-                            reason,
-                        )),
-                        Err(err) => Err(anyremote_text::Failure::new(
-                            anyremote_text::FailureKind::Unavailable,
-                            err.to_string(),
-                        )),
+                        anyremote_session::TextCommand::Snapshot { generation } => (
+                            Some(*generation),
+                            Ok(anyremote_text::Reply::accepted(make_ctx(
+                                *generation,
+                                text_window_id,
+                            ))),
+                            None,
+                        ),
+                        anyremote_session::TextCommand::Close { generation } => (
+                            Some(*generation),
+                            Ok(anyremote_text::Reply::accepted(make_ctx(
+                                *generation,
+                                text_window_id,
+                            ))),
+                            Some(CleanupResult::Complete),
+                        ),
+                        anyremote_session::TextCommand::Apply {
+                            generation,
+                            operation,
+                        } => {
+                            let res = match operation {
+                                anyremote_text::Operation::Insert { .. }
+                                | anyremote_text::Operation::Commit { .. } => {
+                                    match text_host.apply_text_command(MacWindowHandle(0), command)
+                                    {
+                                        Ok(_) => Ok(anyremote_text::Reply::accepted(make_ctx(
+                                            *generation,
+                                            text_window_id,
+                                        ))),
+                                        Err(err) => Err(anyremote_text::Failure::new(
+                                            anyremote_text::FailureKind::Unavailable,
+                                            err.to_string(),
+                                        )),
+                                    }
+                                }
+                                _ => Ok(anyremote_text::Reply::accepted(make_ctx(
+                                    *generation,
+                                    text_window_id,
+                                ))),
+                            };
+                            (Some(*generation), res, None)
+                        }
                     };
                     let reply = ServerEvent::TextResult {
                         request_id: req.id,
                         attachment: req.attachment.max(1),
-                        generation: None,
+                        generation: gen_out,
                         outcome,
-                        cleanup: None,
+                        cleanup,
                     };
                     if write_message(&mut input_send, &reply).await.is_err() {
                         break;
@@ -407,21 +449,6 @@ impl MacHostServer {
                     origin,
                     &req.command,
                 );
-                if diag_count < 80
-                    && !matches!(
-                        req.command,
-                        InputCommand::Hover { .. } | InputCommand::PointerMove { .. }
-                    )
-                    && let Some(f) = diag_log.as_mut()
-                {
-                    diag_count += 1;
-                    let _ = writeln!(
-                        f,
-                        "#{diag_count} att={} origin={origin:?} cmd={:?} seq={sequence:?} outcome={outcome:?}",
-                        req.attachment,
-                        req.command.diagnostic()
-                    );
-                }
                 let snapshot = InputSnapshot {
                     keyboard: kb_receiver.state().into(),
                     buttons: Button::ALL
