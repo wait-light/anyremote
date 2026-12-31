@@ -5,9 +5,9 @@
 #![cfg(target_os = "macos")]
 
 use crate::{
-    host::Host,
+    host::{Host, authorize},
     model::{Application, Backend, Capabilities, RemoteDisplay, RemoteWindow, TrayCatalogState},
-    profiles::{Profile, ProfileDraft, ProfileStore},
+    profiles::{Profile, ProfileDraft, ProfileStore, RemoteAppearance},
 };
 use anyremote_client_core::platform::{
     GraphicsPipeline, MappedWindowHost, PresentTarget, SurfaceKind, SurfaceRectPx, SurfaceSpec,
@@ -17,6 +17,8 @@ use anyremote_client_macos::{
     MacClientConfig, MacDecodedFrame, MacEmbeddedClient, MacEmbeddedDirectory, MacEmbeddedEvent,
     MacGraphicsPipeline, MacSurfaceId, MacVideoPresenter, MacWindowHost, ModifierPolicy,
 };
+use anyremote_session::{ImportedCredential, pair_online, parse_pairing_uri};
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -24,7 +26,44 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PairProfileDraft {
+    #[serde(default)]
+    pub name: String,
+    pub pairing_input: String,
+    #[serde(default)]
+    pub pairing_code: String,
+    #[serde(default = "default_auto_connect")]
+    pub auto_connect: bool,
+    #[serde(default = "default_auto_connect")]
+    pub allow_microphone: bool,
+    #[serde(default)]
+    pub appearance: Option<RemoteAppearance>,
+}
+
+fn default_auto_connect() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InspectedCredential {
+    pub path: PathBuf,
+    pub is_bundle: bool,
+    pub suggested_name: Option<String>,
+    pub suggested_address: Option<String>,
+}
+
+fn local_macos_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| anyremote_session::sanitize_device_name(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "macOS".to_owned())
+}
 
 struct ManagedSession {
     profile: Profile,
@@ -449,24 +488,17 @@ impl MacRemotes {
         }
     }
 
-    pub(crate) fn status_list(&self) -> Vec<MacProfileStatus> {
-        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .values()
-            .map(|entry| {
-                let snap: MacEmbeddedDirectory = entry.client.snapshot();
-                MacProfileStatus {
-                    id: entry.profile.id.clone(),
-                    name: entry.profile.name.clone(),
-                    address: entry.profile.address.to_string(),
-                    connected: snap.connected,
-                    remote_allowed: snap.remote_allowed,
-                    window_count: snap.windows.len(),
-                    display_count: snap.displays.len(),
-                    last_error: entry.last_error.clone(),
-                }
-            })
-            .collect()
+    fn store_managed_identity(
+        &self,
+        identity: &anyremote_session::Identity,
+    ) -> Result<PathBuf, String> {
+        let identities_dir = self.config_dir.join("identities");
+        std::fs::create_dir_all(&identities_dir).map_err(|e| e.to_string())?;
+        let file_path = identities_dir.join(format!("{}.anyremote.json", uuid::Uuid::new_v4()));
+        identity
+            .save_atomic(&file_path)
+            .map_err(|e| format!("无法保存配对身份文件：{e}"))?;
+        Ok(file_path)
     }
 
     pub(crate) fn shutdown(&self) {
@@ -480,18 +512,33 @@ impl MacRemotes {
 
 #[tauri::command]
 pub(crate) fn list_remote_profiles(
+    view: WebviewWindow,
     remotes: tauri::State<'_, MacRemotes>,
-) -> Result<Vec<MacProfileStatus>, String> {
-    Ok(remotes.status_list())
+) -> Result<Vec<Profile>, String> {
+    authorize(&view, None)?;
+    remotes.store.list()
 }
 
 #[tauri::command]
 pub(crate) fn save_remote_profile(
     app: AppHandle,
+    view: WebviewWindow,
     remotes: tauri::State<'_, MacRemotes>,
     id: Option<String>,
-    draft: ProfileDraft,
+    mut draft: ProfileDraft,
 ) -> Result<Profile, String> {
+    authorize(&view, None)?;
+    if let Ok(ImportedCredential::Bundle(bundle)) = ImportedCredential::load(&draft.identity_path) {
+        if draft.name.trim().is_empty() {
+            draft.name = bundle.name;
+        }
+        if draft.address.trim().is_empty()
+            && let Some(first_addr) = bundle.addresses.first()
+        {
+            draft.address = first_addr.clone();
+        }
+        draft.identity_path = remotes.store_managed_identity(&bundle.identity)?;
+    }
     let saved = remotes
         .store
         .save(id.as_deref(), draft, |_| Ok(()))
@@ -503,9 +550,11 @@ pub(crate) fn save_remote_profile(
 #[tauri::command]
 pub(crate) fn remove_remote_profile(
     app: AppHandle,
+    view: WebviewWindow,
     remotes: tauri::State<'_, MacRemotes>,
     id: String,
 ) -> Result<(), String> {
+    authorize(&view, None)?;
     remotes.store.remove(&id).map_err(|e| e.to_string())?;
     if let Some(session) = remotes
         .sessions
@@ -521,9 +570,11 @@ pub(crate) fn remove_remote_profile(
 
 #[tauri::command]
 pub(crate) fn connect_remote_profile(
+    view: WebviewWindow,
     remotes: tauri::State<'_, MacRemotes>,
     id: String,
 ) -> Result<(), String> {
+    authorize(&view, None)?;
     let guard = remotes.sessions.lock().unwrap_or_else(|e| e.into_inner());
     let session = guard
         .get(&id)
@@ -533,9 +584,11 @@ pub(crate) fn connect_remote_profile(
 
 #[tauri::command]
 pub(crate) fn disconnect_remote_profile(
+    view: WebviewWindow,
     remotes: tauri::State<'_, MacRemotes>,
     id: String,
 ) -> Result<(), String> {
+    authorize(&view, None)?;
     let guard = remotes.sessions.lock().unwrap_or_else(|e| e.into_inner());
     let session = guard
         .get(&id)
@@ -546,51 +599,137 @@ pub(crate) fn disconnect_remote_profile(
 #[tauri::command]
 pub(crate) fn switch_remote_view_mode(
     app: AppHandle,
+    view: WebviewWindow,
     remotes: tauri::State<'_, MacRemotes>,
     id: String,
     mode: String,
     target_id: Option<u64>,
 ) -> Result<(), String> {
+    authorize(&view, None)?;
     remotes.switch_view_mode(&app, &id, &mode, target_id)
+}
+
+#[tauri::command]
+pub(crate) async fn inspect_remote_identity(
+    view: WebviewWindow,
+    path: PathBuf,
+) -> Result<InspectedCredential, String> {
+    authorize(&view, None)?;
+    match ImportedCredential::load(&path) {
+        Ok(ImportedCredential::Bundle(bundle)) => Ok(InspectedCredential {
+            path,
+            is_bundle: true,
+            suggested_name: Some(bundle.name),
+            suggested_address: bundle.addresses.into_iter().next(),
+        }),
+        Ok(ImportedCredential::Identity(_)) => Ok(InspectedCredential {
+            path,
+            is_bundle: false,
+            suggested_name: None,
+            suggested_address: None,
+        }),
+        Err(error) => Err(format!("无法读取该文件：{error}")),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn pick_remote_identity(view: WebviewWindow) -> Result<Option<PathBuf>, String> {
+    authorize(&view, None)?;
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "POSIX path of (choose file of type {\"json\"} with prompt \"选择 AnyRemote 配对包或身份文件\")",
+        ])
+        .output()
+        .map_err(|e| format!("无法打开文件选择框：{e}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if path.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(path)))
+    }
 }
 
 #[tauri::command]
 pub(crate) async fn pair_remote_profile(
     app: AppHandle,
+    view: WebviewWindow,
     remotes: tauri::State<'_, MacRemotes>,
-    name: String,
-    address: String,
-    code: String,
+    draft: PairProfileDraft,
 ) -> Result<Profile, String> {
-    let addr: SocketAddr = address
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid address '{address}': {e}"))?;
-    let paired = anyremote_session::pair_online(addr, &code, None, "macOS")
-        .await
-        .map_err(|e| format!("pairing failed: {e:#}"))?;
-
-    let identities_dir = remotes.config_dir.join("identities");
-    std::fs::create_dir_all(&identities_dir).map_err(|e| e.to_string())?;
-    let file_path = identities_dir.join(format!("{}.anyremote.json", uuid::Uuid::new_v4()));
-    let json = serde_json::to_string_pretty(&paired.identity).map_err(|e| e.to_string())?;
-    std::fs::write(&file_path, json).map_err(|e| e.to_string())?;
-
-    let draft = ProfileDraft {
-        name: if name.trim().is_empty() {
-            paired.server_name
+    authorize(&view, None)?;
+    let input = draft.pairing_input.trim();
+    let (address, expected_fp, code, uri_name) = if input
+        .to_ascii_lowercase()
+        .starts_with("anyremote://pair?")
+    {
+        let parsed = parse_pairing_uri(input).map_err(|e| e.to_string())?;
+        (
+            parsed.address,
+            parsed.server_fingerprint,
+            parsed.code,
+            parsed.name,
+        )
+    } else {
+        let address: SocketAddr = input
+            .parse()
+            .ok()
+            .filter(|addr: &SocketAddr| addr.port() != 0)
+            .ok_or("请输入有效的连接地址（例如 192.168.1.10:24946）或粘贴 anyremote://pair?... 配对链接。")?;
+        let code = if !draft.pairing_code.trim().is_empty() {
+            draft.pairing_code.trim().to_owned()
         } else {
-            name.trim().to_owned()
-        },
-        address: addr.to_string(),
-        identity_path: file_path,
-        auto_connect: true,
-        allow_microphone: false,
-        appearance: None,
+            return Err("请输入被控端显示的 12 位一次性配对码。".into());
+        };
+        (address, None, code, None)
+    };
+
+    let paired = pair_online(
+        address,
+        &code,
+        expected_fp.as_deref(),
+        &local_macos_device_name(),
+    )
+    .await
+    .map_err(|error| {
+        let detail = format!("{error:#}");
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("protocol version mismatch")
+            || lower.contains("no application protocol")
+            || lower.contains("peer doesn't support any known protocol")
+            || lower.contains("error 120")
+        {
+            "与宿主机配对协议版本不兼容，请将客户端与宿主机升级到一致版本后重试。".to_owned()
+        } else {
+            detail
+        }
+    })?;
+
+    let identity_path = remotes.store_managed_identity(&paired.identity)?;
+    let chosen_name = if !draft.name.trim().is_empty() {
+        draft.name.trim().to_owned()
+    } else if let Some(name) = uri_name.filter(|s| !s.trim().is_empty()) {
+        name
+    } else if !paired.server_name.trim().is_empty() {
+        paired.server_name
+    } else {
+        address.to_string()
+    };
+
+    let profile_draft = ProfileDraft {
+        name: chosen_name,
+        address: address.to_string(),
+        identity_path,
+        auto_connect: draft.auto_connect,
+        allow_microphone: draft.allow_microphone,
+        appearance: draft.appearance,
     };
     let saved = remotes
         .store
-        .save(None, draft, |_| Ok(()))
+        .save(None, profile_draft, |_| Ok(()))
         .map_err(|e| e.to_string())?;
     remotes.install_profile(&app, saved.clone(), true)?;
     Ok(saved)
