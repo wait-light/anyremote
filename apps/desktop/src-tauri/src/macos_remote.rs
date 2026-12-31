@@ -112,6 +112,25 @@ fn present_on_main_thread(
     });
 }
 
+fn close_profile_surfaces(profile_id: &str) {
+    MAIN_VIEWER.with(|cell| {
+        if let Some(viewer) = cell.borrow_mut().as_mut() {
+            let stale: Vec<(String, u64)> = viewer
+                .surfaces
+                .keys()
+                .filter(|(pid, _)| pid == profile_id)
+                .cloned()
+                .collect();
+            for key in stale {
+                if let Some(id) = viewer.surfaces.remove(&key) {
+                    viewer.presenter.destroy_surface(id);
+                    viewer.host.destroy_surface(id);
+                }
+            }
+        }
+    });
+}
+
 fn shutdown_main_thread_viewer() {
     MAIN_VIEWER.with(|cell| {
         if let Some(mut viewer) = cell.borrow_mut().take() {
@@ -382,6 +401,54 @@ impl MacRemotes {
             .map_err(|e| format!("{e:#}"))
     }
 
+    /// Switches an active macOS remote session between `"desktop"` (Full Desktop)
+    /// and `"window"` (Independent App Window) modes over the same QUIC session.
+    pub(crate) fn switch_view_mode(
+        &self,
+        app: &AppHandle,
+        profile_id: &str,
+        mode: &str,
+        target_id: Option<u64>,
+    ) -> Result<(), String> {
+        let client = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(profile_id)
+                .map(|s| s.client.clone())
+                .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?
+        };
+        let snap = client.snapshot();
+        let pid_owned = profile_id.to_owned();
+        let _ = app.run_on_main_thread(move || {
+            close_profile_surfaces(&pid_owned);
+        });
+        match mode {
+            "desktop" => {
+                let display_id = target_id
+                    .or_else(|| {
+                        snap.displays
+                            .iter()
+                            .find(|d| d.primary)
+                            .or_else(|| snap.displays.first())
+                            .map(|d| d.display_id)
+                    })
+                    .ok_or_else(|| "remote host has no available displays".to_owned())?;
+                client
+                    .open_display(display_id)
+                    .map_err(|e| format!("{e:#}"))
+            }
+            "window" => {
+                let window_id = target_id
+                    .or_else(|| snap.windows.first().map(|w| w.window_id))
+                    .ok_or_else(|| "remote host has no visible windows".to_owned())?;
+                client.open_window(window_id).map_err(|e| format!("{e:#}"))
+            }
+            other => Err(format!(
+                "unsupported view mode '{other}' (expected 'desktop' or 'window')"
+            )),
+        }
+    }
+
     pub(crate) fn status_list(&self) -> Vec<MacProfileStatus> {
         let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -474,6 +541,17 @@ pub(crate) fn disconnect_remote_profile(
         .get(&id)
         .ok_or_else(|| format!("unknown remote profile: {id}"))?;
     session.client.disconnect().map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub(crate) fn switch_remote_view_mode(
+    app: AppHandle,
+    remotes: tauri::State<'_, MacRemotes>,
+    id: String,
+    mode: String,
+    target_id: Option<u64>,
+) -> Result<(), String> {
+    remotes.switch_view_mode(&app, &id, &mode, target_id)
 }
 
 #[tauri::command]

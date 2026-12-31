@@ -39,6 +39,11 @@ mod native {
             virtual_key: u16,
             key_down: bool,
         ) -> CGEventRef;
+        fn CGEventKeyboardSetUnicodeString(
+            event: CGEventRef,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
         fn CGEventCreateMouseEvent(
             source: CGEventSourceRef,
             mouse_type: u32,
@@ -84,6 +89,36 @@ mod native {
             }
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
+        }
+        Ok(())
+    }
+
+    pub(super) fn post_unicode_utf16(utf16: &[u16]) -> Result<(), HostError> {
+        if utf16.is_empty() {
+            return Ok(());
+        }
+        ensure_accessibility()?;
+        // Apple's `CGEventKeyboardSetUnicodeString` safely accepts up to 20 UTF-16 code units per event.
+        for chunk in utf16.chunks(20) {
+            // SAFETY: Creates keydown/keyup CGEvents with valid UTF-16 slice pointer and posts/releases them.
+            unsafe {
+                let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
+                if down.is_null() {
+                    return Err(HostError::Native(
+                        "CGEventCreateKeyboardEvent(unicode down) failed".into(),
+                    ));
+                }
+                CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down.cast());
+
+                let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
+                if !up.is_null() {
+                    CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                    CGEventPost(K_CG_HID_EVENT_TAP, up);
+                    CFRelease(up.cast());
+                }
+            }
         }
         Ok(())
     }
@@ -266,6 +301,20 @@ impl MacInputInjector {
         {
             let _ = (delta, horizontal);
             Err(HostError::Unsupported("macos_cgevent_input"))
+        }
+    }
+
+    /// Injects committed UTF-16 Unicode text (e.g. from client IME) via
+    /// `CGEventKeyboardSetUnicodeString`.
+    pub fn inject_unicode_utf16(&self, utf16: &[u16]) -> Result<(), HostError> {
+        #[cfg(target_os = "macos")]
+        {
+            native::post_unicode_utf16(utf16)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = utf16;
+            Err(HostError::Unsupported("macos_cgevent_unicode"))
         }
     }
 }

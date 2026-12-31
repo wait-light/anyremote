@@ -20,11 +20,13 @@ use anyremote_client_core::{
 use anyremote_input::{RawKey, ScrollDelta};
 use anyremote_session::{
     AppInfo, Attachment, Command, ControlRequest, DisplayInfo, Identity, InputCommand,
-    InputRequest, LauncherInfo, MediaPacket, ServerEvent, WindowInfo,
-    audio::AudioPacket,
-    clipboard_sync::ClipboardOffer,
+    InputRequest, LauncherInfo, MediaPacket, RequestId, ServerEvent, TextCommand, WindowInfo,
+    audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
+    clipboard_sync::{
+        self, ClientStream, ClipboardFormat, ClipboardOffer, FetchReply, OfferMessage, StreamOpen,
+    },
     connect,
-    media::{VideoFrame, VideoHeader},
+    media::{VideoCodec, VideoFrame, VideoHeader},
     read_message, write_message,
 };
 use std::{
@@ -33,7 +35,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -255,6 +257,7 @@ fn load_identity(path: &PathBuf) -> Result<Identity> {
 
 fn spawn_decode_worker(
     mut rx: mpsc::Receiver<VideoFrame>,
+    latest_mapping_id: Arc<AtomicU64>,
     on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
@@ -264,12 +267,20 @@ fn spawn_decode_worker(
             let Ok(ctx) = pipeline.create_context() else {
                 return;
             };
-            let Ok(mut decoder) =
-                pipeline.create_decoder(&ctx, anyremote_session::media::VideoCodec::H264)
-            else {
+            let mut active_codec = VideoCodec::H264;
+            let Ok(mut decoder) = pipeline.create_decoder(&ctx, active_codec) else {
                 return;
             };
             while let Some(frame) = rx.blocking_recv() {
+                latest_mapping_id.store(frame.header.mapping_id, Ordering::Release);
+                if frame.header.codec != active_codec {
+                    if let Ok(next_dec) = pipeline.create_decoder(&ctx, frame.header.codec) {
+                        decoder = next_dec;
+                        active_codec = frame.header.codec;
+                    } else {
+                        continue;
+                    }
+                }
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let alpha = frame.alpha.as_deref();
                 if let Ok(Some(decoded)) =
@@ -285,6 +296,114 @@ fn spawn_decode_worker(
         .expect("spawn VideoToolbox decode worker")
 }
 
+fn spawn_client_clipboard_task(
+    connection: quinn::Connection,
+    on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let clipboard = Arc::new(Mutex::new(MacClipboardBackend::new()));
+        let offers_stream =
+            match clipboard_sync::Stream::open(&connection, &StreamOpen::Offers).await {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+        let (_offer_send, mut offer_recv) = offers_stream.into_parts();
+
+        // Receive remote host offers, fetch preferred format on demand, and hydrate NSPasteboard.
+        let conn_rx = connection.clone();
+        let cb_rx = clipboard.clone();
+        let ev_rx = on_event.clone();
+        let rx_task = tokio::spawn(async move {
+            while let Ok(msg) = read_message::<_, OfferMessage>(&mut offer_recv).await {
+                if let OfferMessage::Offer(offer) = msg {
+                    let preferred = [
+                        ClipboardFormat::Text,
+                        ClipboardFormat::Image,
+                        ClipboardFormat::Html,
+                        ClipboardFormat::Rtf,
+                    ]
+                    .into_iter()
+                    .find(|fmt| offer.formats.contains(fmt));
+                    if let Some(format) = preferred {
+                        let open = StreamOpen::FetchFormat {
+                            generation: offer.generation,
+                            format,
+                        };
+                        if let Ok(mut fetch) = clipboard_sync::Stream::open(&conn_rx, &open).await
+                            && let Ok(FetchReply::Ok { size }) =
+                                read_message::<_, FetchReply>(fetch.recv_mut()).await
+                            && size > 0
+                            && size <= format.max_bytes()
+                        {
+                            let mut buf = vec![0u8; size as usize];
+                            if fetch.recv_mut().read_exact(&mut buf).await.is_ok() {
+                                fetch.complete();
+                                if format == ClipboardFormat::Text
+                                    && let Ok(text) = std::str::from_utf8(&buf)
+                                {
+                                    let _ = cb_rx
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .write_local_text(text);
+                                }
+                            }
+                        }
+                    }
+                    let _ = cb_rx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .publish_remote_offer(offer.clone());
+                    ev_rx(MacEmbeddedEvent::ClipboardOffer(offer));
+                }
+            }
+        });
+
+        // Serve host-initiated on-demand format fetches from local NSPasteboard.
+        while let Ok(client_stream) = ClientStream::accept(&connection).await {
+            let ClientStream::ClipboardSync(mut stream) = client_stream else {
+                continue;
+            };
+            let cb_srv = clipboard.clone();
+            tokio::spawn(async move {
+                let Ok(open) = stream.read_open().await else {
+                    return;
+                };
+                match open {
+                    StreamOpen::FetchFormat { format, .. } => {
+                        let bytes = cb_srv
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .read_local_format(format)
+                            .unwrap_or_default();
+                        if !bytes.is_empty() {
+                            let reply = FetchReply::Ok {
+                                size: bytes.len() as u64,
+                            };
+                            if write_message(stream.send_mut(), &reply).await.is_ok()
+                                && stream.send_mut().write_all(&bytes).await.is_ok()
+                            {
+                                let _ = stream.send_mut().finish();
+                                stream.complete();
+                            }
+                        } else {
+                            let _ =
+                                write_message(stream.send_mut(), &FetchReply::Unavailable).await;
+                            let _ = stream.send_mut().finish();
+                            stream.complete();
+                        }
+                    }
+                    _ => {
+                        let _ = write_message(stream.send_mut(), &FetchReply::Unavailable).await;
+                        let _ = stream.send_mut().finish();
+                        stream.complete();
+                    }
+                }
+            });
+        }
+        rx_task.abort();
+    })
+}
+
 async fn run_client_loop(
     config: MacClientConfig,
     mut intents: mpsc::UnboundedReceiver<RuntimeIntent>,
@@ -298,12 +417,12 @@ async fn run_client_loop(
     }
 
     let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(8);
-    let _decode_worker = spawn_decode_worker(video_rx, on_event.clone());
+    let latest_mapping_id = Arc::new(AtomicU64::new(0));
+    let _decode_worker = spawn_decode_worker(video_rx, latest_mapping_id.clone(), on_event.clone());
     let (audio_tx, mut audio_rx) = mpsc::channel::<AudioPacket>(32);
     let mut audio_out = MacAudioOutput::new().ok();
     let mut opus_dec = MacOpusDecoder::new().ok();
     let mut clipboard = MacClipboardBackend::new();
-    let mut latest_mapping_id: u64 = 0;
 
     let (server_ev_tx, mut server_ev_rx) = mpsc::channel::<ServerEvent>(128);
     let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<String>(4);
@@ -346,6 +465,7 @@ async fn run_client_loop(
                         let disc_tx = disconnect_tx.clone();
                         let v_tx = video_tx.clone();
                         let a_tx = audio_tx.clone();
+                        let on_ev_clip = on_event.clone();
                         let (c_tx, mut c_rx) = mpsc::channel::<ControlRequest>(64);
                         let (i_tx, mut i_rx) = mpsc::channel::<InputRequest>(128);
                         active_ctrl_tx = Some(c_tx);
@@ -396,6 +516,10 @@ async fn run_client_loop(
                                     }
                                 }
                             });
+                            let clip_task = spawn_client_clipboard_task(
+                                link.connection.clone(),
+                                on_ev_clip,
+                            );
                             let media_task = tokio::spawn(async move {
                                 while let Ok(packet) = media_recv.recv_packet().await {
                                     match packet {
@@ -417,6 +541,7 @@ async fn run_client_loop(
                                 _ = input_writer => "input writer closed",
                                 _ = media_task => "media channel closed",
                             };
+                            clip_task.abort();
                             let _ = disc_tx.send("remote connection closed".into()).await;
                         }));
                     }
@@ -467,10 +592,11 @@ async fn run_client_loop(
                         publish(&core);
                     }
                     RuntimeIntent::ViewEvent(view_event) => {
+                        let mapping = latest_mapping_id.load(Ordering::Acquire);
                         handle_view_event(
                             &mut core,
                             config.modifier_policy,
-                            &mut latest_mapping_id,
+                            mapping,
                             &mut next_req_id,
                             view_event,
                         );
@@ -483,6 +609,47 @@ async fn run_client_loop(
                 }
             }
             Some(event) = server_ev_rx.recv() => {
+                // Auto-negotiate HEVC downlink and session-wide Opus10 audio on Welcome.
+                if let ServerEvent::Welcome {
+                    video_config,
+                    ref video_codecs,
+                    session_audio,
+                    app_audio_opus10,
+                    ..
+                } = event
+                    && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
+                {
+                    if video_config && video_codecs.contains(&VideoCodec::Hevc) {
+                        let id = next_req_id;
+                        next_req_id += 1;
+                        if let Some(req_id) = RequestId::new(id) {
+                            let _ = ctrl_tx.try_send(ControlRequest {
+                                id: req_id,
+                                command: Command::ConfigureVideo {
+                                    codec: VideoCodec::Hevc,
+                                    persistent_stream: false,
+                                },
+                            });
+                        }
+                    }
+                    if session_audio {
+                        let id = next_req_id;
+                        next_req_id += 1;
+                        if let Some(req_id) = RequestId::new(id) {
+                            let _ = ctrl_tx.try_send(ControlRequest {
+                                id: req_id,
+                                command: Command::StartAppAudio {
+                                    attachment: SESSION_AUDIO_ATTACHMENT,
+                                    profile: if app_audio_opus10 {
+                                        AudioProfile::Opus10
+                                    } else {
+                                        AudioProfile::Pcm
+                                    },
+                                },
+                            });
+                        }
+                    }
+                }
                 let _ = core.server(event, Instant::now());
                 drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
                 publish(&core);
@@ -511,12 +678,12 @@ async fn run_client_loop(
 fn handle_view_event(
     core: &mut ClientCore,
     policy: ModifierPolicy,
-    latest_mapping_id: &mut u64,
+    latest_mapping_id: u64,
     next_req_id: &mut u64,
     event: MacViewEvent,
 ) {
     let now = Instant::now();
-    let mapping_id = (*latest_mapping_id).max(1);
+    let mapping_id = latest_mapping_id.max(1);
     match event {
         MacViewEvent::Key {
             keycode,
@@ -611,8 +778,25 @@ fn handle_view_event(
             *next_req_id += 1;
             let _ = core.reset_input(id, now);
         }
+        MacViewEvent::ImeCommit { text_utf16, .. } => {
+            if !text_utf16.is_empty() {
+                let id = *next_req_id;
+                *next_req_id += 1;
+                let cmd = InputCommand::Text {
+                    epoch: core.input.epoch(),
+                    command: TextCommand::Apply {
+                        generation: 1,
+                        operation: anyremote_text::Operation::Insert {
+                            context: 1,
+                            transaction: id,
+                            text: text_utf16,
+                        },
+                    },
+                };
+                let _ = core.send_input(vec![id], cmd, now);
+            }
+        }
         MacViewEvent::ImePreedit { .. }
-        | MacViewEvent::ImeCommit { .. }
         | MacViewEvent::ImeCancel { .. }
         | MacViewEvent::Resize { .. }
         | MacViewEvent::FocusChanged { focused: true, .. }

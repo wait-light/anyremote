@@ -2,8 +2,10 @@
 //! `anyremote-host-core::HostMediaPipeline` with zero-B-frame real-time encoding,
 //! `ScreenCaptureKit` zero-copy IOSurface capture, and `StaticRefinement` pacing.
 
+use crate::observer::MacDesktopObserver;
 use anyremote_host_core::{
-    CaptureTargetDescriptor, EncodedFramePacket, HostError, HostMediaPipeline, StaticRefinement,
+    CaptureTargetDescriptor, DesktopObserver, EncodedFramePacket, HostError, HostMediaPipeline,
+    StaticRefinement,
 };
 use anyremote_session::media::{VideoCodec, VideoHeader, ViewMapping};
 use bytes::Bytes;
@@ -615,6 +617,8 @@ mod vt_encoder {
 #[derive(Default)]
 pub struct MacHostMediaPipeline {
     target: Option<CaptureTargetDescriptor>,
+    resolved_size: [u32; 2],
+    resolved_bounds: [i32; 4],
     generation: u64,
     sequence: u64,
     refinement: StaticRefinement,
@@ -651,13 +655,35 @@ impl HostMediaPipeline for MacHostMediaPipeline {
     type CapturedFrame = u64;
 
     fn configure_target(&mut self, target: &CaptureTargetDescriptor) -> Result<(), HostError> {
-        let (width, height, codec) = match target {
+        let (bounds, width, height, codec) = match target {
             CaptureTargetDescriptor::Display { bounds, codec, .. } => (
+                *bounds,
                 bounds[2].saturating_sub(bounds[0]).max(16) as u32,
                 bounds[3].saturating_sub(bounds[1]).max(16) as u32,
                 *codec,
             ),
-            CaptureTargetDescriptor::WindowFamily { codec, .. } => (1280, 720, *codec),
+            CaptureTargetDescriptor::WindowFamily {
+                root_window_id,
+                codec,
+                ..
+            } => {
+                let bounds = MacDesktopObserver::new()
+                    .snapshot_windows()
+                    .ok()
+                    .and_then(|wins| {
+                        wins.into_iter()
+                            .find(|w| w.info.window_id == *root_window_id)
+                            .map(|w| w.info.geometry.window)
+                    })
+                    .filter(|b| b[2] > b[0] && b[3] > b[1])
+                    .unwrap_or([0, 0, 1280, 720]);
+                (
+                    bounds,
+                    bounds[2].saturating_sub(bounds[0]).max(16) as u32,
+                    bounds[3].saturating_sub(bounds[1]).max(16) as u32,
+                    *codec,
+                )
+            }
         };
         #[cfg(target_os = "macos")]
         {
@@ -678,6 +704,8 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         {
             let _ = (width, height, codec);
         }
+        self.resolved_bounds = bounds;
+        self.resolved_size = [width, height];
         self.target = Some(target.clone());
         self.generation += 1;
         self.sequence = 0;
@@ -726,11 +754,11 @@ impl HostMediaPipeline for MacHostMediaPipeline {
             } => (
                 *attachment,
                 0u32,
-                [1280, 720],
+                self.resolved_size,
                 ViewMapping::Desktop {
                     display_id: 1,
                     revision: 1,
-                    bounds: [0, 0, 1280, 720],
+                    bounds: self.resolved_bounds,
                     dpi: 192,
                 },
                 *codec,

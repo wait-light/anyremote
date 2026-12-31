@@ -192,6 +192,8 @@ fn main() {
                 macos_remote::disconnect_remote_profile,
                 #[cfg(target_os = "macos")]
                 macos_remote::pair_remote_profile,
+                #[cfg(target_os = "macos")]
+                macos_remote::switch_remote_view_mode,
                 #[cfg(windows)]
                 local_server::get_local_server_snapshot,
                 #[cfg(windows)]

@@ -31,6 +31,7 @@ pub enum Request {
     },
     Authenticate(Box<Prepared>),
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Prepared {
     summary: Summary,
     cancellation: Option<[u8; 16]>,
@@ -40,12 +41,14 @@ pub struct Prepared {
     options: Options,
     operation: Operation,
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Options {
     attachment: u32,
     verification: u32,
     attestation: u32,
     resident: u32,
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 enum Operation {
     Create {
         rp_name: String,

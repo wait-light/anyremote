@@ -192,6 +192,7 @@ impl Value {
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn encode(value: &Value) -> Vec<u8> {
     fn arg(out: &mut Vec<u8>, major: u8, n: u64) {
         if n < 24 {

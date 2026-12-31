@@ -9,12 +9,13 @@ use crate::{
     clipboard::{ClipboardSyncState, MacHostClipboard},
     input::MacInputInjector,
     media::MacHostMediaPipeline,
-    observer::MacDesktopObserver,
+    observer::{MacDesktopObserver, MacWindowHandle},
+    text::MacRemoteTextHost,
 };
 use anyhow::Result;
 use anyremote_host_core::{
     AudioCaptureBackend, CaptureTargetDescriptor, DesktopObserver, HostError, HostMediaPipeline,
-    HostPcmSink, VideoTier,
+    HostPcmSink, RemoteTextHost, TextOutcome, VideoTier,
 };
 use anyremote_input::{Button, Buttons, KeyboardReceiver};
 use anyremote_session::{
@@ -27,6 +28,7 @@ use anyremote_session::{
     read_message, write_message,
 };
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -249,7 +251,7 @@ impl MacHostServer {
             microphone_session: false,
             window_mode_control: false,
             window_close: false,
-            desktop_text: false,
+            desktop_text: true,
             mapped_pointer_gestures: false,
             mapped_window_layout: false,
             workspace_displays: false,
@@ -291,12 +293,14 @@ impl MacHostServer {
         let input_task = tokio::spawn(async move {
             let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
             let mut pointer_injector = MacInputInjector::new();
+            let mut text_host = MacRemoteTextHost::new();
             let mut buttons = Buttons::default();
 
             while let Ok(req) = read_message::<_, InputRequest>(&mut input_recv).await {
                 let (sequence, outcome) = apply_input_command(
                     &mut kb_receiver,
                     &mut pointer_injector,
+                    &mut text_host,
                     &mut buttons,
                     &req.command,
                 );
@@ -332,6 +336,7 @@ impl MacHostServer {
         let mut active_codec = VideoCodec::H264;
         let mut active_stream: Option<ActiveStream> = None;
         let mut active_audio: Option<ActiveAudioStream> = None;
+        let mut attachment_pids: HashMap<u64, u32> = HashMap::new();
 
         while let Ok(req) = read_message::<_, ControlRequest>(&mut ctrl_recv).await {
             match req.command {
@@ -461,6 +466,11 @@ impl MacHostServer {
 
                     let att_id = next_attachment_id;
                     next_attachment_id += 1;
+                    if let Ok(pid) = u32::try_from(win.app_id)
+                        && pid != 0
+                    {
+                        attachment_pids.insert(att_id, pid);
+                    }
                     let attachment = Attachment {
                         id: att_id,
                         connection_id,
@@ -522,8 +532,14 @@ impl MacHostServer {
                     }
                     let generation = next_audio_generation;
                     next_audio_generation += 1;
-                    match start_audio_stream(attachment, generation, profile, audio_sender.clone())
-                    {
+                    let target_pid = attachment_pids.get(&attachment).copied();
+                    match start_audio_stream(
+                        attachment,
+                        generation,
+                        profile,
+                        target_pid,
+                        audio_sender.clone(),
+                    ) {
                         Ok(stream) => {
                             active_audio = Some(stream);
                             let _ = write_message(
@@ -704,17 +720,18 @@ fn start_audio_stream(
     attachment: u64,
     generation: u64,
     profile: AudioProfile,
+    target_pid: Option<u32>,
     mut audio_sender: AudioSender,
 ) -> Result<ActiveAudioStream, HostError> {
     let packetizer = MacAudioPacketizer::new(attachment, generation, profile)?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AudioPacket>(16);
     let sink = Box::new(QuicAudioPcmSink { packetizer, tx });
     let mut backend = MacAudioCaptureBackend::new();
-    if attachment == SESSION_AUDIO_ATTACHMENT {
-        backend.start_session_loopback(sink)?;
+    if attachment != SESSION_AUDIO_ATTACHMENT
+        && let Some(pid) = target_pid
+    {
+        backend.start_app_loopback(pid, sink)?;
     } else {
-        // Window-scoped audio capture falls back cleanly to session loopback
-        // when no explicit PID mapping is attached yet.
         backend.start_session_loopback(sink)?;
     }
 
@@ -814,10 +831,20 @@ fn reject_input(message: impl ToString) -> InputOutcome {
 fn apply_input_command(
     kb: &mut KeyboardReceiver<MacInputInjector>,
     injector: &mut MacInputInjector,
+    text_host: &mut MacRemoteTextHost,
     buttons: &mut Buttons,
     cmd: &InputCommand,
 ) -> (Option<u64>, InputOutcome) {
     match cmd {
+        InputCommand::Text { command, .. } => {
+            match text_host.apply_text_command(MacWindowHandle(0), command) {
+                Ok(TextOutcome::Applied | TextOutcome::Cleaned(_)) => {
+                    (None, InputOutcome::Accepted)
+                }
+                Ok(TextOutcome::Rejected { reason }) => (None, reject_input(reason)),
+                Err(err) => (None, reject_input(err)),
+            }
+        }
         InputCommand::Keyboard { sequence, events } => {
             let native_events: Vec<anyremote_input::KeyboardEvent> =
                 events.iter().cloned().map(Into::into).collect();

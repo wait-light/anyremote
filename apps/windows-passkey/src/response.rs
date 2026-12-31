@@ -1,5 +1,7 @@
+use crate::Reject;
+#[cfg(windows)]
 use crate::{
-    MAX_PACKET, Reject, Result,
+    MAX_PACKET, Result,
     cbor::{Value, decode, encode},
 };
 
@@ -19,6 +21,7 @@ pub fn failure_response(reason: Reject) -> Vec<u8> {
     reason.hresult().to_le_bytes().to_vec()
 }
 
+#[cfg(windows)]
 fn text_map(entries: Vec<(&str, Value)>) -> Value {
     Value::Map(
         entries
@@ -28,6 +31,7 @@ fn text_map(entries: Vec<(&str, Value)>) -> Value {
     )
 }
 
+#[cfg(windows)]
 fn transport_provider(transports: u32) -> &'static str {
     if transports & 1 != 0 {
         "Hid"

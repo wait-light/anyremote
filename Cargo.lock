@@ -88,6 +88,7 @@ dependencies = [
  "anyremote-text",
  "bytes",
  "opus",
+ "quinn",
  "serde_json",
  "tokio",
 ]
