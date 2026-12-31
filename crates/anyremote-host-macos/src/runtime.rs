@@ -336,6 +336,13 @@ impl MacHostServer {
         // Spawn bidirectional lazy clipboard sync (`ARC1`) acceptor for this link.
         let clipboard_task = spawn_clipboard_sync_task(link.connection.clone());
 
+        // Shared map of active attachment ID -> macOS global capture origin `[x, y]`
+        // so the input task translates image-local pointer coordinates into global
+        // CoreGraphics screen points before calling `CGEventPost`.
+        let attachment_origins: Arc<Mutex<HashMap<u64, [i32; 2]>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let input_origins = attachment_origins.clone();
+
         // Spawn dedicated input channel handler preserving key/button ownership.
         let input_task = tokio::spawn(async move {
             let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
@@ -344,11 +351,18 @@ impl MacHostServer {
             let mut buttons = Buttons::default();
 
             while let Ok(req) = read_message::<_, InputRequest>(&mut input_recv).await {
+                let origin = input_origins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&req.attachment)
+                    .copied()
+                    .unwrap_or([0, 0]);
                 let (sequence, outcome) = apply_input_command(
                     &mut kb_receiver,
                     &mut pointer_injector,
                     &mut text_host,
                     &mut buttons,
+                    origin,
                     &req.command,
                 );
                 let snapshot = InputSnapshot {
@@ -430,6 +444,17 @@ impl MacHostServer {
                         if let Some(updated) =
                             cur_windows.iter().find(|w| w.window_id == old.window_id)
                         {
+                            if updated.geometry.window != old.geometry.window {
+                                let mut origins = attachment_origins
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                for (att_id, win_info) in attachment_windows.iter_mut() {
+                                    if win_info.window_id == updated.window_id {
+                                        *win_info = updated.clone();
+                                        origins.insert(*att_id, updated.geometry.capture_origin);
+                                    }
+                                }
+                            }
                             if (updated.title != old.title
                                 || updated.geometry.window != old.geometry.window)
                                 && write_message(
@@ -637,6 +662,10 @@ impl MacHostServer {
 
                     let att_id = next_attachment_id;
                     next_attachment_id += 1;
+                    attachment_origins
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(att_id, [disp.bounds[0], disp.bounds[1]]);
                     let attachment = Attachment {
                         id: att_id,
                         connection_id,
@@ -708,6 +737,10 @@ impl MacHostServer {
                         attachment_pids.insert(att_id, pid);
                     }
                     attachment_windows.insert(att_id, win.clone());
+                    attachment_origins
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(att_id, win.geometry.capture_origin);
                     let attachment = Attachment {
                         id: att_id,
                         connection_id,
@@ -793,6 +826,9 @@ impl MacHostServer {
                 }
                 Command::Activate { attachment } => {
                     if let Some(mut win) = attachment_windows.get(&attachment).cloned() {
+                        if let Some(&pid) = attachment_pids.get(&attachment) {
+                            MacInputInjector::activate_pid(pid);
+                        }
                         // `ServerEvent::validate()` requires `window.foreground` to match
                         // `ActivationOutcome::Foreground`.
                         win.foreground = true;
@@ -888,6 +924,10 @@ impl MacHostServer {
                     }
                     attachment_pids.remove(&attachment);
                     attachment_windows.remove(&attachment);
+                    attachment_origins
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&attachment);
                     let _ = write_message(
                         &mut ctrl_send,
                         &ServerEvent::Detached {
@@ -1261,8 +1301,15 @@ fn apply_input_command(
     injector: &mut MacInputInjector,
     text_host: &mut MacRemoteTextHost,
     buttons: &mut Buttons,
+    origin: [i32; 2],
     cmd: &InputCommand,
 ) -> (Option<u64>, InputOutcome) {
+    let to_screen = |point: [i32; 2]| -> [f64; 2] {
+        [
+            f64::from(origin[0].saturating_add(point[0])),
+            f64::from(origin[1].saturating_add(point[1])),
+        ]
+    };
     match cmd {
         InputCommand::Text { command, .. } => {
             match text_host.apply_text_command(MacWindowHandle(0), command) {
@@ -1281,13 +1328,29 @@ fn apply_input_command(
                 Err(err) => (Some(*sequence), reject_input(err)),
             }
         }
+        InputCommand::BeginClick {
+            sequence,
+            point,
+            button,
+            ..
+        } => {
+            let screen = to_screen(*point);
+            let _ = injector.move_pointer(screen, false);
+            injector.set_cursor_point(screen);
+            let btn: Button = (*button).into();
+            match buttons.set(btn, true, injector) {
+                Ok(()) => (Some(*sequence), InputOutcome::Accepted),
+                Err(err) => (Some(*sequence), reject_input(err)),
+            }
+        }
         InputCommand::Button {
             point,
             button,
             down,
             ..
         } => {
-            injector.set_cursor_point([f64::from(point[0]), f64::from(point[1])]);
+            let screen = to_screen(*point);
+            injector.set_cursor_point(screen);
             let btn: Button = (*button).into();
             match buttons.set(btn, *down, injector) {
                 Ok(()) => (None, InputOutcome::Accepted),
@@ -1296,20 +1359,34 @@ fn apply_input_command(
         }
         InputCommand::PointerMove { point, .. } | InputCommand::Hover { point, .. } => {
             let left_drag = buttons.contains(Button::Left);
-            match injector.move_pointer([f64::from(point[0]), f64::from(point[1])], left_drag) {
+            match injector.move_pointer(to_screen(*point), left_drag) {
                 Ok(()) => (None, InputOutcome::Accepted),
                 Err(err) => (None, reject_input(err)),
             }
         }
         InputCommand::Wheel {
-            delta, horizontal, ..
+            point,
+            delta,
+            horizontal,
+            ..
         }
         | InputCommand::HoverWheel {
-            delta, horizontal, ..
-        } => match injector.scroll(i32::from(*delta), *horizontal) {
-            Ok(()) => (None, InputOutcome::Accepted),
-            Err(err) => (None, reject_input(err)),
-        },
+            point,
+            delta,
+            horizontal,
+            ..
+        } => {
+            let _ = injector.move_pointer(to_screen(*point), buttons.contains(Button::Left));
+            match injector.scroll(i32::from(*delta), *horizontal) {
+                Ok(()) => (None, InputOutcome::Accepted),
+                Err(err) => (None, reject_input(err)),
+            }
+        }
+        InputCommand::Release => {
+            let _ = kb.release_all();
+            let _ = buttons.release_all(injector);
+            (None, InputOutcome::Accepted)
+        }
         _ => (None, InputOutcome::Accepted),
     }
 }
@@ -1498,13 +1575,18 @@ mod tests {
         };
 
         let mut media_recv = link.media_receiver();
-        let packet = tokio::time::timeout(Duration::from_secs(5), media_recv.recv_packet())
-            .await
-            .expect("media frame timeout")
-            .expect("media packet");
-        let MediaPacket::Video(frame) = packet else {
-            panic!("expected video frame");
-        };
+        let frame = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let packet = media_recv.recv_packet().await.expect("media packet");
+                if let MediaPacket::Video(frame) = packet
+                    && frame.header.attachment == attachment.id
+                {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("media frame timeout");
         assert_eq!(frame.header.attachment, attachment.id);
         assert_eq!(frame.header.codec, VideoCodec::Hevc);
         assert!(frame.header.keyframe);

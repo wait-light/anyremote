@@ -60,6 +60,19 @@ mod native {
         fn CGEventPost(tap: u32, event: CGEventRef);
     }
 
+    unsafe extern "C" {
+        fn anyremote_macos_activate_pid(pid: i32);
+    }
+
+    pub(super) fn activate_pid(pid: u32) {
+        if let Ok(pid_i32) = i32::try_from(pid)
+            && pid_i32 > 0
+        {
+            // SAFETY: Calls AppKit `NSRunningApplication` activation helper for a live PID.
+            unsafe { anyremote_macos_activate_pid(pid_i32) };
+        }
+    }
+
     pub(super) fn ensure_accessibility() -> Result<(), HostError> {
         // SAFETY: Read-only Accessibility trust query.
         if unsafe { AXIsProcessTrusted() } {
@@ -252,6 +265,39 @@ pub fn hid_to_macos_vk(key: PhysicalKey) -> Option<u16> {
         0x2A => 0x33, // Backspace
         0x2B => 0x30, // Tab
         0x2C => 0x31, // Space
+        0x2D => 0x1B, // Minus
+        0x2E => 0x18, // Equal
+        0x2F => 0x21, // LeftBracket
+        0x30 => 0x1E, // RightBracket
+        0x31 => 0x2A, // Backslash
+        0x33 => 0x29, // Semicolon
+        0x34 => 0x27, // Quote
+        0x35 => 0x32, // Grave
+        0x36 => 0x2B, // Comma
+        0x37 => 0x2F, // Period
+        0x38 => 0x2C, // Slash
+        0x39 => 0x39, // CapsLock
+        0x3A => 0x7A, // F1
+        0x3B => 0x78, // F2
+        0x3C => 0x63, // F3
+        0x3D => 0x76, // F4
+        0x3E => 0x60, // F5
+        0x3F => 0x61, // F6
+        0x40 => 0x62, // F7
+        0x41 => 0x64, // F8
+        0x42 => 0x65, // F9
+        0x43 => 0x6D, // F10
+        0x44 => 0x67, // F11
+        0x45 => 0x6F, // F12
+        0x4A => 0x73, // Home
+        0x4B => 0x74, // PageUp
+        0x4C => 0x75, // ForwardDelete
+        0x4D => 0x77, // End
+        0x4E => 0x79, // PageDown
+        0x4F => 0x7C, // RightArrow
+        0x50 => 0x7B, // LeftArrow
+        0x51 => 0x7D, // DownArrow
+        0x52 => 0x7E, // UpArrow
         0xE0 => 0x3B, // LeftControl
         0xE1 => 0x38, // LeftShift
         0xE2 => 0x3A, // LeftAlt
@@ -273,6 +319,15 @@ pub struct MacInputInjector {
 impl MacInputInjector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Brings the target macOS application process to the foreground so injected
+    /// keyboard events route to its active window.
+    pub fn activate_pid(pid: u32) {
+        #[cfg(target_os = "macos")]
+        native::activate_pid(pid);
+        #[cfg(not(target_os = "macos"))]
+        let _ = pid;
     }
 
     pub fn set_cursor_point(&mut self, point_pt: [f64; 2]) {

@@ -332,12 +332,11 @@ mod native {
                 {
                     continue;
                 }
-                // Filter out invisible/helper layer-0 windows that lack a title.
-                let Some(title) =
-                    dict_string(dict, c"kCGWindowName").filter(|s| !s.trim().is_empty())
-                else {
-                    continue;
-                };
+                // Keep normal user windows even when an app leaves `kCGWindowName` empty
+                // (common for Electron, terminal, and some native macOS windows).
+                let title = dict_string(dict, c"kCGWindowName")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| owner.clone());
                 if out.len() >= 32 {
                     break;
                 }

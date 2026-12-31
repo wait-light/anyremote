@@ -651,11 +651,13 @@ fn create_remote_anchor(
             project: Box::new(move |parent, replay| {
                 let directory = app.state::<Host>().snapshot()?;
                 let reader = (directory.mode == "remote").then(|| reader.clone());
+                // Do not auto-create taskbar preview proxy HWNDs for unmapped remote windows:
+                // only windows explicitly mapped by the user should appear on the Windows taskbar.
                 install_group(
                     parent,
                     &target_backend,
                     &target_aumid,
-                    entries_for_backend(&directory, &target_backend),
+                    Vec::new(),
                     callbacks.clone(),
                     replay,
                     reader,
@@ -858,6 +860,7 @@ pub(super) fn sync_proxy_aspect_size(hwnd: HWND, aspect: Option<(u32, u32)>) {
     }
 }
 
+#[cfg(test)]
 fn entries_for_backend(directory: &Directory, backend_id: &str) -> Vec<Entry> {
     let online = directory
         .backends

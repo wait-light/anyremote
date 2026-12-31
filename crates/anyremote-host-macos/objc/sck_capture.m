@@ -1,3 +1,4 @@
+#import <AppKit/AppKit.h>
 #import <CoreAudio/CoreAudioTypes.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
@@ -468,6 +469,19 @@ void anyremote_sck_audio_stop_and_destroy(void *raw_handle) {
             dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC));
             dispatch_semaphore_wait(sem, timeout);
             delegate.stream = nil;
+        }
+    }
+}
+
+void anyremote_macos_activate_pid(int32_t pid) {
+    if (pid <= 0) {
+        return;
+    }
+    @autoreleasepool {
+        NSRunningApplication *app =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        if (app != nil) {
+            [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
         }
     }
 }
