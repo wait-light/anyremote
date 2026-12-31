@@ -2,7 +2,7 @@
 use tauri::{AppHandle, Emitter, Manager, Theme, WebviewWindow, WindowEvent, window::Color};
 #[cfg(not(windows))]
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
@@ -126,6 +126,58 @@ pub struct Shortcut(std::sync::Mutex<Option<hotkey::Shortcut>>);
 static SHORTCUT_UNAVAILABLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(target_os = "macos")]
+fn install_macos_menu(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let open_launcher = MenuItem::with_id(app, "open-launcher", "打开启动器", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "open-settings", "设置…", true, Some("CmdOrCtrl+,"))?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let hide = PredefinedMenuItem::hide(app, Some("隐藏 AnyRemote"))?;
+    let hide_others = PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?;
+    let show_all = PredefinedMenuItem::show_all(app, Some("全部显示"))?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 AnyRemote", true, Some("CmdOrCtrl+Q"))?;
+
+    let app_submenu = Submenu::with_items(
+        app,
+        "AnyRemote",
+        true,
+        &[
+            &open_launcher,
+            &settings,
+            &sep1,
+            &hide,
+            &hide_others,
+            &show_all,
+            &sep2,
+            &quit,
+        ],
+    )?;
+
+    let undo = PredefinedMenuItem::undo(app, None)?;
+    let redo = PredefinedMenuItem::redo(app, None)?;
+    let edit_sep = PredefinedMenuItem::separator(app)?;
+    let cut = PredefinedMenuItem::cut(app, None)?;
+    let copy = PredefinedMenuItem::copy(app, None)?;
+    let paste = PredefinedMenuItem::paste(app, None)?;
+    let select_all = PredefinedMenuItem::select_all(app, None)?;
+    let edit_submenu = Submenu::with_items(
+        app,
+        "编辑",
+        true,
+        &[&undo, &redo, &edit_sep, &cut, &copy, &paste, &select_all],
+    )?;
+
+    let menu = Menu::with_items(app, &[&app_submenu, &edit_submenu])?;
+    app.set_menu(menu)?;
+    app.on_menu_event(|app, event| match event.id.as_ref() {
+        "open-launcher" => show_or_report(app),
+        "open-settings" => show_settings_or_report(app, "general"),
+        "quit" => app.exit(0),
+        _ => {}
+    });
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, tauri::Error> {
     let settings = MenuItem::with_id(app, "open-settings", "设置...", true, None::<&str>)?;
@@ -200,6 +252,21 @@ pub fn initialize(
     window: &WebviewWindow,
 ) -> Result<(), Box<dyn std::error::Error>> {
     update_background(window, window.theme()?);
+    #[cfg(target_os = "macos")]
+    {
+        use window_vibrancy::{NSVisualEffectMaterial, NSVisualEffectState, apply_vibrancy};
+        if let Err(error) = apply_vibrancy(
+            window,
+            NSVisualEffectMaterial::HudWindow,
+            Some(NSVisualEffectState::Active),
+            Some(16.0),
+        ) {
+            diagnostic!("Cannot apply macOS vibrancy: {error}");
+        }
+        if let Err(error) = install_macos_menu(app) {
+            diagnostic!("Cannot install macOS menu bar: {error}");
+        }
+    }
     #[cfg(windows)]
     {
         // SAFETY: read-only current thread ID query on the main UI thread.
@@ -469,6 +536,12 @@ pub(crate) fn hide(window: &WebviewWindow) -> Result<(), tauri::Error> {
 }
 
 fn update_background(window: &WebviewWindow, theme: Theme) {
+    #[cfg(target_os = "macos")]
+    let color = {
+        let _ = theme;
+        Color(0, 0, 0, 0)
+    };
+    #[cfg(not(target_os = "macos"))]
     let color = match theme {
         Theme::Dark => Color(38, 38, 38, 255),
         _ => Color(255, 255, 255, 255),

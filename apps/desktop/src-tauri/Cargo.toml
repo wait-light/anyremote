@@ -31,6 +31,7 @@ uuid = { version = "1", features = ["serde", "v4"] }
 anyremote-client-macos = { path = "../../../crates/anyremote-client-macos" }
 anyremote-host-core = { path = "../../../crates/anyremote-host-core" }
 anyremote-host-macos = { path = "../../../crates/anyremote-host-macos" }
+window-vibrancy = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 anyremote-debug-client = { path = "../../debug-client" }

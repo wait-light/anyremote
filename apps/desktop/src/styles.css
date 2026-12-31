@@ -16,6 +16,30 @@
   background: light-dark(#ffffff, #262626);
   --accent: light-dark(#2470c9, #5aa6eb);
 }
+:root[data-platform='macos'],
+:root[data-platform='macos']:has(.launcher-host),
+:root[data-platform='macos'] body,
+:root[data-platform='macos'] #root {
+  background: transparent;
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
+    'Helvetica Neue', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+:root[data-platform='macos'] .launcher-host {
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
+    'Helvetica Neue', system-ui, sans-serif;
+  user-select: none;
+  -webkit-user-select: none;
+}
+:root[data-platform='macos'] input,
+:root[data-platform='macos'] textarea,
+:root[data-platform='macos'] code {
+  user-select: text;
+  -webkit-user-select: text;
+}
 :root:has(.launcher-host.desktop),
 :root:has(.launcher-host.desktop) body,
 :root:has(.launcher-host.desktop) #root {

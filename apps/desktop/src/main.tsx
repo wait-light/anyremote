@@ -41,7 +41,12 @@ class ErrorBoundary extends Component<
 }
 
 function createGateway() {
-  if (isTauri()) return new DesktopGateway();
+  if (isTauri()) {
+    if (/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)) {
+      document.documentElement.dataset.platform = 'macos';
+    }
+    return new DesktopGateway();
+  }
   if (isShowcaseMode()) {
     const options = parseShowcaseOptions();
     applyShowcaseDocumentAttributes(options);

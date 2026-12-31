@@ -40,6 +40,76 @@
     sans-serif;
 }
 
+/* Native macOS vibrancy & HUD material polish (preserves Carbon palette roles & >=4.5:1 contrast). */
+:root[data-platform='macos'] .launcher {
+  --launcher-surface: light-dark(rgb(255 255 255 / 0.72), rgb(30 30 34 / 0.72));
+  --launcher-footer: light-dark(rgb(244 244 246 / 0.56), rgb(20 20 24 / 0.54));
+  --launcher-line: light-dark(rgb(0 0 0 / 0.09), rgb(255 255 255 / 0.13));
+  --launcher-selected: light-dark(rgb(0 0 0 / 0.075), rgb(255 255 255 / 0.11));
+  --launcher-hover: light-dark(rgb(0 0 0 / 0.045), rgb(255 255 255 / 0.065));
+  --radius-sm: 7px;
+  --radius-md: 9px;
+  --radius-lg: 12px;
+  border-radius: 16px;
+  box-shadow:
+    inset 0 0 0 0.5px
+      light-dark(rgb(255 255 255 / 0.75), rgb(255 255 255 / 0.18)),
+    inset 0 1px 0 0 light-dark(rgb(255 255 255 / 0.55), rgb(255 255 255 / 0.08));
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
+    'Helvetica Neue', system-ui, sans-serif;
+  font-size: 13.5px;
+  letter-spacing: -0.01em;
+}
+
+:root[data-platform='macos'] .launcher-search-row {
+  border-bottom-width: 0.5px;
+}
+
+:root[data-platform='macos'] .launcher-footer {
+  border-top-width: 0.5px;
+  backdrop-filter: saturate(160%);
+  -webkit-backdrop-filter: saturate(160%);
+}
+
+:root[data-platform='macos'] .launcher-group-title {
+  background: light-dark(rgb(255 255 255 / 0.82), rgb(30 30 34 / 0.82));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+:root[data-platform='macos'] .launcher-main::-webkit-scrollbar,
+:root[data-platform='macos'] .launcher-action-list::-webkit-scrollbar,
+:root[data-platform='macos'] .remote-page-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+:root[data-platform='macos'] .launcher-main::-webkit-scrollbar-thumb,
+:root[data-platform='macos'] .launcher-action-list::-webkit-scrollbar-thumb,
+:root[data-platform='macos'] .remote-page-body::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: light-dark(rgb(0 0 0 / 0.22), rgb(255 255 255 / 0.24));
+}
+
+:root[data-platform='macos'] .launcher kbd {
+  border-radius: 5px;
+  background: light-dark(rgb(0 0 0 / 0.045), rgb(255 255 255 / 0.09));
+  border-color: light-dark(rgb(0 0 0 / 0.12), rgb(255 255 255 / 0.16));
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-platform='macos'] .launcher {
+    --launcher-surface: light-dark(#ffffff, #262626);
+    --launcher-footer: light-dark(#f4f4f4, #161616);
+  }
+  :root[data-platform='macos'] .launcher-group-title {
+    background: var(--launcher-surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
 .launcher :where(button, input) {
   color: inherit;
   font: inherit;
