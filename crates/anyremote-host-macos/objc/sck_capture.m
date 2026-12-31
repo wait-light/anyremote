@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreAudio/CoreAudioTypes.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
@@ -498,9 +499,64 @@ void anyremote_sck_audio_stop_and_destroy(void *raw_handle) {
     }
 }
 
-void anyremote_macos_activate_pid(int32_t pid) {
+void anyremote_macos_activate_window(int32_t pid, int32_t origin_x, int32_t origin_y, bool has_origin) {
     if (pid <= 0) {
         return;
+    }
+    @autoreleasepool {
+        // Use Accessibility API (`kAXFrontmostAttribute` + `kAXRaiseAction`) which
+        // reliably brings background/covered windows and apps to the foreground on
+        // macOS 14–27 even when AnyRemote itself is not the frontmost process.
+        if (AXIsProcessTrusted()) {
+            AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)pid);
+            if (appElem != NULL) {
+                AXUIElementSetAttributeValue(appElem, kAXFrontmostAttribute, kCFBooleanTrue);
+
+                CFTypeRef windowsVal = NULL;
+                if (AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &windowsVal) == kAXErrorSuccess
+                    && windowsVal != NULL
+                    && CFGetTypeID(windowsVal) == CFArrayGetTypeID()) {
+                    CFArrayRef windows = (CFArrayRef)windowsVal;
+                    CFIndex count = CFArrayGetCount(windows);
+                    AXUIElementRef bestWin = NULL;
+                    double bestDist = 1e18;
+                    for (CFIndex i = 0; i < count; i++) {
+                        AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
+                        if (win == NULL) {
+                            continue;
+                        }
+                        if (!has_origin) {
+                            bestWin = win;
+                            break;
+                        }
+                        CFTypeRef posVal = NULL;
+                        if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &posVal) == kAXErrorSuccess
+                            && posVal != NULL) {
+                            CGPoint pos = CGPointZero;
+                            if (AXValueGetValue((AXValueRef)posVal, kAXValueCGPointType, &pos)) {
+                                double dx = pos.x - (double)origin_x;
+                                double dy = pos.y - (double)origin_y;
+                                double dist = dx * dx + dy * dy;
+                                if (dist < bestDist) {
+                                    bestDist = dist;
+                                    bestWin = win;
+                                }
+                            }
+                            CFRelease(posVal);
+                        } else if (bestWin == NULL) {
+                            bestWin = win;
+                        }
+                    }
+                    if (bestWin != NULL) {
+                        AXUIElementSetAttributeValue(bestWin, kAXMinimizedAttribute, kCFBooleanFalse);
+                        AXUIElementSetAttributeValue(bestWin, kAXMainAttribute, kCFBooleanTrue);
+                        AXUIElementPerformAction(bestWin, kAXRaiseAction);
+                    }
+                    CFRelease(windowsVal);
+                }
+                CFRelease(appElem);
+            }
+        }
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {

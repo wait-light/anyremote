@@ -336,11 +336,11 @@ impl MacHostServer {
         // Spawn bidirectional lazy clipboard sync (`ARC1`) acceptor for this link.
         let clipboard_task = spawn_clipboard_sync_task(link.connection.clone());
 
-        type AttachmentOriginMap = Arc<Mutex<HashMap<u64, ([i32; 2], f64)>>>;
+        type AttachmentOriginMap = Arc<Mutex<HashMap<u64, ([i32; 2], f64, Option<u32>)>>>;
         type AttachmentKeyframeMap = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
-        // Shared map of active attachment ID -> `(origin_pt, input_scale)` so the
+        // Shared map of active attachment ID -> `(origin_pt, input_scale, window_pid)` so the
         // input task translates image-local pixels into macOS global 1x CoreGraphics
-        // screen points (window streams are 1x points; Retina desktop streams are `dpi/96`x pixels).
+        // screen points and raises the target window before injecting clicks.
         let attachment_origins: AttachmentOriginMap = Arc::new(Mutex::new(HashMap::new()));
         let input_origins = attachment_origins.clone();
         // Shared map of active attachment ID -> stream `force_keyframe` flag so
@@ -359,12 +359,12 @@ impl MacHostServer {
             let mut text_window_id = 1u64;
 
             while let Ok(req) = read_message::<_, InputRequest>(&mut input_recv).await {
-                let (origin, input_scale) = input_origins
+                let (origin, input_scale, target_pid) = input_origins
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&req.attachment)
                     .copied()
-                    .unwrap_or(([0, 0], 1.0));
+                    .unwrap_or(([0, 0], 1.0, None));
                 if let InputCommand::Text { command, .. } = &req.command {
                     // Expose a `can_insert: true, supported: false` virtual text context so
                     // Windows activates its native IME candidate window locally and delivers
@@ -471,8 +471,7 @@ impl MacHostServer {
                     &mut pointer_injector,
                     &mut text_host,
                     &mut buttons,
-                    origin,
-                    input_scale,
+                    (origin, input_scale, target_pid),
                     &req.command,
                 );
                 let snapshot = InputSnapshot {
@@ -571,9 +570,12 @@ impl MacHostServer {
                                 for (att_id, win_info) in attachment_windows.iter_mut() {
                                     if win_info.window_id == updated.window_id {
                                         *win_info = updated.clone();
+                                        let pid = u32::try_from(updated.app_id)
+                                            .ok()
+                                            .filter(|&p| p != 0);
                                         origins.insert(
                                             *att_id,
-                                            (updated.geometry.capture_origin, 1.0),
+                                            (updated.geometry.capture_origin, 1.0, pid),
                                         );
                                     }
                                 }
@@ -794,7 +796,7 @@ impl MacHostServer {
                     attachment_origins
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(att_id, (display_origin_pt, display_scale));
+                        .insert(att_id, (display_origin_pt, display_scale, None));
                     let attachment = Attachment {
                         id: att_id,
                         connection_id,
@@ -862,16 +864,16 @@ impl MacHostServer {
 
                     let att_id = next_attachment_id;
                     next_attachment_id += 1;
-                    if let Ok(pid) = u32::try_from(win.app_id)
-                        && pid != 0
-                    {
+                    let win_pid = u32::try_from(win.app_id).ok().filter(|&p| p != 0);
+                    if let Some(pid) = win_pid {
                         attachment_pids.insert(att_id, pid);
+                        MacInputInjector::activate_window(pid, Some(win.geometry.capture_origin));
                     }
                     attachment_windows.insert(att_id, win.clone());
                     attachment_origins
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(att_id, (win.geometry.capture_origin, 1.0));
+                        .insert(att_id, (win.geometry.capture_origin, 1.0, win_pid));
                     let attachment = Attachment {
                         id: att_id,
                         connection_id,
@@ -960,7 +962,10 @@ impl MacHostServer {
                 Command::Activate { attachment } => {
                     if let Some(mut win) = attachment_windows.get(&attachment).cloned() {
                         if let Some(&pid) = attachment_pids.get(&attachment) {
-                            MacInputInjector::activate_pid(pid);
+                            MacInputInjector::activate_window(
+                                pid,
+                                Some(win.geometry.capture_origin),
+                            );
                         }
                         // Trigger a fresh frame with `mapping_id > barrier.mapping` so
                         // `ClientCore::input` immediately completes `Handshake::Mapping -> Ready`
@@ -1444,8 +1449,7 @@ fn apply_input_command(
     injector: &mut MacInputInjector,
     text_host: &mut MacRemoteTextHost,
     buttons: &mut Buttons,
-    origin: [i32; 2],
-    input_scale: f64,
+    (origin, input_scale, target_pid): ([i32; 2], f64, Option<u32>),
     cmd: &InputCommand,
 ) -> (Option<u64>, InputOutcome) {
     let scale = if input_scale.is_finite() && input_scale > 0.0 {
@@ -1458,6 +1462,22 @@ fn apply_input_command(
             f64::from(origin[0]) + f64::from(point[0]) / scale,
             f64::from(origin[1]) + f64::from(point[1]) / scale,
         ]
+    };
+    let ensure_front_for_click = |screen: [f64; 2]| {
+        if let Some(pid) = target_pid {
+            // Window mode: raise the mapped window if another macOS window is covering it.
+            if let Some((top_pid, _)) = MacDesktopObserver::window_at_point(screen[0], screen[1])
+                && top_pid != pid
+            {
+                MacInputInjector::activate_window(pid, Some(origin));
+            }
+        } else if let Some((top_pid, top_origin)) =
+            MacDesktopObserver::window_at_point(screen[0], screen[1])
+        {
+            // Desktop mode: bring the clicked window's application to frontmost so
+            // unfocused windows become active on click under `kCGSessionEventTap`.
+            MacInputInjector::activate_window(top_pid, Some(top_origin));
+        }
     };
     match cmd {
         InputCommand::Text { command, .. } => {
@@ -1509,6 +1529,7 @@ fn apply_input_command(
                 return (Some(*sequence), reject_input(err));
             }
             let screen = to_screen(*point);
+            ensure_front_for_click(screen);
             let _ = injector.move_pointer(screen, false);
             injector.set_cursor_point(screen);
             let btn: Button = (*button).into();
@@ -1528,6 +1549,7 @@ fn apply_input_command(
         } => {
             let screen = to_screen(*point);
             if *down {
+                ensure_front_for_click(screen);
                 let _ = injector.move_pointer(screen, false);
             }
             injector.set_cursor_point(screen);

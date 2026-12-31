@@ -141,6 +141,51 @@ mod native {
         if ok != 0 { Some(out) } else { None }
     }
 
+    pub(super) fn window_at_point(x: f64, y: f64) -> Option<(u32, [i32; 2])> {
+        // SAFETY: Queries CoreGraphics for visible non-desktop windows in front-to-back z-order.
+        let list = unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) };
+        if list.is_null() {
+            return None;
+        }
+        let mut found = None;
+        // SAFETY: Iterates front-to-back over visible windows and releases `list`.
+        unsafe {
+            let count = CFArrayGetCount(list);
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(list, i);
+                if dict.is_null() {
+                    continue;
+                }
+                if dict_i64(dict, c"kCGWindowLayer").unwrap_or(-1) != 0 {
+                    continue;
+                }
+                let alpha = dict_f64(dict, c"kCGWindowAlpha").unwrap_or(1.0);
+                if alpha <= 0.01 {
+                    continue;
+                }
+                let Some(rect) = dict_rect(dict, c"kCGWindowBounds") else {
+                    continue;
+                };
+                if x >= rect.origin.x
+                    && x < rect.origin.x + rect.size.width
+                    && y >= rect.origin.y
+                    && y < rect.origin.y + rect.size.height
+                    && let Some(pid) = dict_i64(dict, c"kCGWindowOwnerPID")
+                    && pid > 0
+                    && pid != std::process::id() as i64
+                {
+                    found = Some((
+                        pid as u32,
+                        [rect.origin.x.round() as i32, rect.origin.y.round() as i32],
+                    ));
+                    break;
+                }
+            }
+            CFRelease(list);
+        }
+        found
+    }
+
     pub(super) fn window_exists(window_id: u64) -> bool {
         let Ok(wid) = u32::try_from(window_id) else {
             return false;
@@ -397,6 +442,20 @@ pub struct MacDesktopObserver {
 impl MacDesktopObserver {
     pub fn new() -> Self {
         Self { revision: 1 }
+    }
+
+    /// Returns `(pid, origin_pt)` for the topmost visible layer-0 macOS window
+    /// containing global screen point `(x, y)`.
+    pub fn window_at_point(x: f64, y: f64) -> Option<(u32, [i32; 2])> {
+        #[cfg(target_os = "macos")]
+        {
+            native::window_at_point(x, y)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (x, y);
+            None
+        }
     }
 
     /// Returns `true` if the given macOS `CGWindowID` still exists in CoreGraphics

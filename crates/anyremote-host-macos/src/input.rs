@@ -92,15 +92,24 @@ mod native {
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 
     unsafe extern "C" {
-        fn anyremote_macos_activate_pid(pid: i32);
+        fn anyremote_macos_activate_window(
+            pid: i32,
+            origin_x: i32,
+            origin_y: i32,
+            has_origin: bool,
+        );
     }
 
-    pub(super) fn activate_pid(pid: u32) {
+    pub(super) fn activate_window(pid: u32, origin: Option<[i32; 2]>) {
         if let Ok(pid_i32) = i32::try_from(pid)
             && pid_i32 > 0
         {
-            // SAFETY: Calls AppKit `NSRunningApplication` activation helper for a live PID.
-            unsafe { anyremote_macos_activate_pid(pid_i32) };
+            let (ox, oy, has) = match origin {
+                Some([x, y]) => (x, y, true),
+                None => (0, 0, false),
+            };
+            // SAFETY: Calls Accessibility + AppKit window activation helper for a live PID.
+            unsafe { anyremote_macos_activate_window(pid_i32, ox, oy, has) };
         }
     }
 
@@ -436,13 +445,14 @@ impl MacInputInjector {
         }
     }
 
-    /// Brings the target macOS application process to the foreground so injected
-    /// keyboard events route to its active window.
-    pub fn activate_pid(pid: u32) {
+    /// Brings the target macOS application process and matching window to the
+    /// foreground via Accessibility (`kAXFrontmostAttribute` + `kAXRaiseAction`)
+    /// so clicks and keyboard events route to it even when previously covered.
+    pub fn activate_window(pid: u32, origin: Option<[i32; 2]>) {
         #[cfg(target_os = "macos")]
-        native::activate_pid(pid);
+        native::activate_window(pid, origin);
         #[cfg(not(target_os = "macos"))]
-        let _ = pid;
+        let _ = (pid, origin);
     }
 
     pub fn set_cursor_point(&mut self, point_pt: [f64; 2]) {
