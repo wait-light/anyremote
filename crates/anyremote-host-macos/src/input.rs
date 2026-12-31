@@ -7,12 +7,16 @@ use anyremote_input::{Button, ButtonBackend, KeyIdentity, KeyboardBackend, Physi
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
-    use std::{ffi::c_void, ptr};
+    use std::ffi::c_void;
 
     type CGEventRef = *mut c_void;
     type CGEventSourceRef = *const c_void;
-    const K_CG_HID_EVENT_TAP: u32 = 0;
+    // kCGSessionEventTap (1) delivers synthetic HID events directly into the
+    // active GUI login session (unlike kCGHIDEventTap which can be restricted
+    // for non-root processes on recent macOS versions).
+    const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_EVENT_SOURCE_STATE_COMBINED: i32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -33,6 +37,9 @@ mod native {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        fn CGPreflightPostEventAccess() -> bool;
+        fn CGRequestPostEventAccess() -> bool;
+        fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
         fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
         fn CGEventCreateKeyboardEvent(
             source: CGEventSourceRef,
@@ -62,6 +69,16 @@ mod native {
         fn CGEventPost(tap: u32, event: CGEventRef);
     }
 
+    fn create_event_source() -> CGEventSourceRef {
+        // SAFETY: Creates a CoreGraphics event source for the HID system state.
+        unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) }
+    }
+
+    pub(super) fn post_event_access() -> bool {
+        // SAFETY: Read-only CoreGraphics TCC check.
+        unsafe { CGPreflightPostEventAccess() }
+    }
+
     // kCGMouseEventClickState = 1
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 
@@ -79,10 +96,13 @@ mod native {
     }
 
     pub(super) fn ensure_accessibility() -> Result<(), HostError> {
-        // SAFETY: Read-only Accessibility trust query.
-        if unsafe { AXIsProcessTrusted() } {
+        // SAFETY: Read-only Accessibility & PostEvent trust queries.
+        let trusted = unsafe { AXIsProcessTrusted() || CGPreflightPostEventAccess() };
+        if trusted {
             Ok(())
         } else {
+            // SAFETY: Triggers system prompt if not yet granted.
+            let _ = unsafe { CGRequestPostEventAccess() };
             Err(HostError::PermissionDenied {
                 capability: "macos_accessibility",
                 source: None,
@@ -97,15 +117,19 @@ mod native {
 
     pub(super) fn post_key(keycode: u16, down: bool) -> Result<(), HostError> {
         ensure_accessibility()?;
+        let src = create_event_source();
         // SAFETY: Creates and immediately posts/releases a keyboard CGEvent.
         unsafe {
-            let ev = CGEventCreateKeyboardEvent(ptr::null(), keycode, down);
+            let ev = CGEventCreateKeyboardEvent(src, keycode, down);
+            if !src.is_null() {
+                CFRelease(src);
+            }
             if ev.is_null() {
                 return Err(HostError::Native(
                     "CGEventCreateKeyboardEvent failed".into(),
                 ));
             }
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -116,27 +140,35 @@ mod native {
             return Ok(());
         }
         ensure_accessibility()?;
+        let src = create_event_source();
         // Apple's `CGEventKeyboardSetUnicodeString` safely accepts up to 20 UTF-16 code units per event.
         for chunk in utf16.chunks(20) {
             // SAFETY: Creates keydown/keyup CGEvents with valid UTF-16 slice pointer and posts/releases them.
             unsafe {
-                let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
+                let down = CGEventCreateKeyboardEvent(src, 0, true);
                 if down.is_null() {
+                    if !src.is_null() {
+                        CFRelease(src);
+                    }
                     return Err(HostError::Native(
                         "CGEventCreateKeyboardEvent(unicode down) failed".into(),
                     ));
                 }
                 CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
-                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CGEventPost(K_CG_SESSION_EVENT_TAP, down);
                 CFRelease(down.cast());
 
-                let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
+                let up = CGEventCreateKeyboardEvent(src, 0, false);
                 if !up.is_null() {
                     CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
-                    CGEventPost(K_CG_HID_EVENT_TAP, up);
+                    CGEventPost(K_CG_SESSION_EVENT_TAP, up);
                     CFRelease(up.cast());
                 }
             }
+        }
+        if !src.is_null() {
+            // SAFETY: Release event source created above.
+            unsafe { CFRelease(src) };
         }
         Ok(())
     }
@@ -161,10 +193,11 @@ mod native {
             (Button::X2, true) => (25u32, 4u32),
             (Button::X2, false) => (26u32, 4u32),
         };
+        let src = create_event_source();
         // SAFETY: Creates, tags click state, and immediately posts/releases a mouse CGEvent.
         unsafe {
             let ev = CGEventCreateMouseEvent(
-                ptr::null(),
+                src,
                 ev_type,
                 CGPoint {
                     x: point[0],
@@ -172,11 +205,14 @@ mod native {
                 },
                 cg_btn,
             );
+            if !src.is_null() {
+                CFRelease(src);
+            }
             if ev.is_null() {
                 return Err(HostError::Native("CGEventCreateMouseEvent failed".into()));
             }
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state.max(1));
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -186,10 +222,11 @@ mod native {
         ensure_accessibility()?;
         // kCGEventMouseMoved = 5, kCGEventLeftMouseDragged = 6
         let ev_type = if left_drag { 6u32 } else { 5u32 };
+        let src = create_event_source();
         // SAFETY: Creates and immediately posts/releases a pointer motion CGEvent.
         unsafe {
             let ev = CGEventCreateMouseEvent(
-                ptr::null(),
+                src,
                 ev_type,
                 CGPoint {
                     x: point[0],
@@ -197,12 +234,15 @@ mod native {
                 },
                 0,
             );
+            if !src.is_null() {
+                CFRelease(src);
+            }
             if ev.is_null() {
                 return Err(HostError::Native(
                     "CGEventCreateMouseEvent(move) failed".into(),
                 ));
             }
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -220,15 +260,19 @@ mod native {
             (delta / 40).clamp(-32, -1)
         };
         let (v, h) = if horizontal { (0, lines) } else { (lines, 0) };
+        let src = create_event_source();
         // SAFETY: Calls non-variadic `CGEventCreateScrollWheelEvent2` and posts/releases it.
         unsafe {
-            let ev = CGEventCreateScrollWheelEvent2(ptr::null(), 1, 2, v, h, 0);
+            let ev = CGEventCreateScrollWheelEvent2(src, 1, 2, v, h, 0);
+            if !src.is_null() {
+                CFRelease(src);
+            }
             if ev.is_null() {
                 return Err(HostError::Native(
                     "CGEventCreateScrollWheelEvent2 failed".into(),
                 ));
             }
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -336,6 +380,18 @@ pub struct MacInputInjector {
 impl MacInputInjector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns whether CoreGraphics `CGPreflightPostEventAccess()` is granted.
+    pub fn has_post_event_access() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            native::post_event_access()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     /// Brings the target macOS application process to the foreground so injected

@@ -348,6 +348,13 @@ impl MacHostServer {
             use std::io::Write as _;
             let mut diag_log = std::fs::File::create("/tmp/anyremote-macos-host-input.log").ok();
             let mut diag_count = 0u32;
+            if let Some(f) = diag_log.as_mut() {
+                let _ = writeln!(
+                    f,
+                    "post_event_access={}",
+                    MacInputInjector::has_post_event_access()
+                );
+            }
             let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
             let mut pointer_injector = MacInputInjector::new();
             let mut text_host = MacRemoteTextHost::new();
@@ -401,7 +408,10 @@ impl MacHostServer {
                     &req.command,
                 );
                 if diag_count < 80
-                    && !matches!(req.command, InputCommand::Hover { .. })
+                    && !matches!(
+                        req.command,
+                        InputCommand::Hover { .. } | InputCommand::PointerMove { .. }
+                    )
                     && let Some(f) = diag_log.as_mut()
                 {
                     diag_count += 1;
