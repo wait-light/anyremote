@@ -73,6 +73,23 @@ unsafe extern "C" {
         out_aq: *mut AudioQueueRef,
     ) -> OSStatus;
 
+    fn AudioQueueNewInput(
+        in_format: *const AudioStreamBasicDescription,
+        in_callback_proc: unsafe extern "C" fn(
+            *mut c_void,
+            AudioQueueRef,
+            AudioQueueBufferRef,
+            *const c_void,
+            u32,
+            *const c_void,
+        ),
+        in_user_data: *mut c_void,
+        in_callback_run_loop: *const c_void,
+        in_callback_run_loop_mode: *const c_void,
+        in_flags: u32,
+        out_aq: *mut AudioQueueRef,
+    ) -> OSStatus;
+
     fn AudioQueueAllocateBuffer(
         in_aq: AudioQueueRef,
         in_buffer_byte_size: u32,
@@ -269,16 +286,76 @@ impl Drop for MacAudioOutput {
     }
 }
 
-/// macOS microphone input backend reporting default input device metadata.
+struct InputCallbackState {
+    sink: Mutex<Box<dyn PcmCaptureSink>>,
+    stopping: AtomicBool,
+}
+
+unsafe extern "C" fn audio_queue_input_callback(
+    in_user_data: *mut c_void,
+    in_aq: AudioQueueRef,
+    in_buffer: AudioQueueBufferRef,
+    _in_start_time: *const c_void,
+    _in_num_packets: u32,
+    _in_packet_desc: *const c_void,
+) {
+    if in_user_data.is_null() || in_buffer.is_null() {
+        return;
+    }
+    // SAFETY: `in_user_data` is an `Arc::into_raw` pointer valid until `stop_capture` / `Drop`.
+    let state = unsafe { &*(in_user_data as *const InputCallbackState) };
+    if state.stopping.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `in_buffer` is a valid CoreAudio input buffer filled by AudioQueue.
+    unsafe {
+        let buf = &*in_buffer;
+        let sample_count = (buf.m_audio_data_byte_size as usize) / 2;
+        if !buf.m_audio_data.is_null() && sample_count > 0 {
+            let pcm = std::slice::from_raw_parts(buf.m_audio_data.cast::<i16>(), sample_count);
+            if let Ok(mut sink) = state.sink.lock() {
+                sink.on_pcm_48k_stereo(pcm);
+            }
+        }
+        let _ = AudioQueueEnqueueBuffer(in_aq, in_buffer, 0, ptr::null());
+    }
+}
+
+struct ActiveInputQueue {
+    queue: AudioQueueRef,
+    user_data_ptr: *const InputCallbackState,
+    state: Arc<InputCallbackState>,
+}
+
+// SAFETY: Exclusively owned by `MacAudioInput`; `AudioQueueStop`/`Dispose` serialize teardown.
+unsafe impl Send for ActiveInputQueue {}
+
+impl Drop for ActiveInputQueue {
+    fn drop(&mut self) {
+        self.state.stopping.store(true, Ordering::Release);
+        // SAFETY: Stop & dispose guarantee no further input callbacks fire before freeing `user_data_ptr`.
+        unsafe {
+            let _ = AudioQueueStop(self.queue, 1);
+            let _ = AudioQueueDispose(self.queue, 1);
+            drop(Arc::from_raw(self.user_data_ptr));
+        }
+    }
+}
+
+/// macOS microphone input backend powered by CoreAudio `AudioQueueNewInput`
+/// (48 kHz stereo S16LE, 10 ms buffers).
 #[derive(Default)]
 pub struct MacAudioInput {
-    capturing: bool,
-    sink: Option<Box<dyn PcmCaptureSink>>,
+    active: Option<ActiveInputQueue>,
 }
 
 impl MacAudioInput {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub const fn is_capturing(&self) -> bool {
+        self.active.is_some()
     }
 }
 
@@ -296,14 +373,82 @@ impl AudioInputBackend for MacAudioInput {
         _device_id: Option<&str>,
         sink: Box<dyn PcmCaptureSink>,
     ) -> Result<(), PlatformError> {
-        self.sink = Some(sink);
-        self.capturing = true;
+        self.stop_capture();
+        let format = AudioStreamBasicDescription {
+            m_sample_rate: SAMPLE_RATE,
+            m_format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+            m_format_flags: K_AUDIO_FORMAT_FLAG_S16_PACKED,
+            m_bytes_per_packet: BYTES_PER_FRAME,
+            m_frames_per_packet: 1,
+            m_bytes_per_frame: BYTES_PER_FRAME,
+            m_channels_per_frame: CHANNELS,
+            m_bits_per_channel: BITS_PER_CHANNEL,
+            m_reserved: 0,
+        };
+        let state = Arc::new(InputCallbackState {
+            sink: Mutex::new(sink),
+            stopping: AtomicBool::new(false),
+        });
+        let user_data_ptr = Arc::into_raw(state.clone());
+        let mut queue: AudioQueueRef = ptr::null_mut();
+
+        // SAFETY: Standard CoreAudio `AudioQueueNewInput` + allocate + enqueue + start.
+        let status = unsafe {
+            AudioQueueNewInput(
+                &format,
+                audio_queue_input_callback,
+                user_data_ptr.cast_mut().cast(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                &mut queue,
+            )
+        };
+        if status != 0 || queue.is_null() {
+            // SAFETY: Reclaim `Arc` since queue creation failed.
+            unsafe { drop(Arc::from_raw(user_data_ptr)) };
+            return Err(PlatformError::Native(Box::new(AudioOsError {
+                op: "AudioQueueNewInput",
+                status,
+            })));
+        }
+
+        // SAFETY: `queue` is a valid newly created input AudioQueue.
+        unsafe {
+            for _ in 0..NUM_QUEUE_BUFFERS {
+                let mut buf: AudioQueueBufferRef = ptr::null_mut();
+                let st = AudioQueueAllocateBuffer(queue, QUEUE_BUFFER_BYTES, &mut buf);
+                if st != 0 || buf.is_null() {
+                    let _ = AudioQueueDispose(queue, 1);
+                    drop(Arc::from_raw(user_data_ptr));
+                    return Err(PlatformError::Native(Box::new(AudioOsError {
+                        op: "AudioQueueAllocateBuffer(input)",
+                        status: st,
+                    })));
+                }
+                let _ = AudioQueueEnqueueBuffer(queue, buf, 0, ptr::null());
+            }
+            let st = AudioQueueStart(queue, ptr::null());
+            if st != 0 {
+                let _ = AudioQueueDispose(queue, 1);
+                drop(Arc::from_raw(user_data_ptr));
+                return Err(PlatformError::Native(Box::new(AudioOsError {
+                    op: "AudioQueueStart(input)",
+                    status: st,
+                })));
+            }
+        }
+
+        self.active = Some(ActiveInputQueue {
+            queue,
+            user_data_ptr,
+            state,
+        });
         Ok(())
     }
 
     fn stop_capture(&mut self) {
-        self.capturing = false;
-        self.sink = None;
+        self.active = None;
     }
 }
 

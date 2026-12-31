@@ -21,7 +21,7 @@ use anyremote_input::{Button, Buttons, KeyboardReceiver};
 use anyremote_session::{
     Attachment, AudioSender, CleanupResult, Command, ControlRequest, ErrorCode, Failure,
     InputCommand, InputDesktopState, InputOutcome, InputRequest, InputSnapshot, PROTOCOL_VERSION,
-    Server, ServerEvent, ServerTrust, ViewInfo, ViewTarget, WindowsSessionInfo,
+    Server, ServerEvent, ServerTrust, VideoStreamSender, ViewInfo, ViewTarget, WindowsSessionInfo,
     WindowsSessionState,
     audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
     clipboard_sync::{self, ClientStream, ClipboardFormat, FetchReply, OfferMessage, StreamOpen},
@@ -259,7 +259,7 @@ impl MacHostServer {
             workspace_launch: false,
             exclusive_session: false,
             tray_icons: false,
-            hover_pointer: false,
+            hover_pointer: true,
             cursor_shape: false,
             clipboard_sync: true,
             notifications: false,
@@ -307,16 +307,29 @@ impl MacHostServer {
         )
         .await?;
 
-        let displays: Vec<_> = self
+        let mut last_displays: Vec<_> = self
             .observer
             .snapshot_displays()
             .unwrap_or_default()
             .into_iter()
             .map(|d| d.info)
             .collect();
-        if !displays.is_empty() {
-            let _ = write_message(&mut ctrl_send, &ServerEvent::DisplaysChanged { displays }).await;
+        if !last_displays.is_empty() {
+            let _ = write_message(
+                &mut ctrl_send,
+                &ServerEvent::DisplaysChanged {
+                    displays: last_displays.clone(),
+                },
+            )
+            .await;
         }
+        let mut last_windows: Vec<_> = self
+            .observer
+            .snapshot_windows()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.info)
+            .collect();
 
         // Spawn bidirectional lazy clipboard sync (`ARC1`) acceptor for this link.
         let clipboard_task = spawn_clipboard_sync_task(link.connection.clone());
@@ -366,20 +379,106 @@ impl MacHostServer {
         let mut next_attachment_id = 1u64;
         let mut next_audio_generation = 1u64;
         let mut active_codec = VideoCodec::H264;
+        let mut persistent_video = false;
         let mut active_stream: Option<ActiveStream> = None;
         let mut active_audio: Option<ActiveAudioStream> = None;
         let mut attachment_pids: HashMap<u64, u32> = HashMap::new();
+        let mut directory_tick = tokio::time::interval(Duration::from_secs(2));
+        directory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        while let Ok(req) = read_message::<_, ControlRequest>(&mut ctrl_recv).await {
+        loop {
+            let req = tokio::select! {
+                _ = directory_tick.tick() => {
+                    let cur_displays: Vec<_> = self
+                        .observer
+                        .snapshot_displays()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|d| d.info)
+                        .collect();
+                    if cur_displays != last_displays {
+                        last_displays = cur_displays.clone();
+                        if write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::DisplaysChanged { displays: cur_displays },
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let cur_windows: Vec<_> = self
+                        .observer
+                        .snapshot_windows()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|w| w.info)
+                        .collect();
+                    if cur_windows != last_windows {
+                        let mut send_err = false;
+                        for old in &last_windows {
+                            if !cur_windows.iter().any(|w| w.window_id == old.window_id)
+                                && write_message(
+                                    &mut ctrl_send,
+                                    &ServerEvent::WindowClosed {
+                                        window_id: old.window_id,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                            {
+                                send_err = true;
+                                break;
+                            }
+                        }
+                        if !send_err {
+                            for win in &cur_windows {
+                                let changed = last_windows
+                                    .iter()
+                                    .find(|o| o.window_id == win.window_id)
+                                    .is_none_or(|o| o != win);
+                                if changed
+                                    && write_message(
+                                        &mut ctrl_send,
+                                        &ServerEvent::WindowChanged {
+                                            window: win.clone(),
+                                            root_translation: None,
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    send_err = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if send_err {
+                            break;
+                        }
+                        last_windows = cur_windows;
+                    }
+                    continue;
+                }
+                next_req = read_message::<_, ControlRequest>(&mut ctrl_recv) => match next_req {
+                    Ok(r) => r,
+                    Err(_) => break,
+                }
+            };
             match req.command {
-                Command::ConfigureVideo { codec, .. } => {
+                Command::ConfigureVideo {
+                    codec,
+                    persistent_stream,
+                } => {
                     active_codec = codec;
+                    persistent_video = persistent_stream;
                     let _ = write_message(
                         &mut ctrl_send,
                         &ServerEvent::VideoConfigured {
                             request_id: req.id,
                             codec,
-                            persistent_stream: false,
+                            persistent_stream,
                         },
                     )
                     .await;
@@ -469,7 +568,13 @@ impl MacHostServer {
                         },
                     )
                     .await;
-                    active_stream = Some(spawn_stream_task(att_id, target, media_sender.clone()));
+                    active_stream = Some(spawn_stream_task(
+                        att_id,
+                        target,
+                        media_sender.clone(),
+                        link.connection.clone(),
+                        persistent_video,
+                    ));
                 }
                 Command::Attach { window_id } => {
                     if let Some(old) = active_stream.take() {
@@ -528,7 +633,13 @@ impl MacHostServer {
                         },
                     )
                     .await;
-                    active_stream = Some(spawn_stream_task(att_id, target, media_sender.clone()));
+                    active_stream = Some(spawn_stream_task(
+                        att_id,
+                        target,
+                        media_sender.clone(),
+                        link.connection.clone(),
+                        persistent_video,
+                    ));
                 }
                 Command::RequestKeyframe { attachment } => {
                     if let Some(stream) = &active_stream
@@ -789,6 +900,8 @@ fn spawn_stream_task(
     attachment_id: u64,
     target: CaptureTargetDescriptor,
     mut media_sender: anyremote_session::MediaSender,
+    connection: quinn::Connection,
+    persistent_stream: bool,
 ) -> ActiveStream {
     let stop = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
@@ -831,6 +944,31 @@ fn spawn_stream_task(
 
     let send_stop = stop.clone();
     let task = tokio::spawn(async move {
+        if persistent_stream
+            && let Ok(stream) =
+                VideoStreamSender::open(&connection, true, Instant::now() + Duration::from_secs(2))
+                    .await
+        {
+            let (mut writer, mut acks) = stream.split();
+            let ack_task = tokio::spawn(async move {
+                while matches!(acks.recv_ack().await, Ok(Some(_))) {}
+                acks.finish();
+            });
+            while !send_stop.load(Ordering::Acquire) {
+                let Some(frame) = frame_rx.recv().await else {
+                    break;
+                };
+                let deadline = Instant::now() + Duration::from_secs(2);
+                if writer.write_frame(frame, deadline).await.is_err() {
+                    send_stop.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            writer.finish();
+            ack_task.abort();
+            return;
+        }
+
         while !send_stop.load(Ordering::Acquire) {
             let Some(frame) = frame_rx.recv().await else {
                 break;
@@ -906,6 +1044,9 @@ fn apply_input_command(
             }
         }
         InputCommand::Wheel {
+            delta, horizontal, ..
+        }
+        | InputCommand::HoverWheel {
             delta, horizontal, ..
         } => match injector.scroll(i32::from(*delta), *horizontal) {
             Ok(()) => (None, InputOutcome::Accepted),
@@ -990,7 +1131,9 @@ mod tests {
         write_message(&mut link.control.send, &cfg_video)
             .await
             .unwrap();
-        let configured: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        let configured = read_message::<_, ServerEvent>(&mut link.control.recv)
+            .await
+            .unwrap();
         assert!(matches!(
             configured,
             ServerEvent::VideoConfigured {

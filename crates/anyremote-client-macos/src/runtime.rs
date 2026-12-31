@@ -22,12 +22,12 @@ use anyremote_session::{
     AppInfo, Attachment, Command, ControlRequest, DisplayInfo, Identity, InputCommand,
     InputRequest, LauncherInfo, MediaPacket, RequestId, ServerEvent, TextCommand, WindowInfo,
     audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
-    clipboard_sync::{
-        self, ClientStream, ClipboardFormat, ClipboardOffer, FetchReply, OfferMessage, StreamOpen,
-    },
+    clipboard_sync::{self, ClipboardFormat, ClipboardOffer, FetchReply, OfferMessage, StreamOpen},
     connect,
     media::{VideoCodec, VideoFrame, VideoHeader},
-    read_message, write_message,
+    read_message,
+    uac::ServerStream,
+    write_message,
 };
 use std::{
     fs,
@@ -296,8 +296,9 @@ fn spawn_decode_worker(
         .expect("spawn VideoToolbox decode worker")
 }
 
-fn spawn_client_clipboard_task(
+fn spawn_client_server_stream_task(
     connection: quinn::Connection,
+    video_tx: mpsc::Sender<VideoFrame>,
     on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -372,49 +373,64 @@ fn spawn_client_clipboard_task(
             }
         });
 
-        // Serve host-initiated on-demand format fetches from local NSPasteboard.
-        while let Ok(client_stream) = ClientStream::accept(&connection).await {
-            let ClientStream::ClipboardSync(mut stream) = client_stream else {
-                continue;
-            };
-            let cb_srv = clipboard.clone();
-            tokio::spawn(async move {
-                let Ok(open) = stream.read_open().await else {
-                    return;
-                };
-                match open {
-                    StreamOpen::FetchFormat { generation, format } => {
-                        let bytes = {
-                            let guard = cb_srv.lock().unwrap_or_else(|e| e.into_inner());
-                            guard
-                                .cached_local_format(generation, format)
-                                .or_else(|| guard.read_local_format(format).ok())
-                                .unwrap_or_default()
+        // Demultiplex host-initiated bidirectional streams (`ARV2` persistent video & `ARC1` clipboard).
+        while let Ok(server_stream) = ServerStream::accept(&connection).await {
+            match server_stream {
+                ServerStream::Video(mut video_rx) => {
+                    let v_tx_stream = video_tx.clone();
+                    tokio::spawn(async move {
+                        while let Ok(Some(frame)) =
+                            video_rx.recv_frame(Duration::from_secs(10)).await
+                        {
+                            let _ = video_rx.ack_frame(frame.header.mapping_id).await;
+                            let _ = v_tx_stream.try_send(frame);
+                        }
+                    });
+                }
+                ServerStream::ClipboardSync(mut stream) => {
+                    let cb_srv = clipboard.clone();
+                    tokio::spawn(async move {
+                        let Ok(open) = stream.read_open().await else {
+                            return;
                         };
-                        if !bytes.is_empty() {
-                            let reply = FetchReply::Ok {
-                                size: bytes.len() as u64,
-                            };
-                            if write_message(stream.send_mut(), &reply).await.is_ok()
-                                && stream.send_mut().write_all(&bytes).await.is_ok()
-                            {
+                        match open {
+                            StreamOpen::FetchFormat { generation, format } => {
+                                let bytes = {
+                                    let guard = cb_srv.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard
+                                        .cached_local_format(generation, format)
+                                        .or_else(|| guard.read_local_format(format).ok())
+                                        .unwrap_or_default()
+                                };
+                                if !bytes.is_empty() {
+                                    let reply = FetchReply::Ok {
+                                        size: bytes.len() as u64,
+                                    };
+                                    if write_message(stream.send_mut(), &reply).await.is_ok()
+                                        && stream.send_mut().write_all(&bytes).await.is_ok()
+                                    {
+                                        let _ = stream.send_mut().finish();
+                                        stream.complete();
+                                    }
+                                } else {
+                                    let _ =
+                                        write_message(stream.send_mut(), &FetchReply::Unavailable)
+                                            .await;
+                                    let _ = stream.send_mut().finish();
+                                    stream.complete();
+                                }
+                            }
+                            _ => {
+                                let _ = write_message(stream.send_mut(), &FetchReply::Unavailable)
+                                    .await;
                                 let _ = stream.send_mut().finish();
                                 stream.complete();
                             }
-                        } else {
-                            let _ =
-                                write_message(stream.send_mut(), &FetchReply::Unavailable).await;
-                            let _ = stream.send_mut().finish();
-                            stream.complete();
                         }
-                    }
-                    _ => {
-                        let _ = write_message(stream.send_mut(), &FetchReply::Unavailable).await;
-                        let _ = stream.send_mut().finish();
-                        stream.complete();
-                    }
+                    });
                 }
-            });
+                _ => {}
+            }
         }
         rx_task.abort();
         tx_task.abort();
@@ -538,8 +554,9 @@ async fn run_client_loop(
                                     }
                                 }
                             });
-                            let clip_task = spawn_client_clipboard_task(
+                            let server_streams_task = spawn_client_server_stream_task(
                                 link.connection.clone(),
+                                v_tx.clone(),
                                 on_ev_clip,
                             );
                             let media_task = tokio::spawn(async move {
@@ -563,7 +580,7 @@ async fn run_client_loop(
                                 _ = input_writer => "input writer closed",
                                 _ = media_task => "media channel closed",
                             };
-                            clip_task.abort();
+                            server_streams_task.abort();
                             let _ = disc_tx.send("remote connection closed".into()).await;
                         }));
                     }

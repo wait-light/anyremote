@@ -42,6 +42,11 @@ export interface RemoteProfiles {
   connect(id: string): Promise<void>;
   disconnect(id: string): Promise<void>;
   pickIdentity(): Promise<string | null>;
+  switchViewMode?(
+    id: string,
+    mode: 'desktop' | 'window',
+    targetId?: number,
+  ): Promise<void>;
 }
 
 export type LocalServerSessionAction = 'returnControl' | 'restart';
@@ -59,6 +64,7 @@ export interface LocalServerGateway {
   ): Promise<LocalServerSnapshot>;
   setupService(draft: SetupServiceDraft): Promise<LocalServerSnapshot>;
   resetService?(): Promise<LocalServerSnapshot>;
+  openPrivacySettings?(pane: 'screenCapture' | 'accessibility'): Promise<void>;
   subscribeOpen?(listener: () => void): Promise<() => void>;
   subscribeChanged?(listener: () => void): Promise<() => void>;
 }

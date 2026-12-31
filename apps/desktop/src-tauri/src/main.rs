@@ -234,6 +234,8 @@ fn main() {
                 macos_local_server::setup_local_server_service,
                 #[cfg(target_os = "macos")]
                 macos_local_server::reset_local_server_service,
+                #[cfg(target_os = "macos")]
+                macos_local_server::open_macos_privacy_settings,
             ])
             .build(tauri::generate_context!())?
             .run(|app, event| {

@@ -735,6 +735,33 @@ pub(crate) async fn reset_local_server_service(
     server.snapshot()
 }
 
+/// Opens the macOS System Settings Privacy pane for Screen Recording or Accessibility.
+#[tauri::command]
+pub(crate) async fn open_macos_privacy_settings(
+    view: WebviewWindow,
+    pane: String,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    let url = match pane.as_str() {
+        "screenCapture" | "screen_capture" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        "accessibility" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
+        other => {
+            return Err(format!(
+                "unsupported macOS privacy pane '{other}' (expected 'screenCapture' or 'accessibility')"
+            ));
+        }
+    };
+    std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .spawn()
+        .map_err(|e| format!("failed to open macOS System Settings: {e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

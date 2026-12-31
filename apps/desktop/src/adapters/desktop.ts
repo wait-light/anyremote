@@ -45,6 +45,8 @@ export class DesktopGateway implements ClientGateway {
     connect: (id) => invoke('connect_remote_profile', { id }),
     disconnect: (id) => invoke('disconnect_remote_profile', { id }),
     pickIdentity: () => invoke('pick_remote_identity'),
+    switchViewMode: (id, mode, targetId) =>
+      invoke('switch_remote_view_mode', { id, mode, targetId }),
   };
   readonly localServer: LocalServerGateway = {
     snapshot: async () =>
@@ -83,6 +85,8 @@ export class DesktopGateway implements ClientGateway {
       localServerSnapshotSchema.parse(
         await invoke('reset_local_server_service'),
       ),
+    openPrivacySettings: (pane) =>
+      invoke('open_macos_privacy_settings', { pane }),
     subscribeOpen: async (listener) =>
       listen('open-local-server', () => listener()),
     subscribeChanged: async (listener) =>
