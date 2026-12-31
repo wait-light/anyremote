@@ -11,10 +11,10 @@ mod native {
 
     type CGEventRef = *mut c_void;
     type CGEventSourceRef = *const c_void;
-    // kCGSessionEventTap (1) delivers synthetic HID events directly into the
-    // active GUI login session (unlike kCGHIDEventTap which can be restricted
-    // for non-root processes on recent macOS versions).
-    const K_CG_SESSION_EVENT_TAP: u32 = 1;
+    // kCGHIDEventTap (0) routes synthetic HID events through the full macOS
+    // WindowServer pipeline so clicking the Menu Bar, Dock, and unfocused windows
+    // switches focus and opens system menus natively.
+    const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_SOURCE_STATE_COMBINED: i32 = 0;
     const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
 
@@ -40,6 +40,7 @@ mod native {
         fn CGPreflightPostEventAccess() -> bool;
         fn CGRequestPostEventAccess() -> bool;
         fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+        fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
         fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
         fn CGEventCreateKeyboardEvent(
             source: CGEventSourceRef,
@@ -70,8 +71,15 @@ mod native {
     }
 
     fn create_event_source() -> CGEventSourceRef {
-        // SAFETY: Creates a CoreGraphics event source for the HID system state.
-        unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) }
+        // SAFETY: Creates a CoreGraphics event source for the HID system state
+        // with zero local-event suppression so rapid mouse/keyboard sequences are never stalled.
+        unsafe {
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM);
+            if !src.is_null() {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+            }
+            src
+        }
     }
 
     pub(super) fn post_event_access() -> bool {
@@ -129,7 +137,7 @@ mod native {
                     "CGEventCreateKeyboardEvent failed".into(),
                 ));
             }
-            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -155,13 +163,13 @@ mod native {
                     ));
                 }
                 CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
-                CGEventPost(K_CG_SESSION_EVENT_TAP, down);
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
                 CFRelease(down.cast());
 
                 let up = CGEventCreateKeyboardEvent(src, 0, false);
                 if !up.is_null() {
                     CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
-                    CGEventPost(K_CG_SESSION_EVENT_TAP, up);
+                    CGEventPost(K_CG_HID_EVENT_TAP, up);
                     CFRelease(up.cast());
                 }
             }
@@ -212,7 +220,7 @@ mod native {
                 return Err(HostError::Native("CGEventCreateMouseEvent failed".into()));
             }
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state.max(1));
-            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -242,7 +250,7 @@ mod native {
                     "CGEventCreateMouseEvent(move) failed".into(),
                 ));
             }
-            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -272,7 +280,7 @@ mod native {
                     "CGEventCreateScrollWheelEvent2 failed".into(),
                 ));
             }
-            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
