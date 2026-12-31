@@ -365,7 +365,7 @@ impl MacHostServer {
                     attachment: req.attachment,
                     sequence,
                     outcome,
-                    state: Some(snapshot),
+                    state: (req.attachment != 0).then_some(snapshot),
                     cleanup: None,
                 };
                 if write_message(&mut input_send, &reply).await.is_err() {
@@ -792,7 +792,10 @@ impl MacHostServer {
                     .await;
                 }
                 Command::Activate { attachment } => {
-                    if let Some(win) = attachment_windows.get(&attachment).cloned() {
+                    if let Some(mut win) = attachment_windows.get(&attachment).cloned() {
+                        // `ServerEvent::validate()` requires `window.foreground` to match
+                        // `ActivationOutcome::Foreground`.
+                        win.foreground = true;
                         let _ = write_message(
                             &mut ctrl_send,
                             &ServerEvent::Activation {
@@ -1351,29 +1354,113 @@ mod tests {
 
         let mut link = connect(addr, &client_id).await.expect("QUIC connect");
         let welcome: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        welcome.validate().expect("Welcome valid");
         assert!(matches!(welcome, ServerEvent::Welcome { .. }));
         assert_eq!(active_clients.lock().unwrap().len(), 1);
         assert!(change_events.load(Ordering::Acquire) >= 1);
 
         let session_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        session_ev.validate().expect("WindowsSessionChanged valid");
         assert!(matches!(
             session_ev,
             ServerEvent::WindowsSessionChanged { .. }
         ));
         let desktop_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        desktop_ev.validate().expect("InputDesktopChanged valid");
         assert!(matches!(
             desktop_ev,
             ServerEvent::InputDesktopChanged { .. }
         ));
         let ready_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        ready_ev.validate().expect("InputDesktopReady valid");
         assert!(matches!(ready_ev, ServerEvent::InputDesktopReady { .. }));
 
         let displays_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        displays_ev.validate().expect("DisplaysChanged valid");
         let ServerEvent::DisplaysChanged { displays } = displays_ev else {
             panic!("expected DisplaysChanged, got {displays_ev:?}");
         };
         assert!(!displays.is_empty());
         let display_id = displays[0].display_id;
+
+        // Verify ListWindows + Attach + SetWindowViewport + Activate all pass `ServerEvent::validate()`.
+        write_message(
+            &mut link.control.send,
+            &ControlRequest {
+                id: RequestId::new(11).unwrap(),
+                command: Command::ListWindows,
+            },
+        )
+        .await
+        .unwrap();
+        let list_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        list_ev.validate().expect("Windows valid");
+        if let ServerEvent::Windows { windows, .. } = list_ev
+            && let Some(first_win) = windows.first()
+        {
+            write_message(
+                &mut link.control.send,
+                &ControlRequest {
+                    id: RequestId::new(12).unwrap(),
+                    command: Command::Attach {
+                        window_id: first_win.window_id,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let win_att: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+            win_att.validate().expect("Window Attached valid");
+            let ServerEvent::Attached {
+                attachment: win_attachment,
+                ..
+            } = win_att
+            else {
+                panic!("expected Window Attached");
+            };
+            write_message(
+                &mut link.control.send,
+                &ControlRequest {
+                    id: RequestId::new(13).unwrap(),
+                    command: Command::SetWindowViewport {
+                        workspace: None,
+                        attachment: win_attachment.id,
+                        size: [800, 600],
+                        dpi: 96,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let vp_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+            vp_ev.validate().expect("WindowViewport valid");
+            write_message(
+                &mut link.control.send,
+                &ControlRequest {
+                    id: RequestId::new(14).unwrap(),
+                    command: Command::Activate {
+                        attachment: win_attachment.id,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let act_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+            act_ev.validate().expect("Activation valid");
+            write_message(
+                &mut link.control.send,
+                &ControlRequest {
+                    id: RequestId::new(15).unwrap(),
+                    command: Command::Detach {
+                        attachment: win_attachment.id,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let det_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+            det_ev.validate().expect("Window Detached valid");
+        }
 
         // Negotiate HEVC downlink video and verify a real VideoToolbox HEVC IRAP arrives over QUIC.
         let cfg_video = ControlRequest {
