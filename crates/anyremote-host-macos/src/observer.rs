@@ -169,12 +169,7 @@ mod native {
                 return None;
             }
             let mut element: AXUIElementRef = ptr::null_mut();
-            let err = AXUIElementCopyElementAtPosition(
-                system,
-                x as f32,
-                y as f32,
-                &mut element,
-            );
+            let err = AXUIElementCopyElementAtPosition(system, x as f32, y as f32, &mut element);
             CFRelease(system.cast());
             if err != 0 || element.is_null() {
                 return None;
