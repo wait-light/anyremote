@@ -252,7 +252,7 @@ impl MacHostServer {
             microphone_session: false,
             window_mode_control: false,
             window_close: false,
-            desktop_text: true,
+            desktop_text: false,
             mapped_pointer_gestures: false,
             mapped_window_layout: false,
             workspace_displays: false,
@@ -345,18 +345,6 @@ impl MacHostServer {
 
         // Spawn dedicated input channel handler preserving key/button ownership.
         let input_task = tokio::spawn(async move {
-            use anyremote_host_core::SessionAuthority as _;
-            use std::io::Write as _;
-            let mut diag_log = std::fs::File::create("/tmp/anyremote-macos-host-input.log").ok();
-            let mut diag_count = 0u32;
-            let perm = crate::authority::MacSessionAuthority::new().check_permissions();
-            if let Some(f) = diag_log.as_mut() {
-                let _ = writeln!(
-                    f,
-                    "connected: screen_capture={} input_injection={}",
-                    perm.screen_capture_granted, perm.input_injection_granted
-                );
-            }
             let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
             let mut pointer_injector = MacInputInjector::new();
             let mut text_host = MacRemoteTextHost::new();
@@ -369,6 +357,38 @@ impl MacHostServer {
                     .get(&req.attachment)
                     .copied()
                     .unwrap_or([0, 0]);
+                if let InputCommand::Text { command, .. } = &req.command {
+                    // Text commands MUST reply with `ServerEvent::TextResult` rather than
+                    // `ServerEvent::InputResult` so a rejected inline TSF session never
+                    // invalidates the active keyboard/pointer input epoch on Windows.
+                    let outcome = match text_host.apply_text_command(MacWindowHandle(0), command) {
+                        Ok(TextOutcome::Applied | TextOutcome::Cleaned(_)) => {
+                            Err(anyremote_text::Failure::new(
+                                anyremote_text::FailureKind::Unavailable,
+                                "macOS host applies text directly without TSF session",
+                            ))
+                        }
+                        Ok(TextOutcome::Rejected { reason }) => Err(anyremote_text::Failure::new(
+                            anyremote_text::FailureKind::Unavailable,
+                            reason,
+                        )),
+                        Err(err) => Err(anyremote_text::Failure::new(
+                            anyremote_text::FailureKind::Unavailable,
+                            err.to_string(),
+                        )),
+                    };
+                    let reply = ServerEvent::TextResult {
+                        request_id: req.id,
+                        attachment: req.attachment.max(1),
+                        generation: None,
+                        outcome,
+                        cleanup: None,
+                    };
+                    if write_message(&mut input_send, &reply).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let (sequence, outcome) = apply_input_command(
                     &mut kb_receiver,
                     &mut pointer_injector,
@@ -377,17 +397,6 @@ impl MacHostServer {
                     origin,
                     &req.command,
                 );
-                if diag_count < 80
-                    && let Some(f) = diag_log.as_mut()
-                {
-                    diag_count += 1;
-                    let _ = writeln!(
-                        f,
-                        "#{diag_count} att={} origin={origin:?} cmd={:?} seq={sequence:?} outcome={outcome:?}",
-                        req.attachment,
-                        req.command.diagnostic()
-                    );
-                }
                 let snapshot = InputSnapshot {
                     keyboard: kb_receiver.state().into(),
                     buttons: Button::ALL
