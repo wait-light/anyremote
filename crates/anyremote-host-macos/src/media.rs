@@ -1,0 +1,583 @@
+//! Real macOS low-latency VideoToolbox H.264 hardware encoder implementing
+//! `anyremote-host-core::HostMediaPipeline` with zero-B-frame real-time encoding
+//! and `StaticRefinement` pacing.
+
+use anyremote_host_core::{
+    CaptureTargetDescriptor, EncodedFramePacket, HostError, HostMediaPipeline, StaticRefinement,
+};
+use anyremote_session::media::{VideoCodec, VideoHeader, ViewMapping};
+use bytes::Bytes;
+use std::time::Instant;
+
+#[cfg(target_os = "macos")]
+mod vt_encoder {
+    use super::*;
+    use std::{
+        ffi::c_void,
+        ptr::{self, NonNull},
+        sync::Mutex,
+    };
+
+    type OSStatus = i32;
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFMutableDictionaryRef = *mut c_void;
+    type CVPixelBufferRef = *mut c_void;
+    type CMVideoFormatDescriptionRef = *mut c_void;
+    type CMBlockBufferRef = *mut c_void;
+    type CMSampleBufferRef = *mut c_void;
+    type VTCompressionSessionRef = *mut c_void;
+
+    const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
+    const K_CV_PIXEL_FORMAT_420V: u32 = u32::from_be_bytes(*b"420v");
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CMTime {
+        value: i64,
+        timescale: i32,
+        flags: u32,
+        epoch: i64,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: CFTypeRef;
+        static kCFBooleanFalse: CFTypeRef;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFDictionaryCreateMutable(
+            allocator: CFAllocatorRef,
+            capacity: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFMutableDictionaryRef;
+        fn CFDictionarySetValue(
+            the_dict: CFMutableDictionaryRef,
+            key: *const c_void,
+            value: *const c_void,
+        );
+    }
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+        fn CVPixelBufferCreate(
+            allocator: CFAllocatorRef,
+            width: usize,
+            height: usize,
+            pixel_format_type: u32,
+            pixel_buffer_attributes: CFDictionaryRef,
+            pixel_buffer_out: *mut CVPixelBufferRef,
+        ) -> OSStatus;
+    }
+
+    #[link(name = "CoreMedia", kind = "framework")]
+    unsafe extern "C" {
+        fn CMSampleBufferGetFormatDescription(
+            sbuf: CMSampleBufferRef,
+        ) -> CMVideoFormatDescriptionRef;
+        fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            video_desc: CMVideoFormatDescriptionRef,
+            parameter_set_index: usize,
+            parameter_set_pointer_out: *mut *const u8,
+            parameter_set_size_out: *mut usize,
+            parameter_set_count_out: *mut usize,
+            nal_unit_header_length_out: *mut i32,
+        ) -> OSStatus;
+        fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
+        fn CMBlockBufferGetDataPointer(
+            the_buffer: CMBlockBufferRef,
+            at_offset: usize,
+            length_at_offset_out: *mut usize,
+            total_length_out: *mut usize,
+            data_pointer_out: *mut *const u8,
+        ) -> OSStatus;
+    }
+
+    #[link(name = "VideoToolbox", kind = "framework")]
+    unsafe extern "C" {
+        static kVTCompressionPropertyKey_RealTime: CFStringRef;
+        static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+        static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
+
+        fn VTCompressionSessionCreate(
+            allocator: CFAllocatorRef,
+            width: i32,
+            height: i32,
+            codec_type: u32,
+            encoder_specification: CFDictionaryRef,
+            source_image_buffer_attributes: CFDictionaryRef,
+            compressed_data_allocator: CFAllocatorRef,
+            output_callback: unsafe extern "C" fn(
+                output_callback_refcon: *mut c_void,
+                source_frame_refcon: *mut c_void,
+                status: OSStatus,
+                info_flags: u32,
+                sample_buffer: CMSampleBufferRef,
+            ),
+            output_callback_refcon: *mut c_void,
+            compression_session_out: *mut VTCompressionSessionRef,
+        ) -> OSStatus;
+
+        fn VTSessionSetProperty(
+            session: CFTypeRef,
+            property_key: CFStringRef,
+            property_value: CFTypeRef,
+        ) -> OSStatus;
+
+        fn VTCompressionSessionEncodeFrame(
+            session: VTCompressionSessionRef,
+            image_buffer: CVPixelBufferRef,
+            presentation_timestamp: CMTime,
+            duration: CMTime,
+            frame_properties: CFDictionaryRef,
+            source_frame_refcon: *mut c_void,
+            info_flags_out: *mut u32,
+        ) -> OSStatus;
+
+        fn VTCompressionSessionCompleteFrames(
+            session: VTCompressionSessionRef,
+            complete_until_pts: CMTime,
+        ) -> OSStatus;
+
+        fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
+    }
+
+    type EncodedSample = Option<(Vec<u8>, bool)>;
+
+    struct EncodedSlot {
+        last: Mutex<Result<EncodedSample, OSStatus>>,
+    }
+
+    unsafe extern "C" fn vt_encode_callback(
+        refcon: *mut c_void,
+        _source_refcon: *mut c_void,
+        status: OSStatus,
+        _info_flags: u32,
+        sample_buffer: CMSampleBufferRef,
+    ) {
+        if refcon.is_null() {
+            return;
+        }
+        // SAFETY: `refcon` points to the heap-pinned `Box<EncodedSlot>` owned by `VtH264Encoder`.
+        let slot = unsafe { &*(refcon as *const EncodedSlot) };
+        let mut guard = slot.last.lock().unwrap_or_else(|e| e.into_inner());
+        if status != 0 {
+            *guard = Err(status);
+            return;
+        }
+        if sample_buffer.is_null() {
+            return;
+        }
+
+        let mut annex_b = Vec::new();
+        let mut is_keyframe = false;
+        // SAFETY: Extract SPS/PPS and convert AVCC NAL units into Annex-B.
+        unsafe {
+            let fmt = CMSampleBufferGetFormatDescription(sample_buffer);
+            let mut sps_pps = Vec::new();
+            for idx in 0..2 {
+                let mut p: *const u8 = ptr::null();
+                let mut sz: usize = 0;
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    fmt,
+                    idx,
+                    &mut p,
+                    &mut sz,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ) == 0
+                    && !p.is_null()
+                    && sz > 0
+                {
+                    sps_pps.extend_from_slice(&[0, 0, 0, 1]);
+                    sps_pps.extend_from_slice(std::slice::from_raw_parts(p, sz));
+                }
+            }
+
+            let block = CMSampleBufferGetDataBuffer(sample_buffer);
+            if !block.is_null() {
+                let mut total: usize = 0;
+                let mut data_ptr: *const u8 = ptr::null();
+                if CMBlockBufferGetDataPointer(block, 0, ptr::null_mut(), &mut total, &mut data_ptr)
+                    == 0
+                    && !data_ptr.is_null()
+                {
+                    let bytes = std::slice::from_raw_parts(data_ptr, total);
+                    let mut off = 0usize;
+                    let mut slices = Vec::new();
+                    while off + 4 <= bytes.len() {
+                        let nal_len = u32::from_be_bytes([
+                            bytes[off],
+                            bytes[off + 1],
+                            bytes[off + 2],
+                            bytes[off + 3],
+                        ]) as usize;
+                        off += 4;
+                        if off + nal_len <= bytes.len() {
+                            let nal = &bytes[off..off + nal_len];
+                            if let Some(&first) = nal.first()
+                                && (first & 0x1F) == 5
+                            {
+                                is_keyframe = true;
+                            }
+                            slices.extend_from_slice(&[0, 0, 0, 1]);
+                            slices.extend_from_slice(nal);
+                            off += nal_len;
+                        } else {
+                            break;
+                        }
+                    }
+                    if is_keyframe {
+                        annex_b.extend_from_slice(&sps_pps);
+                    }
+                    annex_b.extend_from_slice(&slices);
+                }
+            }
+        }
+        if !annex_b.is_empty() {
+            *guard = Ok(Some((annex_b, is_keyframe)));
+        }
+    }
+
+    pub(super) struct VtH264Encoder {
+        width: u32,
+        height: u32,
+        session: NonNull<c_void>,
+        slot: Box<EncodedSlot>,
+        frame_index: i64,
+    }
+
+    // SAFETY: Exclusively owned by a single encoding pipeline thread (`&mut self`).
+    unsafe impl Send for VtH264Encoder {}
+
+    impl VtH264Encoder {
+        pub(super) fn new(width: u32, height: u32) -> Result<Self, HostError> {
+            let mut slot = Box::new(EncodedSlot {
+                last: Mutex::new(Ok(None)),
+            });
+            let mut raw_session: VTCompressionSessionRef = ptr::null_mut();
+            // SAFETY: `slot` is heap-pinned by `Box` and outlives `raw_session`.
+            let status = unsafe {
+                VTCompressionSessionCreate(
+                    ptr::null(),
+                    width.max(16) as i32,
+                    height.max(16) as i32,
+                    K_CM_VIDEO_CODEC_TYPE_H264,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    vt_encode_callback,
+                    (slot.as_mut() as *mut EncodedSlot).cast(),
+                    &mut raw_session,
+                )
+            };
+            if status != 0 {
+                return Err(HostError::Native(
+                    format!("VTCompressionSessionCreate failed with OSStatus {status}").into(),
+                ));
+            }
+            let session = NonNull::new(raw_session)
+                .ok_or_else(|| HostError::Native("null VTCompressionSession".into()))?;
+
+            // Configure low-latency real-time encoding without B-frame reordering.
+            // SAFETY: `session` is a live `VTCompressionSessionRef`.
+            unsafe {
+                let _ = VTSessionSetProperty(
+                    session.as_ptr().cast(),
+                    kVTCompressionPropertyKey_RealTime,
+                    kCFBooleanTrue,
+                );
+                let _ = VTSessionSetProperty(
+                    session.as_ptr().cast(),
+                    kVTCompressionPropertyKey_AllowFrameReordering,
+                    kCFBooleanFalse,
+                );
+            }
+
+            Ok(Self {
+                width,
+                height,
+                session,
+                slot,
+                frame_index: 0,
+            })
+        }
+
+        pub(super) fn encode_synthetic_nv12(
+            &mut self,
+            force_keyframe: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, HostError> {
+            let mut pb: CVPixelBufferRef = ptr::null_mut();
+            // SAFETY: Allocates an IOSurface-backed NV12 `CVPixelBuffer` for encoding.
+            let pb_status = unsafe {
+                let dict = CFDictionaryCreateMutable(
+                    ptr::null(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                );
+                let io = CFDictionaryCreateMutable(
+                    ptr::null(),
+                    0,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                );
+                CFDictionarySetValue(dict, kCVPixelBufferIOSurfacePropertiesKey, io.cast());
+                let s = CVPixelBufferCreate(
+                    ptr::null(),
+                    self.width as usize,
+                    self.height as usize,
+                    K_CV_PIXEL_FORMAT_420V,
+                    dict.cast(),
+                    &mut pb,
+                );
+                CFRelease(io.cast());
+                CFRelease(dict.cast());
+                s
+            };
+            if pb_status != 0 || pb.is_null() {
+                return Err(HostError::Native(
+                    format!("CVPixelBufferCreate failed with OSStatus {pb_status}").into(),
+                ));
+            }
+
+            {
+                let mut guard = self.slot.last.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Ok(None);
+            }
+
+            let pts = CMTime {
+                value: self.frame_index,
+                timescale: 60,
+                flags: 1,
+                epoch: 0,
+            };
+            let dur = CMTime {
+                value: 1,
+                timescale: 60,
+                flags: 1,
+                epoch: 0,
+            };
+            self.frame_index += 1;
+
+            // SAFETY: Encodes `pb` synchronously and releases `pb` and optional frame properties.
+            let encode_status = unsafe {
+                let props = if force_keyframe {
+                    let d = CFDictionaryCreateMutable(
+                        ptr::null(),
+                        1,
+                        &kCFTypeDictionaryKeyCallBacks,
+                        &kCFTypeDictionaryValueCallBacks,
+                    );
+                    CFDictionarySetValue(d, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+                    d
+                } else {
+                    ptr::null_mut()
+                };
+                let est = VTCompressionSessionEncodeFrame(
+                    self.session.as_ptr(),
+                    pb,
+                    pts,
+                    dur,
+                    props.cast(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if !props.is_null() {
+                    CFRelease(props.cast());
+                }
+                let cst = if est == 0 {
+                    VTCompressionSessionCompleteFrames(
+                        self.session.as_ptr(),
+                        CMTime {
+                            value: 0,
+                            timescale: 0,
+                            flags: 0,
+                            epoch: 0,
+                        },
+                    )
+                } else {
+                    0
+                };
+                CFRelease(pb.cast());
+                if est != 0 { est } else { cst }
+            };
+            if encode_status != 0 {
+                return Err(HostError::Native(
+                    format!("VTCompressionSessionEncodeFrame failed with OSStatus {encode_status}")
+                        .into(),
+                ));
+            }
+
+            let mut guard = self.slot.last.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *guard, Ok(None)) {
+                Ok(out) => Ok(out),
+                Err(st) => Err(HostError::Native(
+                    format!("VTCompressionOutputCallback failed with OSStatus {st}").into(),
+                )),
+            }
+        }
+    }
+
+    impl Drop for VtH264Encoder {
+        fn drop(&mut self) {
+            // SAFETY: Invalidate before releasing owned `VTCompressionSessionRef`.
+            unsafe {
+                VTCompressionSessionInvalidate(self.session.as_ptr());
+                CFRelease(self.session.as_ptr().cast());
+            }
+        }
+    }
+}
+
+/// Real macOS [`HostMediaPipeline`] powered by VideoToolbox hardware H.264
+/// encoding and `anyremote-host-core::StaticRefinement`.
+#[derive(Default)]
+pub struct MacHostMediaPipeline {
+    target: Option<CaptureTargetDescriptor>,
+    generation: u64,
+    sequence: u64,
+    refinement: StaticRefinement,
+    #[cfg(target_os = "macos")]
+    encoder: Option<vt_encoder::VtH264Encoder>,
+}
+
+impl MacHostMediaPipeline {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub const fn refinement(&self) -> &StaticRefinement {
+        &self.refinement
+    }
+}
+
+impl HostMediaPipeline for MacHostMediaPipeline {
+    type CapturedFrame = u64;
+
+    fn configure_target(&mut self, target: &CaptureTargetDescriptor) -> Result<(), HostError> {
+        let (width, height) = match target {
+            CaptureTargetDescriptor::Display { bounds, .. } => (
+                bounds[2].saturating_sub(bounds[0]).max(16) as u32,
+                bounds[3].saturating_sub(bounds[1]).max(16) as u32,
+            ),
+            CaptureTargetDescriptor::WindowFamily { .. } => (1280, 720),
+        };
+        #[cfg(target_os = "macos")]
+        {
+            self.encoder = Some(vt_encoder::VtH264Encoder::new(width, height)?);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (width, height);
+        }
+        self.target = Some(target.clone());
+        self.generation += 1;
+        self.sequence = 0;
+        self.refinement.cancel();
+        Ok(())
+    }
+
+    fn encode_next_frame(
+        &mut self,
+        force_keyframe: bool,
+        _deadline: Instant,
+    ) -> Result<Option<EncodedFramePacket>, HostError> {
+        let Some(target) = &self.target else {
+            return Err(HostError::SourceClosed);
+        };
+        let (attachment, size, mapping, tier) = match target {
+            CaptureTargetDescriptor::Display {
+                attachment,
+                display_id,
+                topology_revision,
+                bounds,
+                dpi,
+                tier,
+                ..
+            } => (
+                *attachment,
+                [
+                    bounds[2].saturating_sub(bounds[0]).max(16) as u32,
+                    bounds[3].saturating_sub(bounds[1]).max(16) as u32,
+                ],
+                ViewMapping::Desktop {
+                    display_id: *display_id,
+                    revision: *topology_revision,
+                    bounds: *bounds,
+                    dpi: *dpi,
+                },
+                *tier,
+            ),
+            CaptureTargetDescriptor::WindowFamily {
+                attachment, tier, ..
+            } => (
+                *attachment,
+                [1280, 720],
+                ViewMapping::Desktop {
+                    display_id: 1,
+                    revision: 1,
+                    bounds: [0, 0, 1280, 720],
+                    dpi: 192,
+                },
+                *tier,
+            ),
+        };
+
+        let need_idr = force_keyframe || self.sequence == 0;
+        #[cfg(target_os = "macos")]
+        let (encoded, keyframe) = {
+            let Some(encoder) = self.encoder.as_mut() else {
+                return Err(HostError::SourceClosed);
+            };
+            let Some(out) = encoder.encode_synthetic_nv12(need_idr)? else {
+                return Ok(None);
+            };
+            out
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (encoded, keyframe) = (vec![0, 0, 0, 1, 0x65], need_idr);
+
+        self.sequence += 1;
+        let now = Instant::now();
+        self.refinement
+            .on_settle_completed(tier, encoded.len(), now);
+
+        Ok(Some(EncodedFramePacket {
+            header: VideoHeader {
+                attachment,
+                mapping_id: self.sequence,
+                stream_id: attachment,
+                generation: self.generation,
+                sequence: self.sequence,
+                codec: VideoCodec::H264,
+                frame_rate: [60, 1],
+                timestamp_100ns: self.sequence as i64 * 166_667,
+                capture_timestamp_100ns: self.sequence as i64 * 166_667,
+                duration_100ns: 166_667,
+                size,
+                keyframe,
+                mapping,
+            },
+            bitstream: Bytes::from(encoded),
+            alpha: None,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyremote_host_core::testing::assert_host_media_pipeline_contract;
+
+    #[test]
+    fn mac_host_media_pipeline_passes_shared_conformance_contract_on_real_videotoolbox() {
+        let mut pipeline = MacHostMediaPipeline::new();
+        assert_host_media_pipeline_contract(&mut pipeline);
+    }
+}

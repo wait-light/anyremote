@@ -1,0 +1,33 @@
+//! macOS host (controlled-side) backend implementing `anyremote-host-core`.
+
+pub mod audio;
+pub mod authority;
+pub mod input;
+pub mod media;
+pub mod observer;
+pub mod runtime;
+pub mod text;
+
+pub use audio::MacAudioCaptureBackend;
+pub use authority::MacSessionAuthority;
+pub use input::{MacInputInjector, hid_to_macos_vk};
+pub use media::MacHostMediaPipeline;
+pub use observer::{MacDesktopObserver, MacDisplayHandle, MacWindowHandle};
+pub use runtime::MacHostServer;
+pub use text::MacRemoteTextHost;
+
+use anyremote_session::{PeerCapabilities, PeerOs};
+
+/// Returns the baseline protocol capability set advertised by a macOS host.
+pub const fn macos_host_capabilities() -> PeerCapabilities {
+    PeerCapabilities {
+        os: PeerOs::MacOs,
+        hid_physical_keys: true,
+        precise_scroll: true,
+        inline_ime_composition: false,
+        clipboard_virtual_files: false,
+        passkey_ms_rdpewa: false,
+        secure_desktop_events: false,
+        per_app_audio: false,
+    }
+}

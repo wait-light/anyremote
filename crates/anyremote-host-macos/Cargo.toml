@@ -1,0 +1,24 @@
+[package]
+name = "anyremote-host-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "macOS host backend implementing anyremote-host-core traits with CoreGraphics, VideoToolbox, and QUIC"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+anyremote-host-core = { path = "../anyremote-host-core" }
+anyremote-input = { path = "../anyremote-input" }
+anyremote-session = { path = "../anyremote-session" }
+anyremote-text = { path = "../anyremote-text" }
+bytes = "1"
+tokio.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

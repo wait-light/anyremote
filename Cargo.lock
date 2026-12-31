@@ -129,6 +129,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyremote-host-macos"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-host-core",
+ "anyremote-input",
+ "anyremote-session",
+ "anyremote-text",
+ "bytes",
+ "tokio",
+]
+
+[[package]]
 name = "anyremote-input"
 version = "0.1.0"
 

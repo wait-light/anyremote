@@ -47,8 +47,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
-      - run: cargo test -p anyremote-input -p anyremote-text -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-debug-client --locked
-      - run: cargo clippy -p anyremote-input -p anyremote-text -p anyremote-session -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-debug-client --all-targets --locked -- -D warnings
+      - run: cargo test -p anyremote-input -p anyremote-text -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-host-macos -p anyremote-debug-client --locked
+      - run: cargo clippy -p anyremote-input -p anyremote-text -p anyremote-session -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-host-macos -p anyremote-debug-client --all-targets --locked -- -D warnings
   portable:
     runs-on: ubuntu-latest
     steps:
@@ -58,8 +58,8 @@ jobs:
       - run: cargo test -p anyremote-input -p anyremote-text -p anyremote-windows-session --locked
       - run: cargo test -p anyremote-tmux --locked -- --include-ignored
       - run: cargo test -p anyremote-terminal-demo --locked
-      - run: cargo test -p anyremote-session -p anyremote-client-core -p anyremote-client-macos -p anyremote-host-core -p anyremote-debug-client --locked
-      - run: cargo clippy -p anyremote-input -p anyremote-text -p anyremote-tmux -p anyremote-terminal-demo -p anyremote-session -p anyremote-client-core -p anyremote-client-macos -p anyremote-host-core -p anyremote-debug-client -p anyremote-windows-session --all-targets --locked -- -D warnings
+      - run: cargo test -p anyremote-session -p anyremote-client-core -p anyremote-client-macos -p anyremote-host-core -p anyremote-host-macos -p anyremote-debug-client --locked
+      - run: cargo clippy -p anyremote-input -p anyremote-text -p anyremote-tmux -p anyremote-terminal-demo -p anyremote-session -p anyremote-client-core -p anyremote-client-macos -p anyremote-host-core -p anyremote-host-macos -p anyremote-debug-client -p anyremote-windows-session --all-targets --locked -- -D warnings
       - run: cargo check --workspace --all-targets --locked
   macos:
     runs-on: macos-latest
@@ -69,5 +69,5 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
-      - run: cargo test -p anyremote-input -p anyremote-text -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-debug-client --locked
-      - run: cargo clippy -p anyremote-input -p anyremote-text -p anyremote-session -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-debug-client --all-targets --locked -- -D warnings
+      - run: cargo test -p anyremote-input -p anyremote-text -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-host-macos -p anyremote-debug-client --locked
+      - run: cargo clippy -p anyremote-input -p anyremote-text -p anyremote-session -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-host-macos -p anyremote-debug-client --all-targets --locked -- -D warnings

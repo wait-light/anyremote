@@ -1,0 +1,287 @@
+//! macOS input injector implementing `anyremote-input`'s [`KeyboardBackend`]
+//! and [`ButtonBackend`] over CoreGraphics `CGEventPost`.
+
+use anyremote_host_core::HostError;
+use anyremote_input::{Button, ButtonBackend, KeyIdentity, KeyboardBackend, PhysicalKey};
+
+#[cfg(target_os = "macos")]
+mod native {
+    use super::*;
+    use std::{ffi::c_void, ptr};
+
+    type CGEventRef = *mut c_void;
+    type CGEventSourceRef = *const c_void;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_COMBINED: i32 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+        fn CGEventCreateKeyboardEvent(
+            source: CGEventSourceRef,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> CGEventRef;
+        fn CGEventCreateMouseEvent(
+            source: CGEventSourceRef,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> CGEventRef;
+        fn CGEventPost(tap: u32, event: CGEventRef);
+    }
+
+    pub(super) fn ensure_accessibility() -> Result<(), HostError> {
+        // SAFETY: Read-only Accessibility trust query.
+        if unsafe { AXIsProcessTrusted() } {
+            Ok(())
+        } else {
+            Err(HostError::PermissionDenied {
+                capability: "macos_accessibility",
+                source: None,
+            })
+        }
+    }
+
+    pub(super) fn is_keycode_down(keycode: u16) -> bool {
+        // SAFETY: Thread-safe read-only CoreGraphics key state query.
+        unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED, keycode) }
+    }
+
+    pub(super) fn post_key(keycode: u16, down: bool) -> Result<(), HostError> {
+        ensure_accessibility()?;
+        // SAFETY: Creates and immediately posts/releases a keyboard CGEvent.
+        unsafe {
+            let ev = CGEventCreateKeyboardEvent(ptr::null(), keycode, down);
+            if ev.is_null() {
+                return Err(HostError::Native(
+                    "CGEventCreateKeyboardEvent failed".into(),
+                ));
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev.cast());
+        }
+        Ok(())
+    }
+
+    pub(super) fn post_mouse_button(
+        button: Button,
+        down: bool,
+        point: [f64; 2],
+    ) -> Result<(), HostError> {
+        ensure_accessibility()?;
+        // CGEventType: LeftDown=1, LeftUp=2, RightDown=3, RightUp=4, OtherDown=25, OtherUp=26
+        let (ev_type, cg_btn) = match (button, down) {
+            (Button::Left, true) => (1u32, 0u32),
+            (Button::Left, false) => (2u32, 0u32),
+            (Button::Right, true) => (3u32, 1u32),
+            (Button::Right, false) => (4u32, 1u32),
+            (Button::Middle, true) => (25u32, 2u32),
+            (Button::Middle, false) => (26u32, 2u32),
+            (Button::X1, true) => (25u32, 3u32),
+            (Button::X1, false) => (26u32, 3u32),
+            (Button::X2, true) => (25u32, 4u32),
+            (Button::X2, false) => (26u32, 4u32),
+        };
+        // SAFETY: Creates and immediately posts/releases a mouse CGEvent.
+        unsafe {
+            let ev = CGEventCreateMouseEvent(
+                ptr::null(),
+                ev_type,
+                CGPoint {
+                    x: point[0],
+                    y: point[1],
+                },
+                cg_btn,
+            );
+            if ev.is_null() {
+                return Err(HostError::Native("CGEventCreateMouseEvent failed".into()));
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev.cast());
+        }
+        Ok(())
+    }
+}
+
+/// Maps a USB HID Page `0x07` [`PhysicalKey`] to a macOS virtual keycode (`kVK_*`).
+pub fn hid_to_macos_vk(key: PhysicalKey) -> Option<u16> {
+    Some(match key.usage() {
+        0x04 => 0x00, // A
+        0x05 => 0x0B, // B
+        0x06 => 0x08, // C
+        0x07 => 0x02, // D
+        0x08 => 0x0E, // E
+        0x09 => 0x03, // F
+        0x0A => 0x05, // G
+        0x0B => 0x04, // H
+        0x0C => 0x22, // I
+        0x0D => 0x26, // J
+        0x0E => 0x28, // K
+        0x0F => 0x25, // L
+        0x10 => 0x2E, // M
+        0x11 => 0x2D, // N
+        0x12 => 0x1F, // O
+        0x13 => 0x23, // P
+        0x14 => 0x0C, // Q
+        0x15 => 0x0F, // R
+        0x16 => 0x01, // S
+        0x17 => 0x11, // T
+        0x18 => 0x20, // U
+        0x19 => 0x09, // V
+        0x1A => 0x0D, // W
+        0x1B => 0x07, // X
+        0x1C => 0x10, // Y
+        0x1D => 0x06, // Z
+        0x1E => 0x12, // 1
+        0x1F => 0x13, // 2
+        0x20 => 0x14, // 3
+        0x21 => 0x15, // 4
+        0x22 => 0x17, // 5
+        0x23 => 0x16, // 6
+        0x24 => 0x1A, // 7
+        0x25 => 0x1C, // 8
+        0x26 => 0x19, // 9
+        0x27 => 0x1D, // 0
+        0x28 => 0x24, // Return
+        0x29 => 0x35, // Escape
+        0x2A => 0x33, // Backspace
+        0x2B => 0x30, // Tab
+        0x2C => 0x31, // Space
+        0xE0 => 0x3B, // LeftControl
+        0xE1 => 0x38, // LeftShift
+        0xE2 => 0x3A, // LeftAlt
+        0xE3 => 0x37, // LeftMeta
+        0xE4 => 0x3E, // RightControl
+        0xE5 => 0x3C, // RightShift
+        0xE6 => 0x3D, // RightAlt
+        0xE7 => 0x36, // RightMeta
+        _ => return None,
+    })
+}
+
+/// macOS `KeyboardBackend` & `ButtonBackend` backed by CoreGraphics `CGEventPost`.
+#[derive(Default)]
+pub struct MacInputInjector {
+    cursor_pt: [f64; 2],
+}
+
+impl MacInputInjector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_cursor_point(&mut self, point_pt: [f64; 2]) {
+        self.cursor_pt = point_pt;
+    }
+}
+
+impl KeyboardBackend for MacInputInjector {
+    type Error = HostError;
+
+    fn ensure_target(&self, _owned: &[KeyIdentity]) -> Result<(), Self::Error> {
+        #[cfg(target_os = "macos")]
+        {
+            native::ensure_accessibility()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(HostError::Unsupported("macos_cgevent_input"))
+        }
+    }
+
+    fn ensure_release(&self) -> Result<(), Self::Error> {
+        self.ensure_target(&[])
+    }
+
+    fn key_code(&self, key: KeyIdentity) -> Result<u16, Self::Error> {
+        let physical = key
+            .to_physical_key()
+            .ok_or_else(|| HostError::Native("unmapped physical key identity".into()))?;
+        let mac_vk = hid_to_macos_vk(physical)
+            .ok_or_else(|| HostError::Native("unmapped macOS virtual keycode".into()))?;
+        // KeyboardReceiver expects native key codes in `1..=0xfe`, so encode as `mac_vk + 1`.
+        Ok(mac_vk + 1)
+    }
+
+    fn is_down(&self, key_code: u16) -> Result<bool, Self::Error> {
+        let mac_vk = key_code.saturating_sub(1);
+        #[cfg(target_os = "macos")]
+        {
+            Ok(native::is_keycode_down(mac_vk))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = mac_vk;
+            Ok(false)
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: KeyIdentity,
+        down: bool,
+        repeat_count: u16,
+    ) -> Result<u16, Self::Error> {
+        let mac_vk = self.key_code(key)?.saturating_sub(1);
+        let mut accepted = 0u16;
+        for _ in 0..repeat_count {
+            #[cfg(target_os = "macos")]
+            native::post_key(mac_vk, down)?;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (mac_vk, down);
+                return Err(HostError::Unsupported("macos_cgevent_input"));
+            }
+            accepted += 1;
+        }
+        Ok(accepted)
+    }
+}
+
+impl ButtonBackend for MacInputInjector {
+    type Error = HostError;
+
+    fn insert(&mut self, button: Button, down: bool) -> Result<(), Self::Error> {
+        #[cfg(target_os = "macos")]
+        {
+            native::post_mouse_button(button, down, self.cursor_pt)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (button, down);
+            Err(HostError::Unsupported("macos_cgevent_input"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_win32_key_identities_to_valid_receiver_key_codes() {
+        let injector = MacInputInjector::new();
+        let a = KeyIdentity::from_physical_key(PhysicalKey(0x04)).unwrap();
+        let code = injector.key_code(a).unwrap();
+        assert!((1..=0xfe).contains(&code));
+        assert_eq!(code, 1); // kVK_ANSI_A (0x00) + 1
+    }
+}
