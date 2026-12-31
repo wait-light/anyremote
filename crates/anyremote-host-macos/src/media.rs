@@ -68,6 +68,8 @@ mod vt_encoder {
         epoch: i64,
     }
 
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFBooleanTrue: CFTypeRef;
@@ -75,6 +77,11 @@ mod vt_encoder {
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
         fn CFRelease(cf: CFTypeRef);
+        fn CFNumberCreate(
+            allocator: CFAllocatorRef,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> CFTypeRef;
         fn CFDictionaryCreateMutable(
             allocator: CFAllocatorRef,
             capacity: isize,
@@ -166,6 +173,9 @@ mod vt_encoder {
     unsafe extern "C" {
         static kVTCompressionPropertyKey_RealTime: CFStringRef;
         static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+        static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+        static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
+        static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
         static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
         fn VTCompressionSessionCreate(
@@ -388,8 +398,16 @@ mod vt_encoder {
             let session = NonNull::new(raw_session)
                 .ok_or_else(|| HostError::Native("null VTCompressionSession".into()))?;
 
-            // Configure low-latency real-time encoding without B-frame reordering.
-            // SAFETY: `session` is a live `VTCompressionSessionRef`.
+            // Configure low-latency real-time encoding without B-frame reordering,
+            // bounded target bitrate scaled by resolution/codec, and 3-second max GOP.
+            let pixels = u64::from(width.max(16)) * u64::from(height.max(16));
+            let target_bps: i32 = match codec {
+                VideoCodec::Hevc => ((pixels * 5) / 2).clamp(2_000_000, 20_000_000) as i32,
+                VideoCodec::H264 => (pixels * 4).clamp(3_000_000, 28_000_000) as i32,
+            };
+            let expected_fps: i32 = 60;
+            let max_gop: i32 = 180;
+            // SAFETY: `session` is a live `VTCompressionSessionRef`; CFNumbers are released after use.
             unsafe {
                 let _ = VTSessionSetProperty(
                     session.as_ptr().cast(),
@@ -401,6 +419,20 @@ mod vt_encoder {
                     kVTCompressionPropertyKey_AllowFrameReordering,
                     kCFBooleanFalse,
                 );
+                let set_i32 = |key: CFStringRef, val: i32| {
+                    let num = CFNumberCreate(
+                        ptr::null(),
+                        K_CF_NUMBER_SINT32_TYPE,
+                        (&val as *const i32).cast(),
+                    );
+                    if !num.is_null() {
+                        let _ = VTSessionSetProperty(session.as_ptr().cast(), key, num);
+                        CFRelease(num);
+                    }
+                };
+                set_i32(kVTCompressionPropertyKey_AverageBitRate, target_bps);
+                set_i32(kVTCompressionPropertyKey_ExpectedFrameRate, expected_fps);
+                set_i32(kVTCompressionPropertyKey_MaxKeyFrameInterval, max_gop);
             }
 
             Ok(Self {
@@ -718,9 +750,26 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         force_keyframe: bool,
         deadline: Instant,
     ) -> Result<Option<EncodedFramePacket>, HostError> {
-        let Some(target) = &self.target else {
+        let Some(target) = self.target.clone() else {
             return Err(HostError::SourceClosed);
         };
+        // Periodically check for window resize on `WindowFamily` targets and reconfigure
+        // the encoder + ScreenCaptureKit stream when bounds change.
+        if let CaptureTargetDescriptor::WindowFamily { root_window_id, .. } = &target
+            && self.sequence > 0
+            && self.sequence.is_multiple_of(30)
+            && let Ok(wins) = MacDesktopObserver::new().snapshot_windows()
+            && let Some(bounds) = wins
+                .into_iter()
+                .find(|w| w.info.window_id == *root_window_id)
+                .map(|w| w.info.geometry.window)
+            && bounds[2] > bounds[0]
+            && bounds[3] > bounds[1]
+            && bounds != self.resolved_bounds
+        {
+            self.configure_target(&target)?;
+        }
+        let target = self.target.as_ref().expect("target present");
         let (attachment, capture_display_id, size, mapping, codec, tier) = match target {
             CaptureTargetDescriptor::Display {
                 attachment,

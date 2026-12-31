@@ -20,8 +20,9 @@ use anyremote_host_core::{
 use anyremote_input::{Button, Buttons, KeyboardReceiver};
 use anyremote_session::{
     Attachment, AudioSender, CleanupResult, Command, ControlRequest, ErrorCode, Failure,
-    InputCommand, InputOutcome, InputRequest, InputSnapshot, PROTOCOL_VERSION, Server, ServerEvent,
-    ServerTrust, ViewInfo, ViewTarget,
+    InputCommand, InputDesktopState, InputOutcome, InputRequest, InputSnapshot, PROTOCOL_VERSION,
+    Server, ServerEvent, ServerTrust, ViewInfo, ViewTarget, WindowsSessionInfo,
+    WindowsSessionState,
     audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
     clipboard_sync::{self, ClientStream, ClipboardFormat, FetchReply, OfferMessage, StreamOpen},
     media::{VideoCodec, VideoFrame},
@@ -274,6 +275,37 @@ impl MacHostServer {
             host_build: Some("macos-host".to_owned()),
         };
         write_message(&mut ctrl_send, &welcome).await?;
+
+        // Publish session authority & input-desktop readiness so `ClientCore`
+        // transitions to `remote_allowed() == true` for both macOS and Windows clients.
+        write_message(
+            &mut ctrl_send,
+            &ServerEvent::WindowsSessionChanged {
+                status: WindowsSessionInfo {
+                    windows_session_id: 1,
+                    session_identity: self.server.trust().server_fingerprint().to_owned(),
+                    generation: 1,
+                    revision: 1,
+                    state: WindowsSessionState::RemoteAllowed,
+                    reason: None,
+                    cleanup: CleanupResult::Complete,
+                },
+            },
+        )
+        .await?;
+        write_message(
+            &mut ctrl_send,
+            &ServerEvent::InputDesktopChanged {
+                revision: 1,
+                state: InputDesktopState::DefaultActive,
+            },
+        )
+        .await?;
+        write_message(
+            &mut ctrl_send,
+            &ServerEvent::InputDesktopReady { revision: 1 },
+        )
+        .await?;
 
         let displays: Vec<_> = self
             .observer
@@ -926,6 +958,19 @@ mod tests {
         assert!(matches!(welcome, ServerEvent::Welcome { .. }));
         assert_eq!(active_clients.lock().unwrap().len(), 1);
         assert!(change_events.load(Ordering::Acquire) >= 1);
+
+        let session_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        assert!(matches!(
+            session_ev,
+            ServerEvent::WindowsSessionChanged { .. }
+        ));
+        let desktop_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        assert!(matches!(
+            desktop_ev,
+            ServerEvent::InputDesktopChanged { .. }
+        ));
+        let ready_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        assert!(matches!(ready_ev, ServerEvent::InputDesktopReady { .. }));
 
         let displays_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
         let ServerEvent::DisplaysChanged { displays } = displays_ev else {

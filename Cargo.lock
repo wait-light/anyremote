@@ -134,6 +134,7 @@ name = "anyremote-host-macos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "anyremote-client-macos",
  "anyremote-host-core",
  "anyremote-input",
  "anyremote-session",

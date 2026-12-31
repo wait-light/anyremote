@@ -307,7 +307,7 @@ fn spawn_client_clipboard_task(
                 Ok(s) => s,
                 Err(_) => return,
             };
-        let (_offer_send, mut offer_recv) = offers_stream.into_parts();
+        let (mut offer_send, mut offer_recv) = offers_stream.into_parts();
 
         // Receive remote host offers, fetch preferred format on demand, and hydrate NSPasteboard.
         let conn_rx = connection.clone();
@@ -338,14 +338,10 @@ fn spawn_client_clipboard_task(
                             let mut buf = vec![0u8; size as usize];
                             if fetch.recv_mut().read_exact(&mut buf).await.is_ok() {
                                 fetch.complete();
-                                if format == ClipboardFormat::Text
-                                    && let Ok(text) = std::str::from_utf8(&buf)
-                                {
-                                    let _ = cb_rx
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .write_local_text(text);
-                                }
+                                let _ = cb_rx
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .write_local_format(format, &buf);
                             }
                         }
                     }
@@ -354,6 +350,24 @@ fn spawn_client_clipboard_task(
                         .unwrap_or_else(|e| e.into_inner())
                         .publish_remote_offer(offer.clone());
                     ev_rx(MacEmbeddedEvent::ClipboardOffer(offer));
+                }
+            }
+        });
+
+        // Watch local client NSPasteboard `changeCount` and announce new offers to the host.
+        let cb_tx = clipboard.clone();
+        let tx_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                interval.tick().await;
+                let next_msg = cb_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .poll_local_offer();
+                if let Some(msg) = next_msg
+                    && write_message(&mut offer_send, &msg).await.is_err()
+                {
+                    break;
                 }
             }
         });
@@ -369,12 +383,14 @@ fn spawn_client_clipboard_task(
                     return;
                 };
                 match open {
-                    StreamOpen::FetchFormat { format, .. } => {
-                        let bytes = cb_srv
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .read_local_format(format)
-                            .unwrap_or_default();
+                    StreamOpen::FetchFormat { generation, format } => {
+                        let bytes = {
+                            let guard = cb_srv.lock().unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .cached_local_format(generation, format)
+                                .or_else(|| guard.read_local_format(format).ok())
+                                .unwrap_or_default()
+                        };
                         if !bytes.is_empty() {
                             let reply = FetchReply::Ok {
                                 size: bytes.len() as u64,
@@ -401,6 +417,7 @@ fn spawn_client_clipboard_task(
             });
         }
         rx_task.abort();
+        tx_task.abort();
     })
 }
 
@@ -412,6 +429,7 @@ async fn run_client_loop(
     on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
 ) {
     let mut core = ClientCore::new(None);
+    core.local_hevc_decoder = true;
     if let Some(name) = config.device_name.clone() {
         core.set_client_device_name(Some(name));
     }
@@ -470,7 +488,11 @@ async fn run_client_loop(
                         let (i_tx, mut i_rx) = mpsc::channel::<InputRequest>(128);
                         active_ctrl_tx = Some(c_tx);
                         active_input_tx = Some(i_tx);
+                        let conn_req_id = next_req_id;
+                        next_req_id += 1;
+                        let _ = core.connect(conn_req_id);
                         core.on_connected();
+                        let _ = core.take_effects();
                         publish(&core);
                         active_conn_task = Some(tokio::spawn(async move {
                             let link = match connect(addr, &identity).await {
@@ -609,45 +631,30 @@ async fn run_client_loop(
                 }
             }
             Some(event) = server_ev_rx.recv() => {
-                // Auto-negotiate HEVC downlink and session-wide Opus10 audio on Welcome.
+                // Auto-start session-wide Opus10 audio on Welcome (HEVC codec
+                // negotiation is handled automatically by `ClientCore` via `local_hevc_decoder`).
                 if let ServerEvent::Welcome {
-                    video_config,
-                    ref video_codecs,
                     session_audio,
                     app_audio_opus10,
                     ..
                 } = event
+                    && session_audio
                     && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
                 {
-                    if video_config && video_codecs.contains(&VideoCodec::Hevc) {
-                        let id = next_req_id;
-                        next_req_id += 1;
-                        if let Some(req_id) = RequestId::new(id) {
-                            let _ = ctrl_tx.try_send(ControlRequest {
-                                id: req_id,
-                                command: Command::ConfigureVideo {
-                                    codec: VideoCodec::Hevc,
-                                    persistent_stream: false,
+                    let id = next_req_id;
+                    next_req_id += 1;
+                    if let Some(req_id) = RequestId::new(id) {
+                        let _ = ctrl_tx.try_send(ControlRequest {
+                            id: req_id,
+                            command: Command::StartAppAudio {
+                                attachment: SESSION_AUDIO_ATTACHMENT,
+                                profile: if app_audio_opus10 {
+                                    AudioProfile::Opus10
+                                } else {
+                                    AudioProfile::Pcm
                                 },
-                            });
-                        }
-                    }
-                    if session_audio {
-                        let id = next_req_id;
-                        next_req_id += 1;
-                        if let Some(req_id) = RequestId::new(id) {
-                            let _ = ctrl_tx.try_send(ControlRequest {
-                                id: req_id,
-                                command: Command::StartAppAudio {
-                                    attachment: SESSION_AUDIO_ATTACHMENT,
-                                    profile: if app_audio_opus10 {
-                                        AudioProfile::Opus10
-                                    } else {
-                                        AudioProfile::Pcm
-                                    },
-                                },
-                            });
-                        }
+                            },
+                        });
                     }
                 }
                 let _ = core.server(event, Instant::now());

@@ -3,7 +3,7 @@
 #![cfg(target_os = "macos")]
 
 use anyremote_client_core::platform::{ClipboardBackend, ClipboardChunkReader, PlatformError};
-use anyremote_session::clipboard_sync::{ClipboardFormat, ClipboardOffer};
+use anyremote_session::clipboard_sync::{ClipboardFormat, ClipboardOffer, OfferMessage};
 use bytes::Bytes;
 use std::{
     collections::HashMap,
@@ -112,19 +112,69 @@ impl ClipboardChunkReader for FileChunkReader {
 
 /// macOS `ClipboardBackend` reading/writing `NSPasteboard` formats and serving
 /// locally offered virtual files in bounded streaming chunks.
-#[derive(Default)]
 pub struct MacClipboardBackend {
     last_remote_offer: Option<ClipboardOffer>,
     local_virtual_files: HashMap<String, PathBuf>,
+    local_generation: u64,
+    last_seen_change_count: isize,
+    suppressed_change_count: Option<isize>,
+    cached_local_formats: HashMap<ClipboardFormat, Bytes>,
+}
+
+impl Default for MacClipboardBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MacClipboardBackend {
     pub fn new() -> Self {
-        Self::default()
+        let mut backend = Self {
+            last_remote_offer: None,
+            local_virtual_files: HashMap::new(),
+            local_generation: 0,
+            last_seen_change_count: 0,
+            suppressed_change_count: None,
+            cached_local_formats: HashMap::new(),
+        };
+        backend.last_seen_change_count = backend.change_count();
+        backend
     }
 
     pub fn last_remote_offer(&self) -> Option<&ClipboardOffer> {
         self.last_remote_offer.as_ref()
+    }
+
+    /// Queries `[NSPasteboard generalPasteboard] changeCount`.
+    pub fn change_count(&self) -> isize {
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Standard read-only `NSPasteboard changeCount` query.
+        unsafe {
+            let pb = msg_0(cls(c"NSPasteboard") as Id, sel(c"generalPasteboard"));
+            if pb.is_null() {
+                return 0;
+            }
+            let f: unsafe extern "C" fn(Id, Sel) -> isize = transmute(objc_msgSend as *const ());
+            f(pb, sel(c"changeCount"))
+        }
+    }
+
+    /// Returns currently populated synchronized formats on `[NSPasteboard generalPasteboard]`.
+    pub fn available_formats(&self) -> Vec<ClipboardFormat> {
+        let mut formats = Vec::new();
+        for fmt in [
+            ClipboardFormat::Text,
+            ClipboardFormat::Image,
+            ClipboardFormat::Html,
+            ClipboardFormat::Rtf,
+        ] {
+            if let Ok(bytes) = self.read_local_format(fmt)
+                && !bytes.is_empty()
+            {
+                formats.push(fmt);
+            }
+        }
+        formats
     }
 
     /// Registers a local file path under a relative path key for on-demand streaming.
@@ -132,11 +182,22 @@ impl MacClipboardBackend {
         self.local_virtual_files.insert(rel_path, path);
     }
 
-    /// Writes UTF-8 text directly to `[NSPasteboard generalPasteboard]`.
-    pub fn write_local_text(&self, text: &str) -> Result<(), PlatformError> {
+    /// Writes any supported clipboard format (`Text`, `Image`, `Html`, `Rtf`) to
+    /// `[NSPasteboard generalPasteboard]` and suppresses the resulting local
+    /// `changeCount` bump so it is never echoed back to the remote host.
+    pub fn write_local_format(
+        &mut self,
+        format: ClipboardFormat,
+        bytes: &[u8],
+    ) -> Result<isize, PlatformError> {
+        if bytes.len() as u64 > format.max_bytes() {
+            return Err(PlatformError::Native(
+                format!("clipboard payload exceeds max bytes ({})", bytes.len()).into(),
+            ));
+        }
         let _pool = AutoreleasePool::push();
-        // SAFETY: Standard `NSPasteboard generalPasteboard` write sequence.
-        unsafe {
+        // SAFETY: Standard `NSPasteboard` `clearContents` + `setData:forType:` write sequence.
+        let new_count = unsafe {
             let pb = msg_0(cls(c"NSPasteboard") as Id, sel(c"generalPasteboard"));
             if pb.is_null() {
                 return Err(PlatformError::Native(
@@ -147,20 +208,83 @@ impl MacClipboardBackend {
                 transmute(objc_msgSend as *const ());
             let _ = clear_fn(pb, sel(c"clearContents"));
 
-            let ns_text = nsstring_owned(text);
-            let ns_type = nsstring_owned(pasteboard_type_for(ClipboardFormat::Text));
+            let data_alloc = msg_0(cls(c"NSData") as Id, sel(c"alloc"));
+            let init_data: unsafe extern "C" fn(Id, Sel, *const c_void, NSUInteger) -> Id =
+                transmute(objc_msgSend as *const ());
+            let ns_data = init_data(
+                data_alloc,
+                sel(c"initWithBytes:length:"),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+            );
+            let ns_type = nsstring_owned(pasteboard_type_for(format));
             let set_fn: unsafe extern "C" fn(Id, Sel, Id, Id) -> u8 =
                 transmute(objc_msgSend as *const ());
-            let ok = set_fn(pb, sel(c"setString:forType:"), ns_text, ns_type) != 0;
-            objc_release(ns_text);
+            let ok = set_fn(pb, sel(c"setData:forType:"), ns_data, ns_type) != 0;
+            objc_release(ns_data);
             objc_release(ns_type);
             if !ok {
                 return Err(PlatformError::Native(
-                    "NSPasteboard setString:forType: failed".into(),
+                    "NSPasteboard setData:forType: failed".into(),
                 ));
             }
-            Ok(())
+            let count_fn: unsafe extern "C" fn(Id, Sel) -> isize =
+                transmute(objc_msgSend as *const ());
+            count_fn(pb, sel(c"changeCount"))
+        };
+        self.last_seen_change_count = new_count;
+        self.suppressed_change_count = Some(new_count);
+        Ok(new_count)
+    }
+
+    /// Checks whether the local client pasteboard changed since the last observation,
+    /// suppressing changes written by [`Self::write_local_format`].
+    pub fn poll_local_offer(&mut self) -> Option<OfferMessage> {
+        let count = self.change_count();
+        if count == self.last_seen_change_count {
+            return None;
         }
+        self.last_seen_change_count = count;
+        if self.suppressed_change_count == Some(count) {
+            self.suppressed_change_count = None;
+            return None;
+        }
+        let mut cached = HashMap::new();
+        let mut formats = Vec::new();
+        for fmt in self.available_formats() {
+            if let Ok(bytes) = self.read_local_format(fmt)
+                && !bytes.is_empty()
+            {
+                formats.push(fmt);
+                cached.insert(fmt, bytes);
+            }
+        }
+        self.cached_local_formats = cached;
+        if formats.is_empty() {
+            Some(OfferMessage::Clear)
+        } else {
+            self.local_generation += 1;
+            Some(OfferMessage::Offer(ClipboardOffer {
+                generation: self.local_generation,
+                formats,
+                files: Vec::new(),
+            }))
+        }
+    }
+
+    /// Returns cached bytes for `generation` and `format` when serving host `FetchFormat`.
+    pub fn cached_local_format(&self, generation: u64, format: ClipboardFormat) -> Option<Bytes> {
+        if generation != 0 && generation == self.local_generation {
+            self.cached_local_formats.get(&format).cloned()
+        } else {
+            None
+        }
+    }
+
+    /// Writes UTF-8 text directly to `[NSPasteboard generalPasteboard]`.
+    pub fn write_local_text(&mut self, text: &str) -> Result<(), PlatformError> {
+        self.write_local_format(ClipboardFormat::Text, text.as_bytes())
+            .map(|_| ())
     }
 }
 

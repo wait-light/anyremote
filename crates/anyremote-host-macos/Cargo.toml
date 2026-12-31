@@ -23,6 +23,9 @@ tokio.workspace = true
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+anyremote-client-macos = { path = "../anyremote-client-macos" }
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
