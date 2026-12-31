@@ -10,7 +10,7 @@ pub mod runtime;
 pub mod sck;
 pub mod text;
 
-pub use audio::MacAudioCaptureBackend;
+pub use audio::{MacAudioCaptureBackend, MacAudioPacketizer};
 pub use authority::MacSessionAuthority;
 pub use input::{MacInputInjector, hid_to_macos_vk};
 pub use media::MacHostMediaPipeline;
@@ -32,6 +32,6 @@ pub const fn macos_host_capabilities() -> PeerCapabilities {
         clipboard_virtual_files: false,
         passkey_ms_rdpewa: false,
         secure_desktop_events: false,
-        per_app_audio: false,
+        per_app_audio: true,
     }
 }

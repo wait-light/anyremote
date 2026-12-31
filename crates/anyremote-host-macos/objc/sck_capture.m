@@ -1,3 +1,4 @@
+#import <CoreAudio/CoreAudioTypes.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -196,6 +197,267 @@ void anyremote_sck_stop_and_destroy(void *raw_handle) {
     @autoreleasepool {
         AnyRemoteSckDelegate *delegate = (__bridge_transfer AnyRemoteSckDelegate *)raw_handle;
         delegate.frameCb = NULL;
+        delegate.errorCb = NULL;
+        if (delegate.stream != nil) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [delegate.stream stopCaptureWithCompletionHandler:^(NSError * _Nullable error) {
+                (void)error;
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(sem, timeout);
+            delegate.stream = nil;
+        }
+    }
+}
+
+// ============================================================================
+// ScreenCaptureKit System & Per-App Audio Capture (48 kHz Stereo PCM16)
+// ============================================================================
+
+typedef void (*anyremote_sck_audio_cb)(
+    void *ctx,
+    const int16_t *interleaved_s16,
+    uint32_t frame_count,
+    uint64_t pts_100ns,
+    bool silent
+);
+
+@interface AnyRemoteSckAudioDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
+@property (nonatomic, assign) void *ctx;
+@property (nonatomic, assign) anyremote_sck_audio_cb audioCb;
+@property (nonatomic, assign) anyremote_sck_error_cb errorCb;
+@property (nonatomic, strong) SCStream *stream;
+@property (nonatomic, strong) dispatch_queue_t queue;
+@end
+
+static inline int16_t float_to_s16(float v) {
+    if (v >= 1.0f) return 32767;
+    if (v <= -1.0f) return -32768;
+    return (int16_t)(v * 32767.0f);
+}
+
+@implementation AnyRemoteSckAudioDelegate
+
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+                   ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeAudio || !sampleBuffer || !self.audioCb) {
+        return;
+    }
+    if (!CMSampleBufferIsValid(sampleBuffer) || !CMSampleBufferDataIsReady(sampleBuffer)) {
+        return;
+    }
+
+    CMItemCount numSamples = CMSampleBufferGetNumSamples(sampleBuffer);
+    if (numSamples <= 0) {
+        return;
+    }
+
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    const AudioStreamBasicDescription *asbd =
+        fmt ? CMAudioFormatDescriptionGetStreamBasicDescription(fmt) : NULL;
+    if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM) {
+        return;
+    }
+
+    // Reserve enough space for AudioBufferList with up to 2 buffers (stereo non-interleaved).
+    uint8_t ablStorage[sizeof(AudioBufferList) + sizeof(AudioBuffer) * 2];
+    AudioBufferList *abl = (AudioBufferList *)ablStorage;
+    CMBlockBufferRef blockBuffer = NULL;
+    OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        NULL,
+        abl,
+        sizeof(ablStorage),
+        NULL,
+        NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        &blockBuffer
+    );
+    if (status != noErr || !blockBuffer) {
+        if (blockBuffer) CFRelease(blockBuffer);
+        return;
+    }
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    uint64_t pts_100ns = 0;
+    if (CMTIME_IS_VALID(pts) && pts.timescale > 0 && pts.value > 0) {
+        pts_100ns = (uint64_t)(((__int128)pts.value * 10000000) / pts.timescale);
+    }
+
+    uint32_t frames = (uint32_t)numSamples;
+    if (frames > 4096) {
+        frames = 4096;
+    }
+    int16_t pcm[4096 * 2];
+    bool allSilent = true;
+    bool isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    bool isNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+
+    if (isFloat && asbd->mBitsPerChannel == 32) {
+        if (isNonInterleaved && abl->mNumberBuffers >= 2 &&
+            abl->mBuffers[0].mData && abl->mBuffers[1].mData) {
+            const float *left = (const float *)abl->mBuffers[0].mData;
+            const float *right = (const float *)abl->mBuffers[1].mData;
+            for (uint32_t i = 0; i < frames; i++) {
+                int16_t l = float_to_s16(left[i]);
+                int16_t r = float_to_s16(right[i]);
+                if (l != 0 || r != 0) allSilent = false;
+                pcm[i * 2] = l;
+                pcm[i * 2 + 1] = r;
+            }
+        } else if (!isNonInterleaved && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+            const float *src = (const float *)abl->mBuffers[0].mData;
+            uint32_t ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
+            for (uint32_t i = 0; i < frames; i++) {
+                int16_t l = float_to_s16(src[i * ch]);
+                int16_t r = (ch >= 2) ? float_to_s16(src[i * ch + 1]) : l;
+                if (l != 0 || r != 0) allSilent = false;
+                pcm[i * 2] = l;
+                pcm[i * 2 + 1] = r;
+            }
+        } else {
+            CFRelease(blockBuffer);
+            return;
+        }
+    } else if (!isFloat && asbd->mBitsPerChannel == 16 && !isNonInterleaved &&
+               abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+        const int16_t *src = (const int16_t *)abl->mBuffers[0].mData;
+        uint32_t ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
+        for (uint32_t i = 0; i < frames; i++) {
+            int16_t l = src[i * ch];
+            int16_t r = (ch >= 2) ? src[i * ch + 1] : l;
+            if (l != 0 || r != 0) allSilent = false;
+            pcm[i * 2] = l;
+            pcm[i * 2 + 1] = r;
+        }
+    } else {
+        CFRelease(blockBuffer);
+        return;
+    }
+
+    CFRelease(blockBuffer);
+    self.audioCb(self.ctx, pcm, frames, pts_100ns, allSilent);
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    if (self.errorCb) {
+        int32_t code = error ? (int32_t)error.code : -1;
+        self.errorCb(self.ctx, code);
+    }
+}
+
+@end
+
+/// Starts an event-driven ScreenCaptureKit audio capture stream (48 kHz stereo).
+/// `target_pid == 0` captures system-wide audio (excluding current process);
+/// `target_pid > 0` captures audio for the specified application PID.
+void *anyremote_sck_audio_start(
+    uint32_t target_pid,
+    void *ctx,
+    anyremote_sck_audio_cb audio_cb,
+    anyremote_sck_error_cb error_cb
+) {
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) {
+            return NULL;
+        }
+        if (@available(macOS 13.0, *)) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block SCShareableContent *contentOut = nil;
+            __block NSError *contentErr = nil;
+
+            [SCShareableContent
+                getShareableContentExcludingDesktopWindows:NO
+                                       onScreenWindowsOnly:NO
+                                         completionHandler:^(SCShareableContent *content, NSError *error) {
+                contentOut = content;
+                contentErr = error;
+                dispatch_semaphore_signal(sem);
+            }];
+
+            dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC));
+            if (dispatch_semaphore_wait(sem, timeout) != 0 || contentErr != nil || contentOut == nil) {
+                return NULL;
+            }
+
+            SCDisplay *mainDisplay = contentOut.displays.firstObject;
+            if (mainDisplay == nil) {
+                return NULL;
+            }
+
+            SCContentFilter *filter = nil;
+            if (target_pid != 0) {
+                SCRunningApplication *matchedApp = nil;
+                for (SCRunningApplication *app in contentOut.applications) {
+                    if (app.processID == (pid_t)target_pid) {
+                        matchedApp = app;
+                        break;
+                    }
+                }
+                if (matchedApp == nil) {
+                    return NULL;
+                }
+                filter = [[SCContentFilter alloc] initWithDisplay:mainDisplay
+                                             includingApplications:@[matchedApp]
+                                                  exceptingWindows:@[]];
+            } else {
+                filter = [[SCContentFilter alloc] initWithDisplay:mainDisplay excludingWindows:@[]];
+            }
+
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            cfg.capturesAudio = YES;
+            cfg.excludesCurrentProcessAudio = YES;
+            cfg.sampleRate = 48000;
+            cfg.channelCount = 2;
+            // Minimal dummy video config since we only attach SCStreamOutputTypeAudio.
+            cfg.width = 2;
+            cfg.height = 2;
+            cfg.minimumFrameInterval = CMTimeMake(1, 1);
+
+            AnyRemoteSckAudioDelegate *delegate = [[AnyRemoteSckAudioDelegate alloc] init];
+            delegate.ctx = ctx;
+            delegate.audioCb = audio_cb;
+            delegate.errorCb = error_cb;
+            delegate.queue = dispatch_queue_create("com.anyremote.sck.audio", DISPATCH_QUEUE_SERIAL);
+
+            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:delegate];
+            NSError *addErr = nil;
+            BOOL added = [stream addStreamOutput:delegate
+                                            type:SCStreamOutputTypeAudio
+                              sampleHandlerQueue:delegate.queue
+                                           error:&addErr];
+            if (!added || addErr != nil) {
+                return NULL;
+            }
+            delegate.stream = stream;
+
+            dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+            __block NSError *startErr = nil;
+            [stream startCaptureWithCompletionHandler:^(NSError *error) {
+                startErr = error;
+                dispatch_semaphore_signal(startSem);
+            }];
+
+            dispatch_time_t startTimeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC));
+            if (dispatch_semaphore_wait(startSem, startTimeout) != 0 || startErr != nil) {
+                return NULL;
+            }
+
+            return (__bridge_retained void *)delegate;
+        }
+        return NULL;
+    }
+}
+
+void anyremote_sck_audio_stop_and_destroy(void *raw_handle) {
+    if (!raw_handle) {
+        return;
+    }
+    @autoreleasepool {
+        AnyRemoteSckAudioDelegate *delegate = (__bridge_transfer AnyRemoteSckAudioDelegate *)raw_handle;
+        delegate.audioCb = NULL;
         delegate.errorCb = NULL;
         if (delegate.stream != nil) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);

@@ -139,6 +139,7 @@ dependencies = [
  "anyremote-text",
  "bytes",
  "cc",
+ "opus",
  "serde_json",
  "tokio",
 ]

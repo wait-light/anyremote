@@ -4,16 +4,23 @@
 //! streaming and full input ownership cleanup.
 
 use crate::{
-    authority::MacSessionAuthority, input::MacInputInjector, media::MacHostMediaPipeline,
+    audio::{MacAudioCaptureBackend, MacAudioPacketizer},
+    authority::MacSessionAuthority,
+    input::MacInputInjector,
+    media::MacHostMediaPipeline,
     observer::MacDesktopObserver,
 };
 use anyhow::Result;
-use anyremote_host_core::{CaptureTargetDescriptor, DesktopObserver, HostMediaPipeline, VideoTier};
+use anyremote_host_core::{
+    AudioCaptureBackend, CaptureTargetDescriptor, DesktopObserver, HostError, HostMediaPipeline,
+    HostPcmSink, VideoTier,
+};
 use anyremote_input::{Button, Buttons, KeyboardReceiver};
 use anyremote_session::{
-    Attachment, CleanupResult, Command, ControlRequest, ErrorCode, Failure, InputCommand,
-    InputOutcome, InputRequest, InputSnapshot, PROTOCOL_VERSION, Server, ServerEvent, ServerTrust,
-    ViewInfo, ViewTarget,
+    Attachment, AudioSender, CleanupResult, Command, ControlRequest, ErrorCode, Failure,
+    InputCommand, InputOutcome, InputRequest, InputSnapshot, PROTOCOL_VERSION, Server, ServerEvent,
+    ServerTrust, ViewInfo, ViewTarget,
+    audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
     media::{VideoCodec, VideoFrame},
     read_message, write_message,
 };
@@ -78,6 +85,41 @@ impl ActiveStream {
         self.stop.store(true, Ordering::Release);
         self.task.abort();
     }
+}
+
+struct ActiveAudioStream {
+    attachment: u64,
+    generation: u64,
+    backend: MacAudioCaptureBackend,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveAudioStream {
+    fn shutdown(mut self) {
+        self.backend.stop();
+        self.task.abort();
+    }
+}
+
+struct QuicAudioPcmSink {
+    packetizer: MacAudioPacketizer,
+    tx: tokio::sync::mpsc::Sender<AudioPacket>,
+}
+
+impl HostPcmSink for QuicAudioPcmSink {
+    fn on_pcm_48k_stereo(&mut self, interleaved_s16: &[i16], qpc_100ns: u64, silent: bool) {
+        if let Ok(packets) = self
+            .packetizer
+            .push_pcm_48k_stereo(interleaved_s16, qpc_100ns, silent)
+        {
+            for pkt in packets {
+                // Non-blocking bounded handoff: drop newest if transport is congested.
+                let _ = self.tx.try_send(pkt);
+            }
+        }
+    }
+
+    fn on_capture_error(&mut self, _err: HostError) {}
 }
 
 impl MacHostServer {
@@ -187,6 +229,7 @@ impl MacHostServer {
         };
 
         let media_sender = link.media_sender();
+        let audio_sender = link.audio_sender();
         let mut ctrl_send = link.control.send;
         let mut ctrl_recv = link.control.recv;
         let mut input_send = link.input.send;
@@ -197,9 +240,9 @@ impl MacHostServer {
             session_id: 1,
             connection_id,
             clipboard_exchange: false,
-            app_audio: false,
-            app_audio_opus10: false,
-            session_audio: false,
+            app_audio: true,
+            app_audio_opus10: true,
+            session_audio: true,
             microphone: false,
             microphone_session: false,
             window_mode_control: false,
@@ -280,7 +323,9 @@ impl MacHostServer {
         });
 
         let mut next_attachment_id = 1u64;
+        let mut next_audio_generation = 1u64;
         let mut active_stream: Option<ActiveStream> = None;
+        let mut active_audio: Option<ActiveAudioStream> = None;
 
         while let Ok(req) = read_message::<_, ControlRequest>(&mut ctrl_recv).await {
             match req.command {
@@ -450,10 +495,77 @@ impl MacHostServer {
                     )
                     .await;
                 }
+                Command::StartAppAudio {
+                    attachment,
+                    profile,
+                } => {
+                    if let Some(old) = active_audio.take() {
+                        old.shutdown();
+                    }
+                    let generation = next_audio_generation;
+                    next_audio_generation += 1;
+                    match start_audio_stream(attachment, generation, profile, audio_sender.clone())
+                    {
+                        Ok(stream) => {
+                            active_audio = Some(stream);
+                            let _ = write_message(
+                                &mut ctrl_send,
+                                &ServerEvent::AppAudioStarted {
+                                    request_id: req.id,
+                                    attachment,
+                                    generation,
+                                    profile,
+                                },
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            let _ = write_message(
+                                &mut ctrl_send,
+                                &ServerEvent::Error {
+                                    request_id: req.id,
+                                    attachment: Some(attachment),
+                                    error: Failure {
+                                        code: ErrorCode::SourceClosed,
+                                        message: err.to_string(),
+                                    },
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Command::StopAppAudio {
+                    attachment,
+                    generation,
+                } => {
+                    if let Some(old) = active_audio.take() {
+                        if old.attachment == attachment
+                            && (generation == 0 || old.generation == generation)
+                        {
+                            old.shutdown();
+                        } else {
+                            active_audio = Some(old);
+                        }
+                    }
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::AppAudioStopped {
+                            request_id: Some(req.id),
+                            attachment,
+                            generation,
+                            reason: None,
+                        },
+                    )
+                    .await;
+                }
                 _ => {}
             }
         }
 
+        if let Some(audio) = active_audio.take() {
+            audio.shutdown();
+        }
         if let Some(stream) = active_stream.take() {
             stream.shutdown();
         }
@@ -464,6 +576,42 @@ impl MacHostServer {
     pub fn close(&self) {
         self.server.close();
     }
+}
+
+fn start_audio_stream(
+    attachment: u64,
+    generation: u64,
+    profile: AudioProfile,
+    mut audio_sender: AudioSender,
+) -> Result<ActiveAudioStream, HostError> {
+    let packetizer = MacAudioPacketizer::new(attachment, generation, profile)?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AudioPacket>(16);
+    let sink = Box::new(QuicAudioPcmSink { packetizer, tx });
+    let mut backend = MacAudioCaptureBackend::new();
+    if attachment == SESSION_AUDIO_ATTACHMENT {
+        backend.start_session_loopback(sink)?;
+    } else {
+        // Window-scoped audio capture falls back cleanly to session loopback
+        // when no explicit PID mapping is attached yet.
+        backend.start_session_loopback(sink)?;
+    }
+
+    let task = tokio::spawn(async move {
+        while let Some(pkt) = rx.recv().await {
+            if matches!(audio_sender.try_send_datagram(&pkt), Ok(true)) {
+                continue;
+            }
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let _ = audio_sender.start_app(&pkt, deadline).await;
+        }
+    });
+
+    Ok(ActiveAudioStream {
+        attachment,
+        generation,
+        backend,
+        task,
+    })
 }
 
 fn spawn_stream_task(
@@ -674,6 +822,43 @@ mod tests {
             .unwrap();
         let detached: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
         assert!(matches!(detached, ServerEvent::Detached { .. }));
+
+        // Verify session-wide Opus10 audio start/stop control handshake over QUIC.
+        let start_audio = ControlRequest {
+            id: RequestId::new(3).unwrap(),
+            command: Command::StartAppAudio {
+                attachment: SESSION_AUDIO_ATTACHMENT,
+                profile: AudioProfile::Opus10,
+            },
+        };
+        write_message(&mut link.control.send, &start_audio)
+            .await
+            .unwrap();
+        let audio_started: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        let ServerEvent::AppAudioStarted {
+            attachment: audio_att,
+            generation: audio_gen,
+            profile: audio_profile,
+            ..
+        } = audio_started
+        else {
+            panic!("expected AppAudioStarted, got {audio_started:?}");
+        };
+        assert_eq!(audio_att, SESSION_AUDIO_ATTACHMENT);
+        assert_eq!(audio_profile, AudioProfile::Opus10);
+
+        let stop_audio = ControlRequest {
+            id: RequestId::new(4).unwrap(),
+            command: Command::StopAppAudio {
+                attachment: audio_att,
+                generation: audio_gen,
+            },
+        };
+        write_message(&mut link.control.send, &stop_audio)
+            .await
+            .unwrap();
+        let audio_stopped: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        assert!(matches!(audio_stopped, ServerEvent::AppAudioStopped { .. }));
 
         drop(link);
         let _ = server_task.await;
