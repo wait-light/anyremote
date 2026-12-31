@@ -118,8 +118,8 @@ void *anyremote_sck_start(
             }
 
             SCContentFilter *filter = nil;
+            SCWindow *matchedWindow = nil;
             if (target_kind == 1) {
-                SCWindow *matchedWindow = nil;
                 for (SCWindow *w in contentOut.windows) {
                     if (w.windowID == target_id) {
                         matchedWindow = w;
@@ -150,6 +150,16 @@ void *anyremote_sck_start(
             SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
             cfg.width = width > 16 ? width : 16;
             cfg.height = height > 16 ? height : 16;
+            if (matchedWindow != nil && matchedWindow.frame.size.width > 0 && matchedWindow.frame.size.height > 0) {
+                // Pin sourceRect strictly to the window's own frame so attached right-click
+                // context menus or popovers never expand the capture bounds and shrink the frame.
+                cfg.sourceRect = CGRectMake(
+                    0,
+                    0,
+                    matchedWindow.frame.size.width,
+                    matchedWindow.frame.size.height
+                );
+            }
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
             // Convert macOS Display P3 to sRGB and encode YCbCr with Rec.709 so
             // Windows D3D11 / Media Foundation NV12->RGB rendering matches macOS colors.
