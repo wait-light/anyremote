@@ -21,6 +21,8 @@ mod icons;
 mod launcher;
 #[cfg(windows)]
 mod local_server;
+#[cfg(target_os = "macos")]
+mod macos_remote;
 mod model;
 #[cfg(windows)]
 mod notification_bridge;
@@ -85,6 +87,12 @@ fn main() {
                 app.manage(std::sync::Arc::new(
                     window_layout_store::WindowLayoutStore::new(config_dir.clone()),
                 ));
+                #[cfg(target_os = "macos")]
+                {
+                    let mac_remotes = macos_remote::MacRemotes::new(config_dir.clone());
+                    mac_remotes.initialize(app.handle());
+                    app.manage(mac_remotes);
+                }
                 #[cfg(windows)]
                 {
                     app.manage(std::sync::Arc::new(task_view::TaskView::new(
@@ -166,6 +174,18 @@ fn main() {
                 profile_commands::pair_remote_profile,
                 #[cfg(windows)]
                 profile_commands::inspect_remote_identity,
+                #[cfg(target_os = "macos")]
+                macos_remote::list_remote_profiles,
+                #[cfg(target_os = "macos")]
+                macos_remote::save_remote_profile,
+                #[cfg(target_os = "macos")]
+                macos_remote::remove_remote_profile,
+                #[cfg(target_os = "macos")]
+                macos_remote::connect_remote_profile,
+                #[cfg(target_os = "macos")]
+                macos_remote::disconnect_remote_profile,
+                #[cfg(target_os = "macos")]
+                macos_remote::pair_remote_profile,
                 #[cfg(windows)]
                 local_server::get_local_server_snapshot,
                 #[cfg(windows)]
@@ -198,6 +218,10 @@ fn main() {
                         notification_bridge::remove_all();
                         app.state::<host::Host>().shutdown();
                         app.state::<local_server::LocalServer>().shutdown();
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        app.state::<macos_remote::MacRemotes>().shutdown();
                     }
                     launcher::shutdown(app);
                 }

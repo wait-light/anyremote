@@ -17,6 +17,8 @@ pub mod keymap;
 pub mod metal;
 pub mod nal;
 #[cfg(target_os = "macos")]
+pub mod runtime;
+#[cfg(target_os = "macos")]
 pub mod videotoolbox;
 pub mod window;
 
@@ -42,6 +44,10 @@ pub use keymap::{
 };
 #[cfg(target_os = "macos")]
 pub use metal::{MetalLayerSurface, MetalRenderer};
+#[cfg(target_os = "macos")]
+pub use runtime::{
+    MacClientConfig, MacEmbeddedClient, MacEmbeddedDirectory, MacEmbeddedEvent, play_audio_packet,
+};
 #[cfg(target_os = "macos")]
 pub use videotoolbox::{CvPixelBuffer, VtH264Decoder};
 pub use window::{MacEventLoopWaker, MacSurfaceId, MacWindowHost};

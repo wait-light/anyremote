@@ -2935,7 +2935,6 @@ impl ClientCore {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn set_client_device_name(&mut self, name: Option<String>) {
         self.client_device_name = name
             .map(|raw| anyremote_session::sanitize_device_name(&raw))

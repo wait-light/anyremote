@@ -9,11 +9,14 @@ description = "macOS client platform adapter implementing anyremote-client-core 
 publish = false
 
 [dependencies]
+anyhow.workspace = true
 anyremote-client-core = { path = "../anyremote-client-core" }
 anyremote-input = { path = "../anyremote-input" }
 anyremote-session = { path = "../anyremote-session" }
 anyremote-text = { path = "../anyremote-text" }
 bytes = "1"
+serde_json.workspace = true
+tokio.workspace = true
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

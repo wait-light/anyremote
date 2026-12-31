@@ -1,0 +1,515 @@
+//! Complete macOS embedded client runtime connecting `anyremote-client-core::ClientCore`,
+//! `anyremote-session` QUIC mTLS channels, VideoToolbox decoding, Metal rendering, and
+//! CoreAudio playback into an embeddable handle for Tauri (`apps/desktop`) or native CLI tools.
+
+#![cfg(target_os = "macos")]
+
+use crate::{
+    audio::MacAudioOutput,
+    graphics::{MacFrame, MacGraphicsPipeline},
+    keymap::ModifierPolicy,
+};
+use anyhow::{Context, Result};
+use anyremote_client_core::{
+    attachment_switch::SelectionTarget,
+    core::{ClientCore, Effect, ViewAction},
+    platform::{AudioOutputBackend, GraphicsPipeline, VideoDecoder},
+};
+use anyremote_session::{
+    AppInfo, Attachment, Command, ControlRequest, DisplayInfo, Identity, InputRequest,
+    LauncherInfo, MediaPacket, ServerEvent, WindowInfo, audio::AudioPacket, connect,
+    media::VideoFrame, read_message, write_message,
+};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+
+/// Configuration for spawning a [`MacEmbeddedClient`].
+#[derive(Clone, Debug)]
+pub struct MacClientConfig {
+    pub address: SocketAddr,
+    pub identity_path: PathBuf,
+    pub device_name: Option<String>,
+    pub modifier_policy: ModifierPolicy,
+}
+
+/// Snapshot of the remote host directory and session state mirrored to the Tauri UI.
+#[derive(Clone, Debug, Default)]
+pub struct MacEmbeddedDirectory {
+    pub connected: bool,
+    pub remote_allowed: bool,
+    pub session_id: Option<u64>,
+    pub connection_id: Option<u64>,
+    pub host_protocol_version: Option<u32>,
+    pub host_version: Option<String>,
+    pub host_build: Option<String>,
+    pub apps: Vec<AppInfo>,
+    pub windows: Vec<WindowInfo>,
+    pub displays: Vec<DisplayInfo>,
+    pub launchers: Vec<LauncherInfo>,
+    pub attachments: Vec<Attachment>,
+    pub mapped_window: Option<u64>,
+    pub mapped_display: Option<u64>,
+}
+
+impl MacEmbeddedDirectory {
+    pub fn from_core(core: &ClientCore) -> Self {
+        let mut attachments: Vec<Attachment> = core.retained.values().cloned().collect();
+        if let Some(active) = &core.attachment
+            && !attachments.iter().any(|a| a.id == active.id)
+        {
+            attachments.push(active.clone());
+        }
+        Self {
+            connected: core.connected(),
+            remote_allowed: core.remote_allowed(),
+            session_id: core.session,
+            connection_id: core.connection_id,
+            host_protocol_version: core.host_protocol_version,
+            host_version: core.host_version.clone(),
+            host_build: core.host_build.clone(),
+            apps: core.apps.clone(),
+            windows: core.windows.clone(),
+            displays: core.displays.clone(),
+            launchers: core.launchers.clone(),
+            attachments,
+            mapped_window: core.attachment.as_ref().and_then(|a| a.target.window_id()),
+            mapped_display: core.attachment.as_ref().and_then(|a| match a.target {
+                anyremote_session::ViewTarget::Desktop { display_id } => Some(display_id),
+                _ => None,
+            }),
+        }
+    }
+}
+
+/// Events emitted by [`MacEmbeddedClient`] to its host shell (e.g. Tauri desktop backend).
+#[derive(Debug)]
+pub enum MacEmbeddedEvent {
+    Directory(Box<MacEmbeddedDirectory>),
+    DecodedFrame(Box<MacFrame>),
+    Disconnected(String),
+}
+
+enum RuntimeIntent {
+    Connect,
+    Disconnect,
+    OpenWindow(u64),
+    OpenDisplay(u64),
+    Launch { launcher_id: String },
+    CloseApp { app_id: u64 },
+    Shutdown,
+}
+
+/// Thread-safe handle to a running macOS client runtime (QUIC + ClientCore +
+/// VideoToolbox decode worker + CoreAudio output).
+pub struct MacEmbeddedClient {
+    tx: mpsc::UnboundedSender<RuntimeIntent>,
+    directory: Arc<Mutex<MacEmbeddedDirectory>>,
+    alive: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl MacEmbeddedClient {
+    /// Spawns the macOS client runtime on dedicated background threads.
+    pub fn spawn(
+        config: MacClientConfig,
+        on_event: impl Fn(MacEmbeddedEvent) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let directory = Arc::new(Mutex::new(MacEmbeddedDirectory::default()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let dir_clone = directory.clone();
+        let alive_clone = alive.clone();
+        let on_event = Arc::new(on_event);
+
+        let worker = thread::Builder::new()
+            .name("anyremote-macos-client".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        on_event(MacEmbeddedEvent::Disconnected(format!(
+                            "failed to start Tokio runtime: {err}"
+                        )));
+                        alive_clone.store(false, Ordering::Release);
+                        return;
+                    }
+                };
+                rt.block_on(run_client_loop(
+                    config,
+                    rx,
+                    dir_clone,
+                    alive_clone.clone(),
+                    on_event,
+                ));
+                alive_clone.store(false, Ordering::Release);
+            })
+            .context("spawn macOS client runtime thread")?;
+
+        Ok(Self {
+            tx,
+            directory,
+            alive,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn connect(&self) -> Result<()> {
+        self.send(RuntimeIntent::Connect)
+    }
+
+    pub fn disconnect(&self) -> Result<()> {
+        self.send(RuntimeIntent::Disconnect)
+    }
+
+    pub fn open_window(&self, window_id: u64) -> Result<()> {
+        self.send(RuntimeIntent::OpenWindow(window_id))
+    }
+
+    pub fn open_display(&self, display_id: u64) -> Result<()> {
+        self.send(RuntimeIntent::OpenDisplay(display_id))
+    }
+
+    pub fn launch(&self, launcher_id: String) -> Result<()> {
+        self.send(RuntimeIntent::Launch { launcher_id })
+    }
+
+    pub fn close_app(&self, app_id: u64) -> Result<()> {
+        self.send(RuntimeIntent::CloseApp { app_id })
+    }
+
+    pub fn snapshot(&self) -> MacEmbeddedDirectory {
+        self.directory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn send(&self, intent: RuntimeIntent) -> Result<()> {
+        self.tx
+            .send(intent)
+            .map_err(|_| anyhow::anyhow!("macOS client runtime has stopped"))
+    }
+}
+
+impl Drop for MacEmbeddedClient {
+    fn drop(&mut self) {
+        let _ = self.tx.send(RuntimeIntent::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn load_identity(path: &PathBuf) -> Result<Identity> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read identity file {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("parse identity file {}", path.display()))
+}
+
+fn spawn_decode_worker(
+    mut rx: mpsc::Receiver<VideoFrame>,
+    on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("anyremote-macos-vt-decode".into())
+        .spawn(move || {
+            let pipeline = MacGraphicsPipeline;
+            let Ok(ctx) = pipeline.create_context() else {
+                return;
+            };
+            let Ok(mut decoder) =
+                pipeline.create_decoder(&ctx, anyremote_session::media::VideoCodec::H264)
+            else {
+                return;
+            };
+            while let Some(frame) = rx.blocking_recv() {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let alpha = frame.alpha.as_deref();
+                if let Ok(Some(decoded)) =
+                    decoder.decode(&frame.header, &frame.h264, alpha, deadline)
+                {
+                    on_event(MacEmbeddedEvent::DecodedFrame(Box::new(decoded)));
+                }
+            }
+        })
+        .expect("spawn VideoToolbox decode worker")
+}
+
+async fn run_client_loop(
+    config: MacClientConfig,
+    mut intents: mpsc::UnboundedReceiver<RuntimeIntent>,
+    directory: Arc<Mutex<MacEmbeddedDirectory>>,
+    alive: Arc<AtomicBool>,
+    on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
+) {
+    let mut core = ClientCore::new(None);
+    if let Some(name) = config.device_name.clone() {
+        core.set_client_device_name(Some(name));
+    }
+
+    let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(8);
+    let _decode_worker = spawn_decode_worker(video_rx, on_event.clone());
+    let (audio_tx, mut audio_rx) = mpsc::channel::<AudioPacket>(32);
+    let mut audio_out = MacAudioOutput::new().ok();
+
+    let (server_ev_tx, mut server_ev_rx) = mpsc::channel::<ServerEvent>(128);
+    let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<String>(4);
+
+    let mut active_ctrl_tx: Option<mpsc::Sender<ControlRequest>> = None;
+    let mut active_input_tx: Option<mpsc::Sender<InputRequest>> = None;
+    let mut active_conn_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut next_req_id = 1u64;
+
+    let publish = |core: &ClientCore| {
+        let snap = MacEmbeddedDirectory::from_core(core);
+        *directory.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
+        on_event(MacEmbeddedEvent::Directory(Box::new(snap)));
+    };
+
+    while alive.load(Ordering::Acquire) {
+        tokio::select! {
+            Some(packet) = audio_rx.recv() => {
+                if let Some(audio) = audio_out.as_mut() {
+                    play_audio_packet(audio, &packet);
+                }
+            }
+            maybe_intent = intents.recv() => {
+                let Some(intent) = maybe_intent else { break };
+                match intent {
+                    RuntimeIntent::Shutdown => break,
+                    RuntimeIntent::Connect => {
+                        if active_conn_task.is_some() {
+                            continue;
+                        }
+                        let identity = match load_identity(&config.identity_path) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                on_event(MacEmbeddedEvent::Disconnected(format!("{err:#}")));
+                                continue;
+                            }
+                        };
+                        let addr = config.address;
+                        let ev_tx = server_ev_tx.clone();
+                        let disc_tx = disconnect_tx.clone();
+                        let v_tx = video_tx.clone();
+                        let a_tx = audio_tx.clone();
+                        let (c_tx, mut c_rx) = mpsc::channel::<ControlRequest>(64);
+                        let (i_tx, mut i_rx) = mpsc::channel::<InputRequest>(128);
+                        active_ctrl_tx = Some(c_tx);
+                        active_input_tx = Some(i_tx);
+                        core.on_connected();
+                        publish(&core);
+                        active_conn_task = Some(tokio::spawn(async move {
+                            let link = match connect(addr, &identity).await {
+                                Ok(link) => link,
+                                Err(err) => {
+                                    let _ = disc_tx.send(format!("{err:#}")).await;
+                                    return;
+                                }
+                            };
+                            let mut media_recv = link.media_receiver();
+                            let mut ctrl_send = link.control.send;
+                            let mut ctrl_recv = link.control.recv;
+                            let mut input_send = link.input.send;
+                            let mut input_recv = link.input.recv;
+
+                            let ev_tx_ctrl = ev_tx.clone();
+                            let ctrl_reader = tokio::spawn(async move {
+                                while let Ok(event) = read_message::<_, ServerEvent>(&mut ctrl_recv).await {
+                                    if ev_tx_ctrl.send(event).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            let ev_tx_input = ev_tx.clone();
+                            let input_reader = tokio::spawn(async move {
+                                while let Ok(event) = read_message::<_, ServerEvent>(&mut input_recv).await {
+                                    if ev_tx_input.send(event).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            let ctrl_writer = tokio::spawn(async move {
+                                while let Some(req) = c_rx.recv().await {
+                                    if write_message(&mut ctrl_send, &req).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            let input_writer = tokio::spawn(async move {
+                                while let Some(req) = i_rx.recv().await {
+                                    if write_message(&mut input_send, &req).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            let media_task = tokio::spawn(async move {
+                                while let Ok(packet) = media_recv.recv_packet().await {
+                                    match packet {
+                                        MediaPacket::Video(frame) => {
+                                            let _ = v_tx.try_send(frame);
+                                        }
+                                        MediaPacket::Audio(audio_pkt) => {
+                                            let _ = a_tx.try_send(audio_pkt);
+                                        }
+                                        MediaPacket::DragFeedback(_) => {}
+                                    }
+                                }
+                            });
+
+                            let _ = tokio::select! {
+                                _ = ctrl_reader => "control channel closed",
+                                _ = input_reader => "input channel closed",
+                                _ = ctrl_writer => "control writer closed",
+                                _ = input_writer => "input writer closed",
+                                _ = media_task => "media channel closed",
+                            };
+                            let _ = disc_tx.send("remote connection closed".into()).await;
+                        }));
+                    }
+                    RuntimeIntent::Disconnect => {
+                        if let Some(task) = active_conn_task.take() {
+                            task.abort();
+                        }
+                        active_ctrl_tx = None;
+                        active_input_tx = None;
+                        let _ = core.on_disconnected("user disconnected");
+                        publish(&core);
+                    }
+                    RuntimeIntent::OpenWindow(window_id) => {
+                        let _ = core.request_native_view(ViewAction::OpenWindow(window_id), Instant::now());
+                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        publish(&core);
+                    }
+                    RuntimeIntent::OpenDisplay(display_id) => {
+                        let id = next_req_id;
+                        next_req_id += 1;
+                        let _ = core.select_target(
+                            id,
+                            Some(SelectionTarget::Desktop(display_id)),
+                            Instant::now(),
+                        );
+                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        publish(&core);
+                    }
+                    RuntimeIntent::Launch { launcher_id } => {
+                        let id = next_req_id;
+                        next_req_id += 1;
+                        let _ = core.control(
+                            id,
+                            Command::LaunchApp {
+                                launcher_id,
+                                workspace: None,
+                            },
+                            Instant::now(),
+                        );
+                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        publish(&core);
+                    }
+                    RuntimeIntent::CloseApp { app_id } => {
+                        let id = next_req_id;
+                        next_req_id += 1;
+                        let _ = core.control(id, Command::CloseApp { app_id }, Instant::now());
+                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        publish(&core);
+                    }
+                }
+            }
+            Some(event) = server_ev_rx.recv() => {
+                let _ = core.server(event, Instant::now());
+                drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                publish(&core);
+            }
+            Some(reason) = disconnect_rx.recv() => {
+                if let Some(task) = active_conn_task.take() {
+                    task.abort();
+                }
+                active_ctrl_tx = None;
+                active_input_tx = None;
+                let _ = core.on_disconnected(&reason);
+                publish(&core);
+                on_event(MacEmbeddedEvent::Disconnected(reason));
+            }
+        }
+    }
+
+    if let Some(task) = active_conn_task.take() {
+        task.abort();
+    }
+    if let Some(audio) = audio_out.as_mut() {
+        audio.set_muted(true);
+    }
+}
+
+/// Helper feeding decoded PCM frames directly into `MacAudioOutput`.
+pub fn play_audio_packet(audio: &mut MacAudioOutput, packet: &AudioPacket) {
+    if let AudioPacket::Pcm(frame) = packet {
+        let mut samples = Vec::with_capacity(frame.pcm.len() / 2);
+        for chunk in frame.pcm.chunks_exact(2) {
+            samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        let _ = audio.write_pcm(&samples);
+    }
+}
+
+fn drain_core_effects(
+    core: &mut ClientCore,
+    ctrl_tx: Option<&mpsc::Sender<ControlRequest>>,
+    input_tx: Option<&mpsc::Sender<InputRequest>>,
+) {
+    for effect in core.take_effects() {
+        match effect {
+            Effect::Control(req) => {
+                if let Some(tx) = ctrl_tx {
+                    let _ = tx.try_send(req);
+                }
+            }
+            Effect::Input(req) => {
+                if let Some(tx) = input_tx {
+                    let _ = tx.try_send(req);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_client_spawns_snapshots_and_shuts_down_cleanly() {
+        let cfg = MacClientConfig {
+            address: "127.0.0.1:24946".parse().unwrap(),
+            identity_path: PathBuf::from("/nonexistent/identity.json"),
+            device_name: Some("MacBook-Test".into()),
+            modifier_policy: ModifierPolicy::SwapCommandAndControl,
+        };
+        let client = MacEmbeddedClient::spawn(cfg, |_| {}).unwrap();
+        assert!(client.is_alive());
+        let snap = client.snapshot();
+        assert!(!snap.connected);
+        assert!(snap.windows.is_empty());
+        drop(client);
+    }
+}

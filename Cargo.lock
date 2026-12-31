@@ -81,11 +81,14 @@ dependencies = [
 name = "anyremote-client-macos"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "anyremote-client-core",
  "anyremote-input",
  "anyremote-session",
  "anyremote-text",
  "bytes",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

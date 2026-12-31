@@ -61,6 +61,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyremote-client-macos"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-client-core",
+ "anyremote-input",
+ "anyremote-session",
+ "anyremote-text",
+ "bytes",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "anyremote-debug-client"
 version = "0.1.0"
 dependencies = [
@@ -90,6 +104,7 @@ name = "anyremote-desktop"
 version = "0.1.0"
 dependencies = [
  "anyremote-client-core",
+ "anyremote-client-macos",
  "anyremote-debug-client",
  "anyremote-session",
  "base64 0.22.1",
