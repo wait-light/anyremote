@@ -691,18 +691,17 @@ impl HostMediaPipeline for MacHostMediaPipeline {
 
     fn configure_target(&mut self, target: &CaptureTargetDescriptor) -> Result<(), HostError> {
         let (bounds, width, height, codec) = match target {
-            CaptureTargetDescriptor::Display { bounds, codec, .. } => (
-                *bounds,
-                bounds[2].saturating_sub(bounds[0]).max(16) as u32,
-                bounds[3].saturating_sub(bounds[1]).max(16) as u32,
-                *codec,
-            ),
+            CaptureTargetDescriptor::Display { bounds, codec, .. } => {
+                let w = ((bounds[2].saturating_sub(bounds[0]).max(16)) as u32) & !1;
+                let h = ((bounds[3].saturating_sub(bounds[1]).max(16)) as u32) & !1;
+                (*bounds, w.max(16), h.max(16), *codec)
+            }
             CaptureTargetDescriptor::WindowFamily {
                 root_window_id,
                 codec,
                 ..
             } => {
-                let bounds = MacDesktopObserver::new()
+                let raw_bounds = MacDesktopObserver::new()
                     .snapshot_windows()
                     .ok()
                     .and_then(|wins| {
@@ -712,12 +711,18 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                     })
                     .filter(|b| b[2] > b[0] && b[3] > b[1])
                     .unwrap_or([0, 0, 1280, 720]);
-                (
-                    bounds,
-                    bounds[2].saturating_sub(bounds[0]).max(16) as u32,
-                    bounds[3].saturating_sub(bounds[1]).max(16) as u32,
-                    *codec,
-                )
+                // Keep width and height even for 420v (NV12) ScreenCaptureKit + H.264/HEVC VideoToolbox.
+                let w =
+                    (((raw_bounds[2].saturating_sub(raw_bounds[0]).max(16)) as u32) & !1).max(16);
+                let h =
+                    (((raw_bounds[3].saturating_sub(raw_bounds[1]).max(16)) as u32) & !1).max(16);
+                let aligned_bounds = [
+                    raw_bounds[0],
+                    raw_bounds[1],
+                    raw_bounds[0] + w as i32,
+                    raw_bounds[1] + h as i32,
+                ];
+                (aligned_bounds, w, h, *codec)
             }
         };
         #[cfg(target_os = "macos")]

@@ -418,14 +418,25 @@ impl MacHostServer {
                         .into_iter()
                         .map(|w| w.info)
                         .collect();
-                    if cur_windows != last_windows {
-                        let mut send_err = false;
-                        for old in &last_windows {
-                            if !cur_windows.iter().any(|w| w.window_id == old.window_id)
+                    // Only emit `WindowClosed` when CoreGraphics confirms the window ID
+                    // truly no longer exists (not merely occluded, minimized, or on another Space).
+                    // Preserve surviving windows in `last_windows` so temporary occlusion
+                    // never causes `WindowClosed` / `WindowChanged` churn or closes mapped views.
+                    let mut next_windows: Vec<WindowInfo> = Vec::with_capacity(
+                        last_windows.len().max(cur_windows.len()),
+                    );
+                    let mut send_err = false;
+                    for old in &last_windows {
+                        if let Some(updated) =
+                            cur_windows.iter().find(|w| w.window_id == old.window_id)
+                        {
+                            if (updated.title != old.title
+                                || updated.geometry.window != old.geometry.window)
                                 && write_message(
                                     &mut ctrl_send,
-                                    &ServerEvent::WindowClosed {
-                                        window_id: old.window_id,
+                                    &ServerEvent::WindowChanged {
+                                        window: updated.clone(),
+                                        root_translation: None,
                                     },
                                 )
                                 .await
@@ -434,34 +445,48 @@ impl MacHostServer {
                                 send_err = true;
                                 break;
                             }
+                            next_windows.push(updated.clone());
+                        } else if MacDesktopObserver::window_exists(old.window_id) {
+                            next_windows.push(old.clone());
+                        } else {
+                            if write_message(
+                                &mut ctrl_send,
+                                &ServerEvent::WindowClosed {
+                                    window_id: old.window_id,
+                                },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                send_err = true;
+                                break;
+                            }
                         }
-                        if !send_err {
-                            for win in &cur_windows {
-                                let changed = last_windows
-                                    .iter()
-                                    .find(|o| o.window_id == win.window_id)
-                                    .is_none_or(|o| o != win);
-                                if changed
-                                    && write_message(
-                                        &mut ctrl_send,
-                                        &ServerEvent::WindowChanged {
-                                            window: win.clone(),
-                                            root_translation: None,
-                                        },
-                                    )
-                                    .await
-                                    .is_err()
+                    }
+                    if !send_err {
+                        for win in &cur_windows {
+                            if !next_windows.iter().any(|w| w.window_id == win.window_id) {
+                                if write_message(
+                                    &mut ctrl_send,
+                                    &ServerEvent::WindowChanged {
+                                        window: win.clone(),
+                                        root_translation: None,
+                                    },
+                                )
+                                .await
+                                .is_err()
                                 {
                                     send_err = true;
                                     break;
                                 }
+                                next_windows.push(win.clone());
                             }
                         }
-                        if send_err {
-                            break;
-                        }
-                        last_windows = cur_windows;
                     }
+                    if send_err {
+                        break;
+                    }
+                    last_windows = next_windows;
                     continue;
                 }
                 next_req = read_message::<_, ControlRequest>(&mut ctrl_recv) => match next_req {
@@ -578,6 +603,7 @@ impl MacHostServer {
                         .into_iter()
                         .map(|w| w.info)
                         .collect();
+                    last_windows = windows.clone();
                     let _ = write_message(
                         &mut ctrl_send,
                         &ServerEvent::Windows {
@@ -652,6 +678,12 @@ impl MacHostServer {
                         .into_iter()
                         .map(|w| w.info)
                         .find(|w| w.window_id == window_id)
+                        .or_else(|| {
+                            last_windows
+                                .iter()
+                                .find(|w| w.window_id == window_id)
+                                .cloned()
+                        })
                     else {
                         let _ = write_message(
                             &mut ctrl_send,
@@ -712,6 +744,17 @@ impl MacHostServer {
                         ),
                     );
                 }
+                Command::ReadWindowAsset { window_id, kind } => {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::WindowAsset {
+                            request_id: req.id,
+                            window_id,
+                            asset: anyremote_session::WindowAsset::Unavailable(kind),
+                        },
+                    )
+                    .await;
+                }
                 Command::SetWindowViewport {
                     attachment, size, ..
                 } => {
@@ -720,11 +763,16 @@ impl MacHostServer {
                         .map(|w| {
                             let b = w.geometry.window;
                             [
-                                b[2].saturating_sub(b[0]).max(16) as u32,
-                                b[3].saturating_sub(b[1]).max(16) as u32,
+                                (((b[2].saturating_sub(b[0]).max(16)) as u32) & !1).max(16),
+                                (((b[3].saturating_sub(b[1]).max(16)) as u32) & !1).max(16),
                             ]
                         })
-                        .unwrap_or(size);
+                        .unwrap_or_else(|| {
+                            [
+                                ((size[0].max(16)) & !1).max(16),
+                                ((size[1].max(16)) & !1).max(16),
+                            ]
+                        });
                     if let Some(stream) = active_streams.get(&attachment) {
                         stream.force_keyframe.store(true, Ordering::Release);
                     }
@@ -734,8 +782,8 @@ impl MacHostServer {
                             request_id: req.id,
                             attachment,
                             size: actual_size,
-                            window_dpi: 192,
-                            monitor_dpi: 192,
+                            window_dpi: 96,
+                            monitor_dpi: 96,
                             mode: WindowViewportMode::Preserved,
                             min_mapping_id: 1,
                             workspace_origin: [0, 0],
@@ -1113,11 +1161,13 @@ fn spawn_stream_task(
                 return;
             }
             let fallback_interval = Duration::from_millis(16);
+            let mut consecutive_errors = 0u32;
             while !stop_flag.load(Ordering::Acquire) {
                 let need_kf = kf_flag.swap(false, Ordering::AcqRel);
                 let deadline = Instant::now() + Duration::from_millis(250);
                 match pipeline.encode_next_frame(need_kf, deadline) {
                     Ok(Some(packet)) => {
+                        consecutive_errors = 0;
                         let frame = VideoFrame {
                             header: packet.header,
                             h264: packet.bitstream.to_vec(),
@@ -1127,8 +1177,20 @@ fn spawn_stream_task(
                             break;
                         }
                     }
-                    Ok(None) => {}
-                    Err(_) => break,
+                    Ok(None) => {
+                        consecutive_errors = 0;
+                    }
+                    Err(HostError::SourceClosed) => break,
+                    Err(err) => {
+                        consecutive_errors += 1;
+                        eprintln!(
+                            "[anyremote-host-macos] encode error on attachment {attachment_id} (#{consecutive_errors}): {err}"
+                        );
+                        if consecutive_errors >= 5 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
                 if !pipeline.is_zero_copy_sck_active() {
                     std::thread::sleep(fallback_interval);

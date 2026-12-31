@@ -32,9 +32,12 @@ mod native {
     type CGDisplayModeRef = *const c_void;
 
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     // kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
     const WINDOW_LIST_OPTIONS: u32 = 1 | 16;
+    // kCGWindowListOptionIncludingWindow (8)
+    const WINDOW_LIST_INCLUDING_WINDOW: u32 = 8;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
@@ -116,6 +119,42 @@ mod native {
             CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, (&mut out as *mut i64).cast())
         };
         if ok != 0 { Some(out) } else { None }
+    }
+
+    unsafe fn dict_f64(dict: CFDictionaryRef, key: &CStr) -> Option<f64> {
+        let k = cf_str(key);
+        // SAFETY: `dict` is a valid CFDictionary; `k` is released immediately after lookup.
+        let val = unsafe {
+            let v = CFDictionaryGetValue(dict, k);
+            CFRelease(k);
+            v
+        };
+        if val.is_null() {
+            return None;
+        }
+        let mut out: f64 = 0.0;
+        // SAFETY: `val` is expected to be a CFNumber in the CGWindowList dictionary.
+        let ok = unsafe {
+            CFNumberGetValue(val, K_CF_NUMBER_FLOAT64_TYPE, (&mut out as *mut f64).cast())
+        };
+        if ok != 0 { Some(out) } else { None }
+    }
+
+    pub(super) fn window_exists(window_id: u64) -> bool {
+        let Ok(wid) = u32::try_from(window_id) else {
+            return false;
+        };
+        // SAFETY: Queries CoreGraphics for a single window ID regardless of occlusion/Space.
+        let list = unsafe { CGWindowListCopyWindowInfo(WINDOW_LIST_INCLUDING_WINDOW, wid) };
+        if list.is_null() {
+            return false;
+        }
+        // SAFETY: `list` is a valid CFArray; released immediately after checking count.
+        unsafe {
+            let count = CFArrayGetCount(list);
+            CFRelease(list);
+            count > 0
+        }
     }
 
     unsafe fn dict_string(dict: CFDictionaryRef, key: &CStr) -> Option<String> {
@@ -257,10 +296,14 @@ mod native {
                 let Some(pid) = dict_i64(dict, c"kCGWindowOwnerPID") else {
                     continue;
                 };
+                let alpha = dict_f64(dict, c"kCGWindowAlpha").unwrap_or(1.0);
+                if alpha <= 0.01 {
+                    continue;
+                }
                 let Some(rect) = dict_rect(dict, c"kCGWindowBounds") else {
                     continue;
                 };
-                if rect.size.width < 80.0 || rect.size.height < 60.0 {
+                if rect.size.width < 120.0 || rect.size.height < 80.0 {
                     continue;
                 }
                 if pid <= 0 || pid == std::process::id() as i64 {
@@ -289,18 +332,21 @@ mod native {
                 {
                     continue;
                 }
-                let title = dict_string(dict, c"kCGWindowName")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| owner.clone());
+                // Filter out invisible/helper layer-0 windows that lack a title.
+                let Some(title) =
+                    dict_string(dict, c"kCGWindowName").filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
                 if out.len() >= 32 {
                     break;
                 }
 
                 let left = rect.origin.x.round() as i32;
                 let top = rect.origin.y.round() as i32;
-                let right = (rect.origin.x + rect.size.width).round() as i32;
-                let bottom = (rect.origin.y + rect.size.height).round() as i32;
-                let rect_arr = [left, top, right, bottom];
+                let width = ((rect.size.width.round() as i32).max(16)) & !1;
+                let height = ((rect.size.height.round() as i32).max(16)) & !1;
+                let rect_arr = [left, top, left + width, top + height];
 
                 out.push(ObservedWindow {
                     handle: MacWindowHandle(win_num as u32),
@@ -314,8 +360,8 @@ mod native {
                         app_group_id: None,
                         process_id: pid as u32,
                         process_start_time: None,
-                        dpi: 192,
-                        monitor_dpi: 192,
+                        dpi: 96,
+                        monitor_dpi: 96,
                         geometry: Geometry {
                             position_revision: revision,
                             layout_revision: revision,
@@ -327,7 +373,7 @@ mod native {
                         visible: true,
                         enabled: true,
                         minimized: false,
-                        foreground: out.is_empty(),
+                        foreground: false,
                         frame: None,
                         mode: None,
                         transient_popup: false,
@@ -351,6 +397,20 @@ pub struct MacDesktopObserver {
 impl MacDesktopObserver {
     pub fn new() -> Self {
         Self { revision: 1 }
+    }
+
+    /// Returns `true` if the given macOS `CGWindowID` still exists in CoreGraphics
+    /// (even when occluded, minimized, or on another Space).
+    pub fn window_exists(window_id: u64) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            native::window_exists(window_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window_id;
+            true
+        }
     }
 }
 
