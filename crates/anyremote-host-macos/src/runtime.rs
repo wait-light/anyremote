@@ -19,9 +19,10 @@ use anyremote_host_core::{
 };
 use anyremote_input::{Button, Buttons, KeyboardReceiver};
 use anyremote_session::{
-    AppInfo, AppState, Attachment, AudioSender, CleanupResult, Command, ControlRequest, ErrorCode,
-    Failure, InputCommand, InputDesktopState, InputOutcome, InputRequest, InputSnapshot,
-    PROTOCOL_VERSION, Server, ServerEvent, ServerTrust, VideoStreamSender, ViewInfo, ViewTarget,
+    ActivationOutcome, AppInfo, AppState, Attachment, AudioSender, CleanupResult, Command,
+    ControlRequest, ErrorCode, Failure, InputCommand, InputDesktopState, InputOutcome,
+    InputRequest, InputSnapshot, PROTOCOL_VERSION, Server, ServerEvent, ServerTrust,
+    VideoStreamSender, ViewInfo, ViewTarget, WindowHit, WindowInfo, WindowViewportMode,
     WindowsSessionInfo, WindowsSessionState,
     audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
     clipboard_sync::{self, ClientStream, ClipboardFormat, FetchReply, OfferMessage, StreamOpen},
@@ -384,6 +385,7 @@ impl MacHostServer {
         let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
         let mut active_audio: Option<ActiveAudioStream> = None;
         let mut attachment_pids: HashMap<u64, u32> = HashMap::new();
+        let mut attachment_windows: HashMap<u64, WindowInfo> = HashMap::new();
         let mut directory_tick = tokio::time::interval(Duration::from_secs(2));
         directory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -673,6 +675,7 @@ impl MacHostServer {
                     {
                         attachment_pids.insert(att_id, pid);
                     }
+                    attachment_windows.insert(att_id, win.clone());
                     let attachment = Attachment {
                         id: att_id,
                         connection_id,
@@ -709,16 +712,131 @@ impl MacHostServer {
                         ),
                     );
                 }
+                Command::SetWindowViewport {
+                    attachment, size, ..
+                } => {
+                    let actual_size = attachment_windows
+                        .get(&attachment)
+                        .map(|w| {
+                            let b = w.geometry.window;
+                            [
+                                b[2].saturating_sub(b[0]).max(16) as u32,
+                                b[3].saturating_sub(b[1]).max(16) as u32,
+                            ]
+                        })
+                        .unwrap_or(size);
+                    if let Some(stream) = active_streams.get(&attachment) {
+                        stream.force_keyframe.store(true, Ordering::Release);
+                    }
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::WindowViewport {
+                            request_id: req.id,
+                            attachment,
+                            size: actual_size,
+                            window_dpi: 192,
+                            monitor_dpi: 192,
+                            mode: WindowViewportMode::Preserved,
+                            min_mapping_id: 1,
+                            workspace_origin: [0, 0],
+                        },
+                    )
+                    .await;
+                }
+                Command::Activate { attachment } => {
+                    if let Some(win) = attachment_windows.get(&attachment).cloned() {
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::Activation {
+                                request_id: req.id,
+                                attachment,
+                                outcome: ActivationOutcome::Foreground,
+                                window: win,
+                            },
+                        )
+                        .await;
+                    } else {
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::Error {
+                                request_id: req.id,
+                                attachment: Some(attachment),
+                                error: Failure {
+                                    code: ErrorCode::StaleAttachment,
+                                    message: "unknown window attachment".into(),
+                                },
+                            },
+                        )
+                        .await;
+                    }
+                }
+                Command::Resize { attachment, size } => {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Resized {
+                            request_id: req.id,
+                            attachment,
+                            size,
+                        },
+                    )
+                    .await;
+                }
+                Command::WindowHitTest {
+                    attachment,
+                    mapping_id,
+                    point,
+                    ..
+                } => {
+                    let window_id = attachment_windows
+                        .get(&attachment)
+                        .map(|w| w.window_id)
+                        .unwrap_or(attachment);
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::WindowHitTest {
+                            request_id: req.id,
+                            attachment,
+                            mapping_id,
+                            window_id,
+                            point,
+                            hit: WindowHit::Client,
+                            supports_root_drag: false,
+                            supports_ordered_release: false,
+                            supports_source_landing: false,
+                            layout_generation: None,
+                            presented_landings: false,
+                            preserves_drag_modifiers: false,
+                            caption_menu: false,
+                        },
+                    )
+                    .await;
+                }
+                Command::SetWindowOcclusion { .. } => {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::WindowOcclusionSet { request_id: req.id },
+                    )
+                    .await;
+                }
                 Command::RequestKeyframe { attachment } => {
                     if let Some(stream) = active_streams.get(&attachment) {
                         stream.force_keyframe.store(true, Ordering::Release);
                     }
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::KeyframeRequested {
+                            request_id: req.id,
+                            attachment,
+                        },
+                    )
+                    .await;
                 }
                 Command::Detach { attachment } => {
                     if let Some(stream) = active_streams.remove(&attachment) {
                         stream.shutdown();
                     }
                     attachment_pids.remove(&attachment);
+                    attachment_windows.remove(&attachment);
                     let _ = write_message(
                         &mut ctrl_send,
                         &ServerEvent::Detached {
