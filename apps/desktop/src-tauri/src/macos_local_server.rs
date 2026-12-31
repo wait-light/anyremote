@@ -75,12 +75,14 @@ impl ServerConfig {
         }
     }
 
-    fn effective_listen_address(&self) -> &str {
+    fn effective_listen_address(&self) -> String {
         let trimmed = self.listen_address.trim();
         if trimmed.is_empty() {
-            DEFAULT_LISTEN_ADDRESS
+            DEFAULT_LISTEN_ADDRESS.to_owned()
+        } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            SocketAddr::new(ip, 24946).to_string()
         } else {
-            trimmed
+            trimmed.to_owned()
         }
     }
 }
@@ -400,12 +402,12 @@ impl MacLocalServer {
         };
 
         let server_fingerprint = self.trust.server_fingerprint().to_owned();
-        let port = config
-            .effective_listen_address()
+        let listen_addr_str = config.effective_listen_address();
+        let candidate_addresses = detect_candidate_addresses(&listen_addr_str);
+        let port = listen_addr_str
             .parse::<SocketAddr>()
             .map(|a| a.port())
             .unwrap_or(24946);
-        let candidate_addresses = detect_candidate_addresses(port);
 
         let now = unix_now_ms();
         let active_pairing = {
@@ -591,20 +593,116 @@ fn load_or_create_trust(root_dir: &Path) -> Arc<ServerTrust> {
     .unwrap_or_else(|_| ServerTrust::legacy_identity(Identity::generate_server().unwrap()))
 }
 
-fn detect_candidate_addresses(port: u16) -> Vec<String> {
-    let mut out = Vec::new();
+fn detect_candidate_addresses(listen_addr: &str) -> Vec<String> {
+    let parsed = listen_addr.parse::<SocketAddr>().ok();
+    let port = parsed.map(|a| a.port()).unwrap_or(24946);
+
+    // If the user explicitly bound a non-unspecified IP (e.g. `100.64.0.1:24946`),
+    // advertise that exact address rather than overriding it with the default route IP.
+    if let Some(addr) = parsed
+        && !addr.ip().is_unspecified()
+    {
+        return vec![addr.to_string()];
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut push_ip = |ip: std::net::Ipv4Addr| {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+            return;
+        }
+        let formatted = format!("{ip}:{port}");
+        if !out.contains(&formatted) {
+            out.push(formatted);
+        }
+    };
+
+    // Put the default-route interface first when reachable.
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
         && sock.connect("8.8.8.8:80").is_ok()
         && let Ok(local) = sock.local_addr()
         && let IpAddr::V4(ip) = local.ip()
-        && !ip.is_loopback()
     {
-        out.push(format!("{ip}:{port}"));
+        push_ip(ip);
     }
+
+    // Enumerate all active macOS IPv4 interfaces (LAN, Tailscale/WireGuard 100.64.x.x, VPN, etc.).
+    for ip in enumerate_macos_ipv4_addresses() {
+        push_ip(ip);
+    }
+
     if out.is_empty() {
         out.push(format!("127.0.0.1:{port}"));
     }
     out
+}
+
+fn enumerate_macos_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
+    #[repr(C)]
+    struct IfAddrs {
+        ifa_next: *mut IfAddrs,
+        ifa_name: *mut std::ffi::c_char,
+        ifa_flags: u32,
+        ifa_addr: *mut SockAddr,
+        ifa_netmask: *mut SockAddr,
+        ifa_dstaddr: *mut SockAddr,
+        ifa_data: *mut std::ffi::c_void,
+    }
+
+    #[repr(C)]
+    struct SockAddr {
+        sa_len: u8,
+        sa_family: u8,
+        sa_data: [u8; 14],
+    }
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_len: u8,
+        sin_family: u8,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    const AF_INET: u8 = 2;
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+
+    unsafe extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> i32;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
+
+    let mut head: *mut IfAddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` allocates a linked list of interface addresses and returns 0 on success.
+    if unsafe { getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+
+    let mut ips = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid node in the linked list owned by `head` until `freeifaddrs`.
+        let ifa = unsafe { &*cur };
+        if (ifa.ifa_flags & IFF_UP) != 0
+            && (ifa.ifa_flags & IFF_LOOPBACK) == 0
+            && !ifa.ifa_addr.is_null()
+        {
+            // SAFETY: `ifa.ifa_addr` is non-null; check `sa_family == AF_INET` before reading `SockAddrIn`.
+            let sa = unsafe { &*ifa.ifa_addr };
+            if sa.sa_family == AF_INET {
+                // SAFETY: `sa_family == AF_INET` guarantees `ifa.ifa_addr` points to a `SockAddrIn`.
+                let sin = unsafe { &*(ifa.ifa_addr as *const SockAddrIn) };
+                let octets = sin.sin_addr.to_ne_bytes();
+                ips.push(std::net::Ipv4Addr::from(octets));
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+
+    // SAFETY: Releases the list allocated by `getifaddrs`.
+    unsafe { freeifaddrs(head) };
+    ips
 }
 
 #[tauri::command]
@@ -652,12 +750,7 @@ pub(crate) async fn export_local_pairing_bundle(
 ) -> Result<Option<PathBuf>, String> {
     authorize(&view, None)?;
     let cfg = server.load_config();
-    let port = cfg
-        .effective_listen_address()
-        .parse::<SocketAddr>()
-        .map(|a| a.port())
-        .unwrap_or(24946);
-    let addresses = detect_candidate_addresses(port);
+    let addresses = detect_candidate_addresses(&cfg.effective_listen_address());
     let (_authorized, bundle) = server
         .trust
         .issue_pairing_bundle(&device_name, addresses)
@@ -833,5 +926,22 @@ mod tests {
         assert!(snap_after_revoke.authorized_clients.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_listen_ip_is_advertised_verbatim_and_wildcard_enumerates_interfaces() {
+        assert_eq!(
+            detect_candidate_addresses("100.64.0.1:24946"),
+            vec!["100.64.0.1:24946".to_owned()]
+        );
+        let cfg = ServerConfig {
+            listen_address: "100.64.0.1".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_listen_address(), "100.64.0.1:24946");
+
+        let wildcard = detect_candidate_addresses("0.0.0.0:24946");
+        assert!(!wildcard.is_empty());
+        assert!(wildcard.iter().all(|a| a.ends_with(":24946")));
     }
 }
