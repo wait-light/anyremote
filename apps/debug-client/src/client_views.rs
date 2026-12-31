@@ -1394,13 +1394,10 @@ impl Client {
                     .get(&id)
                     .is_some_and(|a| a.target.window_id().is_some())
                 {
-                    if self.core.window_close && self.core.remote_allowed() {
-                        self.core.control(
-                            0,
-                            Control::RequestWindowClose { attachment: id },
-                            Instant::now(),
-                        )?;
-                    }
+                    // Clicking the local viewer's close button (`×`) unmaps/detaches the
+                    // local view without closing the remote application window.
+                    self.views.close_requests.insert(id);
+                    self.views.related.closing(&self.core, id);
                 } else {
                     self.views.close_requests.insert(id);
                 }

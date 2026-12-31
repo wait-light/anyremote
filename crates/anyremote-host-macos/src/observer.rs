@@ -98,6 +98,20 @@ mod native {
         fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> u8;
     }
 
+    type AXUIElementRef = *mut c_void;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+        fn AXUIElementCopyElementAtPosition(
+            application: AXUIElementRef,
+            x: f32,
+            y: f32,
+            element: *mut AXUIElementRef,
+        ) -> i32;
+        fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
+    }
+
     fn cf_str(name: &CStr) -> CFStringRef {
         // SAFETY: `name` is a valid NUL-terminated UTF-8 string.
         unsafe { CFStringCreateWithCString(ptr::null(), name.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
@@ -141,7 +155,44 @@ mod native {
         if ok != 0 { Some(out) } else { None }
     }
 
+    /// Returns the PID of the element actually hit at a screen point. This is
+    /// deliberately not limited to layer-0 windows: the Dock, menu bar and app
+    /// menus live above normal windows, and some of them (notably an auto-hide
+    /// Dock) expose a transparent full-screen CGWindow. Use Accessibility's hit
+    /// test so those overlays do not fall through to an app window beneath them.
+    fn accessibility_pid_at_point(x: f64, y: f64) -> Option<u32> {
+        // SAFETY: All three calls use valid AXUIElement references for the
+        // duration of the call and release the +1 references they return.
+        unsafe {
+            let system = AXUIElementCreateSystemWide();
+            if system.is_null() {
+                return None;
+            }
+            let mut element: AXUIElementRef = ptr::null_mut();
+            let err = AXUIElementCopyElementAtPosition(
+                system,
+                x as f32,
+                y as f32,
+                &mut element,
+            );
+            CFRelease(system.cast());
+            if err != 0 || element.is_null() {
+                return None;
+            }
+            let mut pid: i32 = 0;
+            let pid_err = AXUIElementGetPid(element, &mut pid);
+            CFRelease(element.cast());
+            (pid_err == 0 && pid > 0).then_some(pid as u32)
+        }
+    }
+
     pub(super) fn window_at_point(x: f64, y: f64) -> Option<(u32, [i32; 2])> {
+        // Only a layer-0 app window may be raised. A system surface above it
+        // (Dock, menu bar) can have a full-screen transparent CGWindow, so the
+        // CGWindow layer list alone cannot tell whether the app window is the
+        // actual click target. Cross-check the Accessibility hit test first.
+        let hit_pid = accessibility_pid_at_point(x, y);
+
         // SAFETY: Queries CoreGraphics for visible non-desktop windows in front-to-back z-order.
         let list = unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) };
         if list.is_null() {
@@ -172,8 +223,16 @@ mod native {
                     && y < rect.origin.y + rect.size.height
                     && let Some(pid) = dict_i64(dict, c"kCGWindowOwnerPID")
                     && pid > 0
-                    && pid != std::process::id() as i64
                 {
+                    if hit_pid.is_some_and(|hit| hit != pid as u32) {
+                        // The actual hit is above this layer-0 window: do not
+                        // skip it and activate an unrelated app underneath the
+                        // Dock, menu bar, or another app's popup.
+                        break;
+                    }
+                    if pid == std::process::id() as i64 {
+                        break;
+                    }
                     found = Some((
                         pid as u32,
                         [rect.origin.x.round() as i32, rect.origin.y.round() as i32],

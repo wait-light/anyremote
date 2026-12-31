@@ -151,15 +151,69 @@ void *anyremote_sck_start(
             SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
             cfg.width = width > 16 ? width : 16;
             cfg.height = height > 16 ? height : 16;
-            if (matchedWindow != nil && matchedWindow.frame.size.width > 0 && matchedWindow.frame.size.height > 0) {
-                // Pin sourceRect strictly to the window's own frame so attached right-click
-                // context menus or popovers never expand the capture bounds and shrink the frame.
-                cfg.sourceRect = CGRectMake(
-                    0,
-                    0,
-                    matchedWindow.frame.size.width,
-                    matchedWindow.frame.size.height
-                );
+            if (matchedWindow != nil) {
+                // Use the filter's own content rectangle rather than the window frame.
+                // The former is the exact range SCStream captures and is also the
+                // coordinate space in which sourceRect is expressed. Pin it so
+                // owned menus cannot temporarily expand the window capture.
+                CGRect contentRect = CGRectZero;
+                if (@available(macOS 14.0, *)) {
+                    contentRect = filter.contentRect;
+                }
+                if (contentRect.size.width <= 0.0 || contentRect.size.height <= 0.0) {
+                    contentRect = CGRectMake(
+                        0,
+                        0,
+                        matchedWindow.frame.size.width,
+                        matchedWindow.frame.size.height
+                    );
+                }
+
+                // width/height are output pixels while sourceRect is expressed in
+                // logical points. This capture pipeline deliberately requests one
+                // output pixel per point. Crop the source to that exact size and
+                // place it one-to-one in the output buffer. On an odd-sized window
+                // (for example 1201pt) this drops one point at the right/bottom
+                // instead of resampling 1201pt into 1200px every frame.
+                //
+                // Keep the captureScale separate from the display's backing scale:
+                // SCK performs the necessary (here, exactly 2:1 on Retina) scaling
+                // between source pixels and this 1x output. A future native-Retina
+                // capture mode must raise captureScale together with cfg.width/height.
+                const CGFloat captureScale = 1.0;
+                const CGFloat outputWidth = (CGFloat)cfg.width / captureScale;
+                const CGFloat outputHeight = (CGFloat)cfg.height / captureScale;
+                const CGFloat sourceWidth = fmin(contentRect.size.width, outputWidth);
+                const CGFloat sourceHeight = fmin(contentRect.size.height, outputHeight);
+
+                if (sourceWidth > 0.0 && sourceHeight > 0.0) {
+                    if (sourceWidth >= outputWidth && sourceHeight >= outputHeight) {
+                        // The source covers the complete output exactly. destinationRect
+                        // is in pixels; scalesToFit=NO only suppresses upscaling, so the
+                        // 1:1 mapping here is what actually avoids fractional resampling.
+                        cfg.sourceRect = CGRectMake(
+                            contentRect.origin.x,
+                            contentRect.origin.y,
+                            sourceWidth,
+                            sourceHeight
+                        );
+                        cfg.destinationRect = CGRectMake(
+                            0,
+                            0,
+                            (CGFloat)cfg.width,
+                            (CGFloat)cfg.height
+                        );
+                        cfg.scalesToFit = NO;
+                        if (@available(macOS 14.0, *)) {
+                            cfg.preservesAspectRatio = NO;
+                        }
+                    } else {
+                        // Tiny windows can be smaller than the 16px encoder minimum.
+                        // They require upscaling; retain SCK's aspect-preserving fit
+                        // path instead of leaving the rest of the output transparent.
+                        cfg.sourceRect = contentRect;
+                    }
+                }
             }
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
             // Convert macOS Display P3 to sRGB and encode YCbCr with Rec.709 so
