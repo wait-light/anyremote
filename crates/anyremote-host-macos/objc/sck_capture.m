@@ -157,6 +157,10 @@ void *anyremote_sck_start(
             cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
             // Do not bake the macOS cursor into the video stream; the client renders its own cursor.
             cfg.showsCursor = NO;
+            if (@available(macOS 14.0, *)) {
+                // Exclude macOS single-window drop shadow so opaque 420v frames have no black halo.
+                cfg.ignoreShadowsSingleWindow = YES;
+            }
             cfg.queueDepth = 3;
             uint32_t fps = max_fps > 0 ? max_fps : 60;
             cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);

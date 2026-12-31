@@ -678,6 +678,7 @@ pub struct MacHostMediaPipeline {
     generation: u64,
     sequence: u64,
     mapping_id: u64,
+    window_alpha: Option<Bytes>,
     refinement: StaticRefinement,
     #[cfg(target_os = "macos")]
     encoder: Option<vt_encoder::VtHardwareEncoder>,
@@ -685,6 +686,40 @@ pub struct MacHostMediaPipeline {
     sck_stream: Option<crate::sck::SckCaptureStream>,
     #[cfg(target_os = "macos")]
     last_sck_frame: Option<crate::sck::RetainedPixelBuffer>,
+}
+
+/// Builds a cached 1-byte-per-pixel anti-aliased rounded-corner alpha plane
+/// (`width * height` bytes) matching macOS's standard 10pt window corner radius.
+/// `anyremote-session` LZ4-compresses this plane to a few hundred bytes on the wire.
+fn build_rounded_corner_alpha(width: u32, height: u32, radius: f32) -> Bytes {
+    let w = width as usize;
+    let h = height as usize;
+    let mut alpha = vec![255u8; w.saturating_mul(h)];
+    let r = radius.min(width as f32 * 0.5).min(height as f32 * 0.5);
+    let r_ceil = r.ceil() as usize;
+    if r <= 0.5 || w == 0 || h == 0 {
+        return Bytes::from(alpha);
+    }
+
+    // Only compute pixels inside the four `r_ceil x r_ceil` corner boxes.
+    for cy in 0..r_ceil.min(h) {
+        for cx in 0..r_ceil.min(w) {
+            let dx = r - (cx as f32 + 0.5);
+            let dy = r - (cy as f32 + 0.5);
+            if dx <= 0.0 || dy <= 0.0 {
+                continue;
+            }
+            let dist = (dx * dx + dy * dy).sqrt();
+            let coverage = (r + 0.5 - dist).clamp(0.0, 1.0);
+            let a = (coverage * 255.0).round() as u8;
+            // Top-left, top-right, bottom-left, bottom-right.
+            alpha[cy * w + cx] = a;
+            alpha[cy * w + (w - 1 - cx)] = a;
+            alpha[(h - 1 - cy) * w + cx] = a;
+            alpha[(h - 1 - cy) * w + (w - 1 - cx)] = a;
+        }
+    }
+    Bytes::from(alpha)
 }
 
 impl MacHostMediaPipeline {
@@ -771,6 +806,12 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         }
         self.resolved_bounds = bounds;
         self.resolved_size = [width, height];
+        self.window_alpha = match target {
+            CaptureTargetDescriptor::WindowFamily { .. } => {
+                Some(build_rounded_corner_alpha(width, height, 10.0))
+            }
+            CaptureTargetDescriptor::Display { .. } => None,
+        };
         self.target = Some(target.clone());
         self.generation += 1;
         self.sequence = 0;
@@ -964,7 +1005,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                 mapping,
             },
             bitstream: Bytes::from(encoded),
-            alpha: None,
+            alpha: self.window_alpha.clone(),
         }))
     }
 }
@@ -1011,5 +1052,16 @@ mod tests {
         frame
             .validate()
             .expect("HEVC IRAP frame must contain valid VPS+SPS+PPS+IRAP NAL units");
+    }
+
+    #[test]
+    fn rounded_corner_alpha_mask_clips_corners_and_preserves_interior() {
+        let mask = build_rounded_corner_alpha(320, 200, 10.0);
+        assert_eq!(mask.len(), 320 * 200);
+        assert_eq!(mask[0], 0);
+        assert_eq!(mask[319], 0);
+        assert_eq!(mask[199 * 320], 0);
+        assert_eq!(mask[199 * 320 + 319], 0);
+        assert_eq!(mask[100 * 320 + 160], 255);
     }
 }
