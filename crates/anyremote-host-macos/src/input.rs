@@ -11,10 +11,9 @@ mod native {
 
     type CGEventRef = *mut c_void;
     type CGEventSourceRef = *const c_void;
-    // kCGHIDEventTap (0) routes synthetic HID events through the full macOS
-    // WindowServer pipeline so clicking the Menu Bar, Dock, and unfocused windows
-    // switches focus and opens system menus natively.
-    const K_CG_HID_EVENT_TAP: u32 = 0;
+    // kCGSessionEventTap (1) works reliably for non-root GUI apps on macOS 15/27
+    // where kCGHIDEventTap (0) can be dropped when PostEvent TCC is not granted.
+    const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_EVENT_SOURCE_STATE_COMBINED: i32 = 0;
     const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
 
@@ -39,6 +38,8 @@ mod native {
     unsafe extern "C" {
         fn CGPreflightPostEventAccess() -> bool;
         fn CGRequestPostEventAccess() -> bool;
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+        fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
         fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
         fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
         fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
@@ -137,7 +138,7 @@ mod native {
                     "CGEventCreateKeyboardEvent failed".into(),
                 ));
             }
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -163,13 +164,13 @@ mod native {
                     ));
                 }
                 CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
-                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CGEventPost(K_CG_SESSION_EVENT_TAP, down);
                 CFRelease(down.cast());
 
                 let up = CGEventCreateKeyboardEvent(src, 0, false);
                 if !up.is_null() {
                     CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
-                    CGEventPost(K_CG_HID_EVENT_TAP, up);
+                    CGEventPost(K_CG_SESSION_EVENT_TAP, up);
                     CFRelease(up.cast());
                 }
             }
@@ -220,7 +221,7 @@ mod native {
                 return Err(HostError::Native("CGEventCreateMouseEvent failed".into()));
             }
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state.max(1));
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -230,18 +231,19 @@ mod native {
         ensure_accessibility()?;
         // kCGEventMouseMoved = 5, kCGEventLeftMouseDragged = 6
         let ev_type = if left_drag { 6u32 } else { 5u32 };
+        let cg_pt = CGPoint {
+            x: point[0],
+            y: point[1],
+        };
         let src = create_event_source();
-        // SAFETY: Creates and immediately posts/releases a pointer motion CGEvent.
+        // SAFETY: Warps the WindowServer cursor when not dragging (so Menu Bar
+        // and Dock hover/hit-testing track the pointer) and posts a matching motion CGEvent.
         unsafe {
-            let ev = CGEventCreateMouseEvent(
-                src,
-                ev_type,
-                CGPoint {
-                    x: point[0],
-                    y: point[1],
-                },
-                0,
-            );
+            if !left_drag {
+                let _ = CGWarpMouseCursorPosition(cg_pt);
+                let _ = CGAssociateMouseAndMouseCursorPosition(true);
+            }
+            let ev = CGEventCreateMouseEvent(src, ev_type, cg_pt, 0);
             if !src.is_null() {
                 CFRelease(src);
             }
@@ -250,7 +252,7 @@ mod native {
                     "CGEventCreateMouseEvent(move) failed".into(),
                 ));
             }
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -280,7 +282,7 @@ mod native {
                     "CGEventCreateScrollWheelEvent2 failed".into(),
                 ));
             }
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
