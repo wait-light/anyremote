@@ -6,6 +6,7 @@
 use crate::{
     audio::{MacAudioCaptureBackend, MacAudioPacketizer},
     authority::MacSessionAuthority,
+    clipboard::{ClipboardSyncState, MacHostClipboard},
     input::MacInputInjector,
     media::MacHostMediaPipeline,
     observer::MacDesktopObserver,
@@ -21,6 +22,7 @@ use anyremote_session::{
     InputCommand, InputOutcome, InputRequest, InputSnapshot, PROTOCOL_VERSION, Server, ServerEvent,
     ServerTrust, ViewInfo, ViewTarget,
     audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
+    clipboard_sync::{self, ClientStream, ClipboardFormat, FetchReply, OfferMessage, StreamOpen},
     media::{VideoCodec, VideoFrame},
     read_message, write_message,
 };
@@ -256,7 +258,7 @@ impl MacHostServer {
             tray_icons: false,
             hover_pointer: false,
             cursor_shape: false,
-            clipboard_sync: false,
+            clipboard_sync: true,
             notifications: false,
             media_controls: false,
             window_occlusion: false,
@@ -281,6 +283,9 @@ impl MacHostServer {
         if !displays.is_empty() {
             let _ = write_message(&mut ctrl_send, &ServerEvent::DisplaysChanged { displays }).await;
         }
+
+        // Spawn bidirectional lazy clipboard sync (`ARC1`) acceptor for this link.
+        let clipboard_task = spawn_clipboard_sync_task(link.connection.clone());
 
         // Spawn dedicated input channel handler preserving key/button ownership.
         let input_task = tokio::spawn(async move {
@@ -582,6 +587,7 @@ impl MacHostServer {
         if let Some(stream) = active_stream.take() {
             stream.shutdown();
         }
+        clipboard_task.abort();
         input_task.abort();
         Ok(())
     }
@@ -589,6 +595,109 @@ impl MacHostServer {
     pub fn close(&self) {
         self.server.close();
     }
+}
+
+fn spawn_clipboard_sync_task(connection: quinn::Connection) -> tokio::task::JoinHandle<()> {
+    let state = Arc::new(ClipboardSyncState::new(Box::new(MacHostClipboard::new())));
+    tokio::spawn(async move {
+        let mut child_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        while let Ok(client_stream) = ClientStream::accept(&connection).await {
+            let ClientStream::ClipboardSync(mut stream) = client_stream else {
+                continue;
+            };
+            let state_cl = state.clone();
+            let conn_cl = connection.clone();
+            child_tasks.push(tokio::spawn(async move {
+                let Ok(open) = stream.read_open().await else {
+                    return;
+                };
+                match open {
+                    StreamOpen::Offers => {
+                        let (mut offer_send, mut offer_recv) = stream.into_parts();
+                        let state_rx = state_cl.clone();
+                        let conn_rx = conn_cl.clone();
+                        let rx_task = tokio::spawn(async move {
+                            while let Ok(msg) =
+                                read_message::<_, OfferMessage>(&mut offer_recv).await
+                            {
+                                if let OfferMessage::Offer(offer) = msg {
+                                    // Prefer Text > Image > Html > Rtf for direct pasteboard hydration.
+                                    let preferred = [
+                                        ClipboardFormat::Text,
+                                        ClipboardFormat::Image,
+                                        ClipboardFormat::Html,
+                                        ClipboardFormat::Rtf,
+                                    ]
+                                    .into_iter()
+                                    .find(|fmt| offer.formats.contains(fmt));
+                                    if let Some(format) = preferred {
+                                        let fetch_open = StreamOpen::FetchFormat {
+                                            generation: offer.generation,
+                                            format,
+                                        };
+                                        if let Ok(mut fetch) =
+                                            clipboard_sync::Stream::open(&conn_rx, &fetch_open)
+                                                .await
+                                            && let Ok(FetchReply::Ok { size }) =
+                                                read_message::<_, FetchReply>(fetch.recv_mut())
+                                                    .await
+                                            && size > 0
+                                            && size <= format.max_bytes()
+                                        {
+                                            let mut buf = vec![0u8; size as usize];
+                                            if fetch.recv_mut().read_exact(&mut buf).await.is_ok() {
+                                                let _ = state_rx.apply_remote_format(format, &buf);
+                                                fetch.complete();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        // macOS `NSPasteboard` has no kernel push notification; checking
+                        // the integer `changeCount` every 250 ms is Apple's documented pattern.
+                        let mut interval = tokio::time::interval(Duration::from_millis(250));
+                        loop {
+                            interval.tick().await;
+                            if let Some(msg) = state_cl.poll_local_change()
+                                && write_message(&mut offer_send, &msg).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        rx_task.abort();
+                    }
+                    StreamOpen::FetchFormat { generation, format } => {
+                        if let Some(bytes) = state_cl.fetch_local_format(generation, format) {
+                            let reply = FetchReply::Ok {
+                                size: bytes.len() as u64,
+                            };
+                            if write_message(stream.send_mut(), &reply).await.is_ok()
+                                && stream.send_mut().write_all(&bytes).await.is_ok()
+                            {
+                                let _ = stream.send_mut().finish();
+                                stream.complete();
+                            }
+                        } else {
+                            let _ =
+                                write_message(stream.send_mut(), &FetchReply::Unavailable).await;
+                            let _ = stream.send_mut().finish();
+                            stream.complete();
+                        }
+                    }
+                    StreamOpen::FetchFile { .. } => {
+                        let _ = write_message(stream.send_mut(), &FetchReply::Unavailable).await;
+                        let _ = stream.send_mut().finish();
+                        stream.complete();
+                    }
+                }
+            }));
+        }
+        for t in child_tasks {
+            t.abort();
+        }
+    })
 }
 
 fn start_audio_stream(

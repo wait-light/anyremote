@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod authority;
+pub mod clipboard;
 pub mod input;
 pub mod media;
 pub mod observer;
@@ -12,6 +13,7 @@ pub mod text;
 
 pub use audio::{MacAudioCaptureBackend, MacAudioPacketizer};
 pub use authority::MacSessionAuthority;
+pub use clipboard::{ClipboardSyncState, HostPasteboard, MacHostClipboard};
 pub use input::{MacInputInjector, hid_to_macos_vk};
 pub use media::MacHostMediaPipeline;
 pub use observer::{MacDesktopObserver, MacDisplayHandle, MacWindowHandle};

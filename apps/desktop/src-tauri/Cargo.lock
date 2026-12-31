@@ -152,6 +152,7 @@ dependencies = [
  "bytes",
  "cc",
  "opus",
+ "quinn",
  "serde_json",
  "tokio",
 ]
