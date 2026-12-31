@@ -48,7 +48,7 @@
     "shortDescription": "Your apps, a little closer.",
     "category": "Productivity",
     "macOS": {
-      "minimumSystemVersion": "12.3"
+      "minimumSystemVersion": "13.0"
     },
     "windows": {
       "nsis": {
