@@ -57,6 +57,22 @@ if [[ "$SKIP_BUNDLE" -eq 0 ]]; then
     cd "$ROOT_DIR/apps/desktop"
     "${PNPM[@]}" exec tauri bundle --bundles "$BUNDLES"
   )
+
+  APP_BUNDLE="$ROOT_DIR/apps/desktop/src-tauri/target/release/bundle/macos/AnyRemote.app"
+  if [[ -d "$APP_BUNDLE" ]]; then
+    SIGN_ID="${ANYREMOTE_MACOS_SIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-}}"
+    if [[ -z "$SIGN_ID" ]]; then
+      SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Apple Development:|Developer ID Application:|AnyRemote Local Dev/ { print $2; exit }')"
+    fi
+    if [[ -n "$SIGN_ID" ]]; then
+      echo "==> Signing AnyRemote.app with stable identity '$SIGN_ID' (preserves macOS TCC permissions across rebuilds)"
+      codesign --force --deep --sign "$SIGN_ID" --identifier "dev.anyremote.desktop" "$APP_BUNDLE"
+      codesign --verify --deep --strict "$APP_BUNDLE"
+    else
+      echo "Note: No macOS code-signing identity found; ad-hoc builds will reset Screen Recording / Accessibility permissions on rebuild."
+    fi
+  fi
 fi
 
 echo "==> macOS build completed successfully"
