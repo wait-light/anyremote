@@ -6,6 +6,8 @@ pub mod input;
 pub mod media;
 pub mod observer;
 pub mod runtime;
+#[cfg(target_os = "macos")]
+pub mod sck;
 pub mod text;
 
 pub use audio::MacAudioCaptureBackend;
@@ -14,6 +16,8 @@ pub use input::{MacInputInjector, hid_to_macos_vk};
 pub use media::MacHostMediaPipeline;
 pub use observer::{MacDesktopObserver, MacDisplayHandle, MacWindowHandle};
 pub use runtime::{ConnectedClientInfo, MacHostServer};
+#[cfg(target_os = "macos")]
+pub use sck::{RetainedPixelBuffer, SckCaptureStream, SckTarget};
 pub use text::MacRemoteTextHost;
 
 use anyremote_session::{PeerCapabilities, PeerOs};

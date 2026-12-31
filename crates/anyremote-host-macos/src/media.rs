@@ -361,10 +361,95 @@ mod vt_encoder {
             })
         }
 
-        /// Captures the live display `display_id` into an IOSurface-backed BGRA
-        /// `CVPixelBuffer` (when Screen Recording permission is granted, falling
-        /// back to a clean dark BGRA frame when headless/unpermitted) and hardware-
-        /// encodes it via VideoToolbox into Annex-B H.264.
+        /// Hardware-encodes an existing IOSurface-backed `CVPixelBuffer` (such as
+        /// a `420v` NV12 buffer delivered zero-copy by `ScreenCaptureKit`) directly
+        /// via VideoToolbox without any CPU copy or pixel lock.
+        ///
+        /// # Safety
+        /// `pb` must be a valid retained `CVPixelBufferRef` for the duration of this call.
+        pub(super) unsafe fn encode_pixel_buffer(
+            &mut self,
+            pb: CVPixelBufferRef,
+            force_keyframe: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, HostError> {
+            {
+                let mut guard = self.slot.last.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Ok(None);
+            }
+
+            let pts = CMTime {
+                value: self.frame_index,
+                timescale: 60,
+                flags: 1,
+                epoch: 0,
+            };
+            let dur = CMTime {
+                value: 1,
+                timescale: 60,
+                flags: 1,
+                epoch: 0,
+            };
+            self.frame_index += 1;
+
+            // SAFETY: Caller guarantees `pb` is a valid `CVPixelBufferRef`; we encode synchronously.
+            let encode_status = unsafe {
+                let props = if force_keyframe {
+                    let d = CFDictionaryCreateMutable(
+                        ptr::null(),
+                        1,
+                        &kCFTypeDictionaryKeyCallBacks,
+                        &kCFTypeDictionaryValueCallBacks,
+                    );
+                    CFDictionarySetValue(d, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+                    d
+                } else {
+                    ptr::null_mut()
+                };
+                let est = VTCompressionSessionEncodeFrame(
+                    self.session.as_ptr(),
+                    pb,
+                    pts,
+                    dur,
+                    props.cast(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if !props.is_null() {
+                    CFRelease(props.cast());
+                }
+                let cst = if est == 0 {
+                    VTCompressionSessionCompleteFrames(
+                        self.session.as_ptr(),
+                        CMTime {
+                            value: 0,
+                            timescale: 0,
+                            flags: 0,
+                            epoch: 0,
+                        },
+                    )
+                } else {
+                    0
+                };
+                if est != 0 { est } else { cst }
+            };
+            if encode_status != 0 {
+                return Err(HostError::Native(
+                    format!("VTCompressionSessionEncodeFrame failed with OSStatus {encode_status}")
+                        .into(),
+                ));
+            }
+
+            let mut guard = self.slot.last.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *guard, Ok(None)) {
+                Ok(out) => Ok(out),
+                Err(st) => Err(HostError::Native(
+                    format!("VTCompressionOutputCallback failed with OSStatus {st}").into(),
+                )),
+            }
+        }
+
+        /// Fallback display capture path when `ScreenCaptureKit` is unavailable
+        /// (e.g., headless CI or before Screen Recording permission is granted).
         pub(super) fn encode_display_frame(
             &mut self,
             display_id: u32,
@@ -404,8 +489,7 @@ mod vt_encoder {
                 ));
             }
 
-            // Blit live display capture into the BGRA pixel buffer when Screen Recording is granted.
-            // SAFETY: Lock `pb` base address, draw `CGDisplayCreateImage` via `CGBitmapContext`, unlock.
+            // SAFETY: Lock `pb` base address, draw `CGDisplayCreateImage` if permitted, unlock.
             unsafe {
                 if CVPixelBufferLockBaseAddress(pb, 0) == 0 {
                     let base = CVPixelBufferGetBaseAddress(pb);
@@ -455,81 +539,13 @@ mod vt_encoder {
                 }
             }
 
-            {
-                let mut guard = self.slot.last.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Ok(None);
-            }
-
-            let pts = CMTime {
-                value: self.frame_index,
-                timescale: 60,
-                flags: 1,
-                epoch: 0,
-            };
-            let dur = CMTime {
-                value: 1,
-                timescale: 60,
-                flags: 1,
-                epoch: 0,
-            };
-            self.frame_index += 1;
-
-            // SAFETY: Encodes `pb` synchronously and releases `pb` and optional frame properties.
-            let encode_status = unsafe {
-                let props = if force_keyframe {
-                    let d = CFDictionaryCreateMutable(
-                        ptr::null(),
-                        1,
-                        &kCFTypeDictionaryKeyCallBacks,
-                        &kCFTypeDictionaryValueCallBacks,
-                    );
-                    CFDictionarySetValue(d, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
-                    d
-                } else {
-                    ptr::null_mut()
-                };
-                let est = VTCompressionSessionEncodeFrame(
-                    self.session.as_ptr(),
-                    pb,
-                    pts,
-                    dur,
-                    props.cast(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                );
-                if !props.is_null() {
-                    CFRelease(props.cast());
-                }
-                let cst = if est == 0 {
-                    VTCompressionSessionCompleteFrames(
-                        self.session.as_ptr(),
-                        CMTime {
-                            value: 0,
-                            timescale: 0,
-                            flags: 0,
-                            epoch: 0,
-                        },
-                    )
-                } else {
-                    0
-                };
+            // SAFETY: `pb` is a valid retained `CVPixelBufferRef` owned by this function.
+            let result = unsafe { self.encode_pixel_buffer(pb, force_keyframe) };
+            // SAFETY: Release `pb` after synchronous VideoToolbox encoding finishes.
+            unsafe {
                 CFRelease(pb.cast());
-                if est != 0 { est } else { cst }
-            };
-            if encode_status != 0 {
-                return Err(HostError::Native(
-                    format!("VTCompressionSessionEncodeFrame failed with OSStatus {encode_status}")
-                        .into(),
-                ));
             }
-
-            let mut guard = self.slot.last.lock().unwrap_or_else(|e| e.into_inner());
-            match std::mem::replace(&mut *guard, Ok(None)) {
-                Ok(out) => Ok(out),
-                Err(st) => Err(HostError::Native(
-                    format!("VTCompressionOutputCallback failed with OSStatus {st}").into(),
-                )),
-            }
+            result
         }
     }
 
@@ -544,8 +560,9 @@ mod vt_encoder {
     }
 }
 
-/// Real macOS [`HostMediaPipeline`] powered by VideoToolbox hardware H.264
-/// encoding and `anyremote-host-core::StaticRefinement`.
+/// Real macOS [`HostMediaPipeline`] powered by `ScreenCaptureKit` zero-copy
+/// IOSurface (`420v`) capture + VideoToolbox hardware H.264 encoding and
+/// `anyremote-host-core::StaticRefinement`.
 #[derive(Default)]
 pub struct MacHostMediaPipeline {
     target: Option<CaptureTargetDescriptor>,
@@ -554,6 +571,8 @@ pub struct MacHostMediaPipeline {
     refinement: StaticRefinement,
     #[cfg(target_os = "macos")]
     encoder: Option<vt_encoder::VtH264Encoder>,
+    #[cfg(target_os = "macos")]
+    sck_stream: Option<crate::sck::SckCaptureStream>,
 }
 
 impl MacHostMediaPipeline {
@@ -563,6 +582,19 @@ impl MacHostMediaPipeline {
 
     pub const fn refinement(&self) -> &StaticRefinement {
         &self.refinement
+    }
+
+    /// Returns `true` when live event-driven `ScreenCaptureKit` zero-copy
+    /// `CVPixelBuffer` capture is actively feeding VideoToolbox.
+    pub fn is_zero_copy_sck_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.sck_stream.as_ref().is_some_and(|s| !s.is_stopped())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 }
 
@@ -579,7 +611,18 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         };
         #[cfg(target_os = "macos")]
         {
+            self.sck_stream = None;
             self.encoder = Some(vt_encoder::VtH264Encoder::new(width, height)?);
+            let sck_target = match target {
+                CaptureTargetDescriptor::Display { display_id, .. } => {
+                    crate::sck::SckTarget::Display(*display_id as u32)
+                }
+                CaptureTargetDescriptor::WindowFamily { root_window_id, .. } => {
+                    crate::sck::SckTarget::Window(*root_window_id as u32)
+                }
+            };
+            self.sck_stream =
+                crate::sck::SckCaptureStream::try_start(sck_target, width, height, 60);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -595,7 +638,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
     fn encode_next_frame(
         &mut self,
         force_keyframe: bool,
-        _deadline: Instant,
+        deadline: Instant,
     ) -> Result<Option<EncodedFramePacket>, HostError> {
         let Some(target) = &self.target else {
             return Err(HostError::SourceClosed);
@@ -642,19 +685,48 @@ impl HostMediaPipeline for MacHostMediaPipeline {
 
         let need_idr = force_keyframe || self.sequence == 0;
         #[cfg(target_os = "macos")]
-        let (encoded, keyframe) = {
+        let (encoded, keyframe, capture_ts_100ns) = {
             let Some(encoder) = self.encoder.as_mut() else {
                 return Err(HostError::SourceClosed);
             };
-            let Some(out) = encoder.encode_display_frame(capture_display_id, need_idr)? else {
-                return Ok(None);
-            };
-            out
+            if let Some(sck) = self.sck_stream.as_ref().filter(|s| !s.is_stopped()) {
+                let wait_until = if need_idr {
+                    deadline.min(Instant::now() + std::time::Duration::from_millis(120))
+                } else {
+                    deadline
+                };
+                if let Some(pb) = sck.wait_next_frame(wait_until) {
+                    // SAFETY: `pb` is a valid retained `CVPixelBufferRef` from `SCStream`.
+                    let Some((bytes, kf)) =
+                        (unsafe { encoder.encode_pixel_buffer(pb.as_ptr(), need_idr)? })
+                    else {
+                        return Ok(None);
+                    };
+                    (bytes, kf, Some(pb.pts_100ns()))
+                } else if need_idr {
+                    // Desktop was completely static on initial attach; send one immediate IDR.
+                    let Some((bytes, kf)) =
+                        encoder.encode_display_frame(capture_display_id, true)?
+                    else {
+                        return Ok(None);
+                    };
+                    (bytes, kf, None)
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                let Some((bytes, kf)) =
+                    encoder.encode_display_frame(capture_display_id, need_idr)?
+                else {
+                    return Ok(None);
+                };
+                (bytes, kf, None)
+            }
         };
         #[cfg(not(target_os = "macos"))]
-        let (encoded, keyframe) = {
-            let _ = capture_display_id;
-            (vec![0, 0, 0, 1, 0x65], need_idr)
+        let (encoded, keyframe, capture_ts_100ns) = {
+            let _ = (capture_display_id, deadline);
+            (vec![0, 0, 0, 1, 0x65], need_idr, None::<i64>)
         };
 
         self.sequence += 1;
@@ -662,6 +734,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         self.refinement
             .on_settle_completed(tier, encoded.len(), now);
 
+        let fallback_ts = self.sequence as i64 * 166_667;
         Ok(Some(EncodedFramePacket {
             header: VideoHeader {
                 attachment,
@@ -671,8 +744,8 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                 sequence: self.sequence,
                 codec: VideoCodec::H264,
                 frame_rate: [60, 1],
-                timestamp_100ns: self.sequence as i64 * 166_667,
-                capture_timestamp_100ns: self.sequence as i64 * 166_667,
+                timestamp_100ns: fallback_ts,
+                capture_timestamp_100ns: capture_ts_100ns.unwrap_or(fallback_ts),
                 duration_100ns: 166_667,
                 size,
                 keyframe,

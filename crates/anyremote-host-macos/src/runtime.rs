@@ -475,31 +475,52 @@ fn spawn_stream_task(
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let stop_flag = stop.clone();
     let kf_flag = force_keyframe.clone();
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoFrame>(2);
 
-    let task = tokio::spawn(async move {
-        let mut pipeline = MacHostMediaPipeline::new();
-        if pipeline.configure_target(&target).is_err() {
-            return;
-        }
-        let frame_interval = Duration::from_millis(16);
-        while !stop_flag.load(Ordering::Acquire) {
-            let need_kf = kf_flag.swap(false, Ordering::AcqRel);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            match pipeline.encode_next_frame(need_kf, deadline) {
-                Ok(Some(packet)) => {
-                    let frame = VideoFrame {
-                        header: packet.header,
-                        h264: packet.bitstream.to_vec(),
-                        alpha: packet.alpha.map(|a| a.to_vec()),
-                    };
-                    if media_sender.send(&frame, deadline).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => break,
+    // Run blocking ScreenCaptureKit Condvar waits + VideoToolbox hardware encoding
+    // on a dedicated OS thread so QUIC async I/O is never stalled.
+    let _encoder_thread = std::thread::Builder::new()
+        .name(format!("anyremote-macos-enc-{attachment_id}"))
+        .spawn(move || {
+            let mut pipeline = MacHostMediaPipeline::new();
+            if pipeline.configure_target(&target).is_err() {
+                return;
             }
-            tokio::time::sleep(frame_interval).await;
+            let fallback_interval = Duration::from_millis(16);
+            while !stop_flag.load(Ordering::Acquire) {
+                let need_kf = kf_flag.swap(false, Ordering::AcqRel);
+                let deadline = Instant::now() + Duration::from_millis(250);
+                match pipeline.encode_next_frame(need_kf, deadline) {
+                    Ok(Some(packet)) => {
+                        let frame = VideoFrame {
+                            header: packet.header,
+                            h264: packet.bitstream.to_vec(),
+                            alpha: packet.alpha.map(|a| a.to_vec()),
+                        };
+                        if frame_tx.blocking_send(frame).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+                if !pipeline.is_zero_copy_sck_active() {
+                    std::thread::sleep(fallback_interval);
+                }
+            }
+        });
+
+    let send_stop = stop.clone();
+    let task = tokio::spawn(async move {
+        while !send_stop.load(Ordering::Acquire) {
+            let Some(frame) = frame_rx.recv().await else {
+                break;
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            if media_sender.send(&frame, deadline).await.is_err() {
+                send_stop.store(true, Ordering::Release);
+                break;
+            }
         }
     });
 
