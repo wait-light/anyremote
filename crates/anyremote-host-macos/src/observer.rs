@@ -34,8 +34,9 @@ mod native {
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    // kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
-    const WINDOW_LIST_OPTIONS: u32 = 1 | 16;
+    // kCGWindowListOptionAll (0) | kCGWindowListExcludeDesktopElements (16):
+    // includes windows across all macOS Spaces, fullscreen Spaces, and minimized windows.
+    const WINDOW_LIST_OPTIONS: u32 = 16;
     // kCGWindowListOptionIncludingWindow (8)
     const WINDOW_LIST_INCLUDING_WINDOW: u32 = 8;
 
@@ -303,7 +304,7 @@ mod native {
                 let Some(rect) = dict_rect(dict, c"kCGWindowBounds") else {
                     continue;
                 };
-                if rect.size.width < 120.0 || rect.size.height < 80.0 {
+                if rect.size.width < 80.0 || rect.size.height < 60.0 {
                     continue;
                 }
                 if pid <= 0 || pid == std::process::id() as i64 {
@@ -337,7 +338,7 @@ mod native {
                 let title = dict_string(dict, c"kCGWindowName")
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| owner.clone());
-                if out.len() >= 32 {
+                if out.len() >= 128 {
                     break;
                 }
 

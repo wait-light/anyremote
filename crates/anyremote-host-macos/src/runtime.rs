@@ -570,6 +570,7 @@ impl MacHostServer {
                                 None
                             }
                         })
+                        .take(64)
                         .collect();
                     let _ = write_message(
                         &mut ctrl_send,
@@ -828,6 +829,12 @@ impl MacHostServer {
                     if let Some(mut win) = attachment_windows.get(&attachment).cloned() {
                         if let Some(&pid) = attachment_pids.get(&attachment) {
                             MacInputInjector::activate_pid(pid);
+                        }
+                        // Trigger a fresh frame with `mapping_id > barrier.mapping` so
+                        // `ClientCore::input` immediately completes `Handshake::Mapping -> Ready`
+                        // even when the macOS window is completely static.
+                        if let Some(stream) = active_streams.get(&attachment) {
+                            stream.force_keyframe.store(true, Ordering::Release);
                         }
                         // `ServerEvent::validate()` requires `window.foreground` to match
                         // `ActivationOutcome::Foreground`.
@@ -1325,22 +1332,36 @@ fn apply_input_command(
                 events.iter().cloned().map(Into::into).collect();
             match kb.apply(*sequence, &native_events) {
                 Ok(_) => (Some(*sequence), InputOutcome::Accepted),
-                Err(err) => (Some(*sequence), reject_input(err)),
+                Err(err) => {
+                    eprintln!("[anyremote-host-macos] keyboard input rejected: {err}");
+                    (Some(*sequence), reject_input(err))
+                }
             }
         }
         InputCommand::BeginClick {
             sequence,
+            epoch,
             point,
             button,
             ..
         } => {
+            // Synchronize keyboard epoch with `BeginClick` so `ClientCore::input`
+            // accepts the ACK (`state.epoch == self.epoch && state.synchronized`).
+            let reset = [anyremote_input::KeyboardEvent::KeyboardReset { epoch: *epoch }];
+            if let Err(err) = kb.apply(*sequence, &reset) {
+                eprintln!("[anyremote-host-macos] BeginClick reset rejected: {err}");
+                return (Some(*sequence), reject_input(err));
+            }
             let screen = to_screen(*point);
             let _ = injector.move_pointer(screen, false);
             injector.set_cursor_point(screen);
             let btn: Button = (*button).into();
             match buttons.set(btn, true, injector) {
                 Ok(()) => (Some(*sequence), InputOutcome::Accepted),
-                Err(err) => (Some(*sequence), reject_input(err)),
+                Err(err) => {
+                    eprintln!("[anyremote-host-macos] BeginClick button rejected: {err}");
+                    (Some(*sequence), reject_input(err))
+                }
             }
         }
         InputCommand::Button {

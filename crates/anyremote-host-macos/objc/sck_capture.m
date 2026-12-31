@@ -105,7 +105,7 @@ void *anyremote_sck_start(
 
             [SCShareableContent
                 getShareableContentExcludingDesktopWindows:NO
-                                       onScreenWindowsOnly:YES
+                                       onScreenWindowsOnly:NO
                                          completionHandler:^(SCShareableContent *content, NSError *error) {
                 contentOut = content;
                 contentErr = error;
