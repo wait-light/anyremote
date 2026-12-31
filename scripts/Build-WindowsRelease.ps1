@@ -149,15 +149,46 @@ foreach ($file in $requiredHostFiles) {
 Write-Host "==> Staged 4 host binaries into $bundleStageDir" -ForegroundColor Green
 
 Write-Host "==> Building AnyRemote Desktop ($Arch / $rustTarget)..." -ForegroundColor Cyan
+$pnpmExe = $null
+$pnpmPrefixArgs = @()
+if (Get-Command pnpm -ErrorAction SilentlyContinue) {
+    $pnpmExe = 'pnpm'
+} elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
+    $pnpmExe = 'corepack'
+    $pnpmPrefixArgs = @('pnpm')
+} elseif (Get-Command npx -ErrorAction SilentlyContinue) {
+    $pnpmExe = 'npx'
+    $pnpmPrefixArgs = @('--yes', 'pnpm@10.29.3')
+} else {
+    throw "pnpm not found. Install Node.js (>=22.12) and run 'corepack enable' or 'npm install -g pnpm@10.29.3'."
+}
+
 $noFrontendConfig = $null
 Push-Location $desktopDir
 try {
+    if (-not (Test-Path (Join-Path $desktopDir 'node_modules'))) {
+        Write-Host "==> Installing desktop frontend dependencies (using: $pnpmExe $($pnpmPrefixArgs -join ' '))..." -ForegroundColor Cyan
+        & $pnpmExe @pnpmPrefixArgs install --frozen-lockfile
+        if ($LASTEXITCODE -ne 0) {
+            throw "Frontend dependency install failed (exit $LASTEXITCODE)."
+        }
+    }
+    if (-not $SkipFrontend) {
+        Write-Host "==> Building desktop frontend..." -ForegroundColor Cyan
+        & $pnpmExe @pnpmPrefixArgs run build
+        if ($LASTEXITCODE -ne 0) {
+            throw "Frontend build failed (exit $LASTEXITCODE)."
+        }
+    }
     if ($desktopTargetOverride) {
         $env:CARGO_TARGET_DIR = $desktopTargetOverride
     } else {
         Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
     }
     $tauriArgs = [System.Collections.Generic.List[string]]::new()
+    foreach ($arg in $pnpmPrefixArgs) {
+        $tauriArgs.Add($arg)
+    }
     $tauriArgs.Add('exec')
     $tauriArgs.Add('tauri')
     $tauriArgs.Add('build')
@@ -167,17 +198,17 @@ try {
         $tauriArgs.Add('--config')
         $tauriArgs.Add('src-tauri/tauri.bundle.conf.json')
     }
-    if ($SkipFrontend) {
-        $noFrontendConfig = Join-Path ([System.IO.Path]::GetTempPath()) ("anyremote-no-frontend-" + [guid]::NewGuid().ToString('N') + '.json')
-        Set-Content -Path $noFrontendConfig -Value '{"build":{"beforeBuildCommand":""}}' -Encoding Ascii
-        $tauriArgs.Add('--config')
-        $tauriArgs.Add($noFrontendConfig)
-    }
+    # Frontend was already built above (or skipped); disable tauri's bare `pnpm build` hook
+    # so builds via `corepack pnpm` or `npx` do not fail when `pnpm` is not on PATH.
+    $noFrontendConfig = Join-Path ([System.IO.Path]::GetTempPath()) ("anyremote-no-frontend-" + [guid]::NewGuid().ToString('N') + '.json')
+    Set-Content -Path $noFrontendConfig -Value '{"build":{"beforeBuildCommand":""}}' -Encoding Ascii
+    $tauriArgs.Add('--config')
+    $tauriArgs.Add($noFrontendConfig)
     $tauriArgs.Add('--target')
     $tauriArgs.Add($rustTarget)
     $tauriArgs.Add('--')
     $tauriArgs.Add('--locked')
-    & pnpm @tauriArgs
+    & $pnpmExe @tauriArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Desktop build failed (exit $LASTEXITCODE)."
     }
