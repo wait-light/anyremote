@@ -337,11 +337,17 @@ impl MacHostServer {
         let clipboard_task = spawn_clipboard_sync_task(link.connection.clone());
 
         type AttachmentOriginMap = Arc<Mutex<HashMap<u64, ([i32; 2], f64)>>>;
+        type AttachmentKeyframeMap = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
         // Shared map of active attachment ID -> `(origin_pt, input_scale)` so the
         // input task translates image-local pixels into macOS global 1x CoreGraphics
         // screen points (window streams are 1x points; Retina desktop streams are `dpi/96`x pixels).
         let attachment_origins: AttachmentOriginMap = Arc::new(Mutex::new(HashMap::new()));
         let input_origins = attachment_origins.clone();
+        // Shared map of active attachment ID -> stream `force_keyframe` flag so
+        // `KeyboardReset` / `BeginClick` immediately emits a fresh frame (`mapping_id + 1`)
+        // to satisfy `ClientCore::input`'s `Handshake::Mapping` barrier even on a static screen.
+        let attachment_keyframes: AttachmentKeyframeMap = Arc::new(Mutex::new(HashMap::new()));
+        let input_keyframes = attachment_keyframes.clone();
 
         // Spawn dedicated input channel handler preserving key/button ownership.
         let input_task = tokio::spawn(async move {
@@ -441,6 +447,25 @@ impl MacHostServer {
                     }
                     continue;
                 }
+                let triggers_handshake_frame = matches!(
+                    &req.command,
+                    InputCommand::BeginClick { .. }
+                ) || matches!(
+                    &req.command,
+                    InputCommand::Keyboard { events, .. }
+                        if events
+                            .iter()
+                            .any(|e| matches!(e, anyremote_session::KeyboardEvent::KeyboardReset { .. }))
+                );
+                if triggers_handshake_frame
+                    && let Some(kf) = input_keyframes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&req.attachment)
+                        .cloned()
+                {
+                    kf.store(true, Ordering::Release);
+                }
                 let (sequence, outcome) = apply_input_command(
                     &mut kb_receiver,
                     &mut pointer_injector,
@@ -526,9 +551,19 @@ impl MacHostServer {
                     );
                     let mut send_err = false;
                     for old in &last_windows {
-                        if let Some(updated) =
+                        if let Some(updated_ref) =
                             cur_windows.iter().find(|w| w.window_id == old.window_id)
                         {
+                            let mut updated = updated_ref.clone();
+                            let is_attached = attachment_windows
+                                .values()
+                                .any(|w| w.window_id == updated.window_id);
+                            if is_attached {
+                                // Preserve `foreground = true` for active mapped windows so
+                                // title/geometry updates never flip `ClientCore::foreground()`
+                                // to `false` and silently stall keyboard/mouse input.
+                                updated.foreground = true;
+                            }
                             if updated.geometry.window != old.geometry.window {
                                 let mut origins = attachment_origins
                                     .lock()
@@ -558,7 +593,7 @@ impl MacHostServer {
                                 send_err = true;
                                 break;
                             }
-                            next_windows.push(updated.clone());
+                            next_windows.push(updated);
                         } else if MacDesktopObserver::window_exists(old.window_id) {
                             next_windows.push(old.clone());
                         } else {
@@ -784,16 +819,18 @@ impl MacHostServer {
                         },
                     )
                     .await;
-                    active_streams.insert(
+                    let stream = spawn_stream_task(
                         att_id,
-                        spawn_stream_task(
-                            att_id,
-                            target,
-                            media_sender.clone(),
-                            link.connection.clone(),
-                            persistent_video,
-                        ),
+                        target,
+                        media_sender.clone(),
+                        link.connection.clone(),
+                        persistent_video,
                     );
+                    attachment_keyframes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(att_id, stream.force_keyframe.clone());
+                    active_streams.insert(att_id, stream);
                 }
                 Command::Attach { window_id } => {
                     let windows = self.observer.snapshot_windows().unwrap_or_default();
@@ -860,16 +897,18 @@ impl MacHostServer {
                         },
                     )
                     .await;
-                    active_streams.insert(
+                    let stream = spawn_stream_task(
                         att_id,
-                        spawn_stream_task(
-                            att_id,
-                            target,
-                            media_sender.clone(),
-                            link.connection.clone(),
-                            persistent_video,
-                        ),
+                        target,
+                        media_sender.clone(),
+                        link.connection.clone(),
+                        persistent_video,
                     );
+                    attachment_keyframes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(att_id, stream.force_keyframe.clone());
+                    active_streams.insert(att_id, stream);
                 }
                 Command::ReadWindowAsset { window_id, kind } => {
                     let _ = write_message(
@@ -1025,6 +1064,10 @@ impl MacHostServer {
                     attachment_pids.remove(&attachment);
                     attachment_windows.remove(&attachment);
                     attachment_origins
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&attachment);
+                    attachment_keyframes
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&attachment);
@@ -1427,8 +1470,22 @@ fn apply_input_command(
             }
         }
         InputCommand::Keyboard { sequence, events } => {
-            let native_events: Vec<anyremote_input::KeyboardEvent> =
-                events.iter().cloned().map(Into::into).collect();
+            // Skip exotic Windows-only keys with no macOS kVK mapping so pressing one
+            // never returns `InputOutcome::Rejected` and invalidates the input epoch.
+            let native_events: Vec<anyremote_input::KeyboardEvent> = events
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .filter(|ev| match ev {
+                    anyremote_input::KeyboardEvent::KeyboardReset { .. } => true,
+                    anyremote_input::KeyboardEvent::KeyEvent { key, .. } => {
+                        MacInputInjector::supports_key(*key)
+                    }
+                })
+                .collect();
+            if native_events.is_empty() {
+                return (Some(*sequence), InputOutcome::Accepted);
+            }
             match kb.apply(*sequence, &native_events) {
                 Ok(_) => (Some(*sequence), InputOutcome::Accepted),
                 Err(err) => {

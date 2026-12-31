@@ -364,6 +364,33 @@ pub fn hid_to_macos_vk(key: PhysicalKey) -> Option<u16> {
         0x50 => 0x7B, // LeftArrow
         0x51 => 0x7D, // DownArrow
         0x52 => 0x7E, // UpArrow
+        0x53 => 0x47, // KeypadNumLock / Clear
+        0x54 => 0x4B, // KeypadDivide
+        0x55 => 0x43, // KeypadMultiply
+        0x56 => 0x4E, // KeypadSubtract
+        0x57 => 0x45, // KeypadAdd
+        0x58 => 0x4C, // KeypadEnter
+        0x59 => 0x53, // Keypad1
+        0x5A => 0x54, // Keypad2
+        0x5B => 0x55, // Keypad3
+        0x5C => 0x56, // Keypad4
+        0x5D => 0x57, // Keypad5
+        0x5E => 0x58, // Keypad6
+        0x5F => 0x59, // Keypad7
+        0x60 => 0x5B, // Keypad8
+        0x61 => 0x5C, // Keypad9
+        0x62 => 0x52, // Keypad0
+        0x63 => 0x41, // KeypadDecimal
+        0x64 => 0x0A, // NonUSBackslash / Section
+        0x67 => 0x51, // KeypadEqual
+        0x68 => 0x69, // F13
+        0x69 => 0x6B, // F14
+        0x6A => 0x71, // F15
+        0x6B => 0x6A, // F16
+        0x6C => 0x40, // F17
+        0x6D => 0x4F, // F18
+        0x6E => 0x50, // F19
+        0x6F => 0x5A, // F20
         0xE0 => 0x3B, // LeftControl
         0xE1 => 0x38, // LeftShift
         0xE2 => 0x3A, // LeftAlt
@@ -388,6 +415,11 @@ pub struct MacInputInjector {
 impl MacInputInjector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns `true` if `key` can be mapped to a macOS virtual keycode.
+    pub fn supports_key(key: KeyIdentity) -> bool {
+        key.to_physical_key().and_then(hid_to_macos_vk).is_some()
     }
 
     /// Returns whether CoreGraphics `CGPreflightPostEventAccess()` is granted.
