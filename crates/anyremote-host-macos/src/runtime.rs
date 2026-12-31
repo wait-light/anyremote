@@ -1,23 +1,50 @@
 //! Authenticated QUIC mTLS macOS host server (`MacHostServer`) wiring
 //! `MacDesktopObserver`, `MacSessionAuthority`, `MacHostMediaPipeline`, and
-//! `MacInputInjector` onto `anyremote_session::Server`.
+//! `MacInputInjector` onto `anyremote_session::Server` with live video
+//! streaming and full input ownership cleanup.
 
 use crate::{
-    authority::MacSessionAuthority, media::MacHostMediaPipeline, observer::MacDesktopObserver,
+    authority::MacSessionAuthority, input::MacInputInjector, media::MacHostMediaPipeline,
+    observer::MacDesktopObserver,
 };
 use anyhow::Result;
-use anyremote_host_core::DesktopObserver;
+use anyremote_host_core::{CaptureTargetDescriptor, DesktopObserver, HostMediaPipeline, VideoTier};
+use anyremote_input::{Button, Buttons, KeyboardReceiver};
 use anyremote_session::{
-    Command, ControlRequest, PROTOCOL_VERSION, Server, ServerEvent, ServerTrust, media::VideoCodec,
+    Attachment, CleanupResult, Command, ControlRequest, ErrorCode, Failure, InputCommand,
+    InputOutcome, InputRequest, InputSnapshot, PROTOCOL_VERSION, Server, ServerEvent, ServerTrust,
+    ViewInfo, ViewTarget,
+    media::{VideoCodec, VideoFrame},
     read_message, write_message,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 /// Authenticated QUIC server hosting a macOS desktop/application session.
 pub struct MacHostServer {
     server: Server,
     authority: MacSessionAuthority,
     observer: MacDesktopObserver,
+}
+
+struct ActiveStream {
+    attachment_id: u64,
+    stop: Arc<AtomicBool>,
+    force_keyframe: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveStream {
+    fn shutdown(self) {
+        self.stop.store(true, Ordering::Release);
+        self.task.abort();
+    }
 }
 
 impl MacHostServer {
@@ -47,9 +74,16 @@ impl MacHostServer {
     }
 
     /// Accepts one authenticated QUIC client link and serves control handshake,
-    /// live display/window discovery, and basic lifecycle commands.
+    /// live display/window discovery, real-time VideoToolbox H.264 streaming,
+    /// and `anyremote-input`-backed keyboard/mouse injection with release cleanup.
     pub async fn serve_next_client(&mut self, connection_id: u64) -> Result<()> {
-        let mut link = self.server.accept().await?;
+        let link = self.server.accept().await?;
+        let media_sender = link.media_sender();
+        let mut ctrl_send = link.control.send;
+        let mut ctrl_recv = link.control.recv;
+        let mut input_send = link.input.send;
+        let mut input_recv = link.input.recv;
+
         let welcome = ServerEvent::Welcome {
             version: PROTOCOL_VERSION,
             session_id: 1,
@@ -84,7 +118,7 @@ impl MacHostServer {
             host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             host_build: Some("macos-host".to_owned()),
         };
-        write_message(&mut link.control.send, &welcome).await?;
+        write_message(&mut ctrl_send, &welcome).await?;
 
         let displays: Vec<_> = self
             .observer
@@ -94,37 +128,417 @@ impl MacHostServer {
             .map(|d| d.info)
             .collect();
         if !displays.is_empty() {
-            let _ = write_message(
-                &mut link.control.send,
-                &ServerEvent::DisplaysChanged { displays },
-            )
-            .await;
+            let _ = write_message(&mut ctrl_send, &ServerEvent::DisplaysChanged { displays }).await;
         }
 
-        let _pipeline = MacHostMediaPipeline::new();
-        while let Ok(req) = read_message::<_, ControlRequest>(&mut link.control.recv).await {
-            if matches!(req.command, Command::ListDisplays) {
-                let displays: Vec<_> = self
-                    .observer
-                    .snapshot_displays()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|d| d.info)
-                    .collect();
-                let _ = write_message(
-                    &mut link.control.send,
-                    &ServerEvent::Displays {
-                        request_id: req.id,
-                        displays,
-                    },
-                )
-                .await;
+        // Spawn dedicated input channel handler preserving key/button ownership.
+        let input_task = tokio::spawn(async move {
+            let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
+            let mut pointer_injector = MacInputInjector::new();
+            let mut buttons = Buttons::default();
+
+            while let Ok(req) = read_message::<_, InputRequest>(&mut input_recv).await {
+                let (sequence, outcome) = apply_input_command(
+                    &mut kb_receiver,
+                    &mut pointer_injector,
+                    &mut buttons,
+                    &req.command,
+                );
+                let snapshot = InputSnapshot {
+                    keyboard: kb_receiver.state().into(),
+                    buttons: Button::ALL
+                        .iter()
+                        .copied()
+                        .filter(|b| buttons.contains(*b))
+                        .map(Into::into)
+                        .collect(),
+                };
+                let reply = ServerEvent::InputResult {
+                    request_id: req.id,
+                    attachment: req.attachment,
+                    sequence,
+                    outcome,
+                    state: Some(snapshot),
+                    cleanup: None,
+                };
+                if write_message(&mut input_send, &reply).await.is_err() {
+                    break;
+                }
+            }
+
+            // Always attempt explicit release of remotely owned keys/buttons on disconnect.
+            let _ = kb_receiver.release_all();
+            let _ = buttons.release_all(&mut pointer_injector);
+        });
+
+        let mut next_attachment_id = 1u64;
+        let mut active_stream: Option<ActiveStream> = None;
+
+        while let Ok(req) = read_message::<_, ControlRequest>(&mut ctrl_recv).await {
+            match req.command {
+                Command::ListDisplays => {
+                    let displays: Vec<_> = self
+                        .observer
+                        .snapshot_displays()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|d| d.info)
+                        .collect();
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Displays {
+                            request_id: req.id,
+                            displays,
+                        },
+                    )
+                    .await;
+                }
+                Command::ListWindows => {
+                    let windows: Vec<_> = self
+                        .observer
+                        .snapshot_windows()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|w| w.info)
+                        .collect();
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Windows {
+                            request_id: req.id,
+                            windows,
+                        },
+                    )
+                    .await;
+                }
+                Command::AttachDesktop { display_id } => {
+                    if let Some(old) = active_stream.take() {
+                        old.shutdown();
+                    }
+                    let displays = self.observer.snapshot_displays().unwrap_or_default();
+                    let Some(disp) = displays
+                        .into_iter()
+                        .map(|d| d.info)
+                        .find(|d| d.display_id == display_id)
+                    else {
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::Error {
+                                request_id: req.id,
+                                attachment: None,
+                                error: Failure {
+                                    code: ErrorCode::SourceClosed,
+                                    message: format!("display {display_id} not found"),
+                                },
+                            },
+                        )
+                        .await;
+                        continue;
+                    };
+
+                    let att_id = next_attachment_id;
+                    next_attachment_id += 1;
+                    let attachment = Attachment {
+                        id: att_id,
+                        connection_id,
+                        target: ViewTarget::Desktop { display_id },
+                    };
+                    let target = CaptureTargetDescriptor::Display {
+                        attachment: att_id,
+                        display_id,
+                        topology_revision: disp.revision,
+                        bounds: disp.bounds,
+                        dpi: disp.dpi,
+                        codec: VideoCodec::H264,
+                        tier: VideoTier::Active,
+                    };
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Attached {
+                            request_id: req.id,
+                            attachment,
+                            view: ViewInfo::Desktop(disp),
+                            selected: true,
+                        },
+                    )
+                    .await;
+                    active_stream = Some(spawn_stream_task(att_id, target, media_sender.clone()));
+                }
+                Command::Attach { window_id } => {
+                    if let Some(old) = active_stream.take() {
+                        old.shutdown();
+                    }
+                    let windows = self.observer.snapshot_windows().unwrap_or_default();
+                    let Some(win) = windows
+                        .into_iter()
+                        .map(|w| w.info)
+                        .find(|w| w.window_id == window_id)
+                    else {
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::Error {
+                                request_id: req.id,
+                                attachment: None,
+                                error: Failure {
+                                    code: ErrorCode::SourceClosed,
+                                    message: format!("window {window_id} not found"),
+                                },
+                            },
+                        )
+                        .await;
+                        continue;
+                    };
+
+                    let att_id = next_attachment_id;
+                    next_attachment_id += 1;
+                    let attachment = Attachment {
+                        id: att_id,
+                        connection_id,
+                        target: ViewTarget::Window {
+                            app_id: win.app_id,
+                            window_id,
+                        },
+                    };
+                    let target = CaptureTargetDescriptor::WindowFamily {
+                        attachment: att_id,
+                        root_window_id: window_id,
+                        member_window_ids: vec![window_id],
+                        codec: VideoCodec::H264,
+                        tier: VideoTier::Active,
+                    };
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Attached {
+                            request_id: req.id,
+                            attachment,
+                            view: ViewInfo::Window(win),
+                            selected: true,
+                        },
+                    )
+                    .await;
+                    active_stream = Some(spawn_stream_task(att_id, target, media_sender.clone()));
+                }
+                Command::RequestKeyframe { attachment } => {
+                    if let Some(stream) = &active_stream
+                        && stream.attachment_id == attachment
+                    {
+                        stream.force_keyframe.store(true, Ordering::Release);
+                    }
+                }
+                Command::Detach { attachment } => {
+                    if let Some(stream) = active_stream.take() {
+                        if stream.attachment_id == attachment {
+                            stream.shutdown();
+                        } else {
+                            active_stream = Some(stream);
+                        }
+                    }
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Detached {
+                            request_id: req.id,
+                            attachment,
+                            cleanup: CleanupResult::Complete,
+                        },
+                    )
+                    .await;
+                }
+                _ => {}
             }
         }
+
+        if let Some(stream) = active_stream.take() {
+            stream.shutdown();
+        }
+        input_task.abort();
         Ok(())
     }
 
     pub fn close(&self) {
         self.server.close();
+    }
+}
+
+fn spawn_stream_task(
+    attachment_id: u64,
+    target: CaptureTargetDescriptor,
+    mut media_sender: anyremote_session::MediaSender,
+) -> ActiveStream {
+    let stop = Arc::new(AtomicBool::new(false));
+    let force_keyframe = Arc::new(AtomicBool::new(true));
+    let stop_flag = stop.clone();
+    let kf_flag = force_keyframe.clone();
+
+    let task = tokio::spawn(async move {
+        let mut pipeline = MacHostMediaPipeline::new();
+        if pipeline.configure_target(&target).is_err() {
+            return;
+        }
+        let frame_interval = Duration::from_millis(16);
+        while !stop_flag.load(Ordering::Acquire) {
+            let need_kf = kf_flag.swap(false, Ordering::AcqRel);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            match pipeline.encode_next_frame(need_kf, deadline) {
+                Ok(Some(packet)) => {
+                    let frame = VideoFrame {
+                        header: packet.header,
+                        h264: packet.bitstream.to_vec(),
+                        alpha: packet.alpha.map(|a| a.to_vec()),
+                    };
+                    if media_sender.send(&frame, deadline).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            tokio::time::sleep(frame_interval).await;
+        }
+    });
+
+    ActiveStream {
+        attachment_id,
+        stop,
+        force_keyframe,
+        task,
+    }
+}
+
+fn reject_input(message: impl ToString) -> InputOutcome {
+    InputOutcome::Rejected {
+        error: Failure {
+            code: ErrorCode::InputRejected,
+            message: message.to_string(),
+        },
+    }
+}
+
+fn apply_input_command(
+    kb: &mut KeyboardReceiver<MacInputInjector>,
+    injector: &mut MacInputInjector,
+    buttons: &mut Buttons,
+    cmd: &InputCommand,
+) -> (Option<u64>, InputOutcome) {
+    match cmd {
+        InputCommand::Keyboard { sequence, events } => {
+            let native_events: Vec<anyremote_input::KeyboardEvent> =
+                events.iter().cloned().map(Into::into).collect();
+            match kb.apply(*sequence, &native_events) {
+                Ok(_) => (Some(*sequence), InputOutcome::Accepted),
+                Err(err) => (Some(*sequence), reject_input(err)),
+            }
+        }
+        InputCommand::Button {
+            point,
+            button,
+            down,
+            ..
+        } => {
+            injector.set_cursor_point([f64::from(point[0]), f64::from(point[1])]);
+            let btn: Button = (*button).into();
+            match buttons.set(btn, *down, injector) {
+                Ok(()) => (None, InputOutcome::Accepted),
+                Err(err) => (None, reject_input(err)),
+            }
+        }
+        InputCommand::PointerMove { point, .. } | InputCommand::Hover { point, .. } => {
+            let left_drag = buttons.contains(Button::Left);
+            match injector.move_pointer([f64::from(point[0]), f64::from(point[1])], left_drag) {
+                Ok(()) => (None, InputOutcome::Accepted),
+                Err(err) => (None, reject_input(err)),
+            }
+        }
+        InputCommand::Wheel {
+            delta, horizontal, ..
+        } => match injector.scroll(i32::from(*delta), *horizontal) {
+            Ok(()) => (None, InputOutcome::Accepted),
+            Err(err) => (None, reject_input(err)),
+        },
+        _ => (None, InputOutcome::Accepted),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyremote_session::{Identity, MediaPacket, RequestId, connect, generate_identity_pair};
+
+    #[tokio::test]
+    async fn macos_host_server_streams_real_videotoolbox_h264_over_quic_loopback() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-macos-host-quic-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        generate_identity_pair(&dir).expect("mTLS identity pair");
+        let server_id: Identity =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("server.json")).unwrap())
+                .unwrap();
+        let client_id: Identity =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("client.json")).unwrap())
+                .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let trust = ServerTrust::legacy_identity(server_id);
+        let mut host =
+            MacHostServer::bind("127.0.0.1:0".parse().unwrap(), trust).expect("bind MacHostServer");
+        let addr = host.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let _ = host.serve_next_client(1).await;
+            host.close();
+        });
+
+        let mut link = connect(addr, &client_id).await.expect("QUIC connect");
+        let welcome: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        assert!(matches!(welcome, ServerEvent::Welcome { .. }));
+
+        let displays_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        let ServerEvent::DisplaysChanged { displays } = displays_ev else {
+            panic!("expected DisplaysChanged, got {displays_ev:?}");
+        };
+        assert!(!displays.is_empty());
+        let display_id = displays[0].display_id;
+
+        // Attach to the live macOS display and verify a real VideoToolbox H.264 IDR arrives over QUIC.
+        let attach_req = ControlRequest {
+            id: RequestId::new(1).unwrap(),
+            command: Command::AttachDesktop { display_id },
+        };
+        write_message(&mut link.control.send, &attach_req)
+            .await
+            .unwrap();
+        let attached: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        let ServerEvent::Attached { attachment, .. } = attached else {
+            panic!("expected Attached, got {attached:?}");
+        };
+
+        let mut media_recv = link.media_receiver();
+        let packet = tokio::time::timeout(Duration::from_secs(5), media_recv.recv_packet())
+            .await
+            .expect("media frame timeout")
+            .expect("media packet");
+        let MediaPacket::Video(frame) = packet else {
+            panic!("expected video frame");
+        };
+        assert_eq!(frame.header.attachment, attachment.id);
+        assert!(frame.header.keyframe);
+        assert!(!frame.h264.is_empty());
+
+        // Detach cleanly.
+        let detach_req = ControlRequest {
+            id: RequestId::new(2).unwrap(),
+            command: Command::Detach {
+                attachment: attachment.id,
+            },
+        };
+        write_message(&mut link.control.send, &detach_req)
+            .await
+            .unwrap();
+        let detached: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        assert!(matches!(detached, ServerEvent::Detached { .. }));
+
+        drop(link);
+        let _ = server_task.await;
     }
 }

@@ -45,6 +45,13 @@ mod native {
             mouse_cursor_position: CGPoint,
             mouse_button: u32,
         ) -> CGEventRef;
+        fn CGEventCreateScrollWheelEvent(
+            source: CGEventSourceRef,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            ...
+        ) -> CGEventRef;
         fn CGEventPost(tap: u32, event: CGEventRef);
     }
 
@@ -113,6 +120,51 @@ mod native {
             );
             if ev.is_null() {
                 return Err(HostError::Native("CGEventCreateMouseEvent failed".into()));
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev.cast());
+        }
+        Ok(())
+    }
+
+    pub(super) fn post_mouse_move(point: [f64; 2], left_drag: bool) -> Result<(), HostError> {
+        ensure_accessibility()?;
+        // kCGEventMouseMoved = 5, kCGEventLeftMouseDragged = 6
+        let ev_type = if left_drag { 6u32 } else { 5u32 };
+        // SAFETY: Creates and immediately posts/releases a pointer motion CGEvent.
+        unsafe {
+            let ev = CGEventCreateMouseEvent(
+                ptr::null(),
+                ev_type,
+                CGPoint {
+                    x: point[0],
+                    y: point[1],
+                },
+                0,
+            );
+            if ev.is_null() {
+                return Err(HostError::Native(
+                    "CGEventCreateMouseEvent(move) failed".into(),
+                ));
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev.cast());
+        }
+        Ok(())
+    }
+
+    pub(super) fn post_scroll(delta: i32, horizontal: bool) -> Result<(), HostError> {
+        ensure_accessibility()?;
+        // kCGScrollEventUnitPixel = 0, kCGScrollEventUnitLine = 1
+        let lines = (delta / 40).clamp(-32, 32);
+        let (v, h) = if horizontal { (0, lines) } else { (lines, 0) };
+        // SAFETY: Creates and immediately posts/releases a 2-axis scroll wheel CGEvent.
+        unsafe {
+            let ev = CGEventCreateScrollWheelEvent(ptr::null(), 1, 2, v, h);
+            if ev.is_null() {
+                return Err(HostError::Native(
+                    "CGEventCreateScrollWheelEvent failed".into(),
+                ));
             }
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
@@ -190,6 +242,31 @@ impl MacInputInjector {
 
     pub fn set_cursor_point(&mut self, point_pt: [f64; 2]) {
         self.cursor_pt = point_pt;
+    }
+
+    pub fn move_pointer(&mut self, point_pt: [f64; 2], left_drag: bool) -> Result<(), HostError> {
+        self.cursor_pt = point_pt;
+        #[cfg(target_os = "macos")]
+        {
+            native::post_mouse_move(point_pt, left_drag)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = left_drag;
+            Err(HostError::Unsupported("macos_cgevent_input"))
+        }
+    }
+
+    pub fn scroll(&mut self, delta: i32, horizontal: bool) -> Result<(), HostError> {
+        #[cfg(target_os = "macos")]
+        {
+            native::post_scroll(delta, horizontal)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (delta, horizontal);
+            Err(HostError::Unsupported("macos_cgevent_input"))
+        }
     }
 }
 

@@ -138,6 +138,7 @@ dependencies = [
  "anyremote-session",
  "anyremote-text",
  "bytes",
+ "serde_json",
  "tokio",
 ]
 

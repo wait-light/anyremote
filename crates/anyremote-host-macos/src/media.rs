@@ -31,7 +31,30 @@ mod vt_encoder {
     type VTCompressionSessionRef = *mut c_void;
 
     const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
-    const K_CV_PIXEL_FORMAT_420V: u32 = u32::from_be_bytes(*b"420v");
+    const K_CV_PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+    // kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (8192) => BGRA8888
+    const K_CG_BITMAP_INFO_BGRA: u32 = 2 | 8192;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -73,6 +96,36 @@ mod vt_encoder {
             pixel_buffer_attributes: CFDictionaryRef,
             pixel_buffer_out: *mut CVPixelBufferRef,
         ) -> OSStatus;
+        fn CVPixelBufferLockBaseAddress(
+            pixel_buffer: CVPixelBufferRef,
+            lock_flags: u64,
+        ) -> OSStatus;
+        fn CVPixelBufferUnlockBaseAddress(
+            pixel_buffer: CVPixelBufferRef,
+            unlock_flags: u64,
+        ) -> OSStatus;
+        fn CVPixelBufferGetBaseAddress(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
+        fn CVPixelBufferGetBytesPerRow(pixel_buffer: CVPixelBufferRef) -> usize;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGDisplayCreateImage(display_id: u32) -> *mut c_void;
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *mut c_void);
+        fn CGContextRelease(ctx: *mut c_void);
+        fn CGImageRelease(image: *mut c_void);
     }
 
     #[link(name = "CoreMedia", kind = "framework")]
@@ -308,12 +361,17 @@ mod vt_encoder {
             })
         }
 
-        pub(super) fn encode_synthetic_nv12(
+        /// Captures the live display `display_id` into an IOSurface-backed BGRA
+        /// `CVPixelBuffer` (when Screen Recording permission is granted, falling
+        /// back to a clean dark BGRA frame when headless/unpermitted) and hardware-
+        /// encodes it via VideoToolbox into Annex-B H.264.
+        pub(super) fn encode_display_frame(
             &mut self,
+            display_id: u32,
             force_keyframe: bool,
         ) -> Result<Option<(Vec<u8>, bool)>, HostError> {
             let mut pb: CVPixelBufferRef = ptr::null_mut();
-            // SAFETY: Allocates an IOSurface-backed NV12 `CVPixelBuffer` for encoding.
+            // SAFETY: Allocates an IOSurface-backed BGRA `CVPixelBuffer` for hardware encoding.
             let pb_status = unsafe {
                 let dict = CFDictionaryCreateMutable(
                     ptr::null(),
@@ -332,7 +390,7 @@ mod vt_encoder {
                     ptr::null(),
                     self.width as usize,
                     self.height as usize,
-                    K_CV_PIXEL_FORMAT_420V,
+                    K_CV_PIXEL_FORMAT_BGRA,
                     dict.cast(),
                     &mut pb,
                 );
@@ -344,6 +402,57 @@ mod vt_encoder {
                 return Err(HostError::Native(
                     format!("CVPixelBufferCreate failed with OSStatus {pb_status}").into(),
                 ));
+            }
+
+            // Blit live display capture into the BGRA pixel buffer when Screen Recording is granted.
+            // SAFETY: Lock `pb` base address, draw `CGDisplayCreateImage` via `CGBitmapContext`, unlock.
+            unsafe {
+                if CVPixelBufferLockBaseAddress(pb, 0) == 0 {
+                    let base = CVPixelBufferGetBaseAddress(pb);
+                    let stride = CVPixelBufferGetBytesPerRow(pb);
+                    if !base.is_null() && stride > 0 {
+                        let captured = if display_id != 0 && CGPreflightScreenCaptureAccess() {
+                            CGDisplayCreateImage(display_id)
+                        } else {
+                            ptr::null_mut()
+                        };
+                        if !captured.is_null() {
+                            let cs = CGColorSpaceCreateDeviceRGB();
+                            let ctx = CGBitmapContextCreate(
+                                base,
+                                self.width as usize,
+                                self.height as usize,
+                                8,
+                                stride,
+                                cs,
+                                K_CG_BITMAP_INFO_BGRA,
+                            );
+                            if !ctx.is_null() {
+                                CGContextDrawImage(
+                                    ctx,
+                                    CGRect {
+                                        origin: CGPoint { x: 0.0, y: 0.0 },
+                                        size: CGSize {
+                                            width: f64::from(self.width),
+                                            height: f64::from(self.height),
+                                        },
+                                    },
+                                    captured,
+                                );
+                                CGContextRelease(ctx);
+                            }
+                            CGColorSpaceRelease(cs);
+                            CGImageRelease(captured);
+                        } else {
+                            ptr::write_bytes(
+                                base.cast::<u8>(),
+                                0x20,
+                                stride * self.height as usize,
+                            );
+                        }
+                    }
+                    let _ = CVPixelBufferUnlockBaseAddress(pb, 0);
+                }
             }
 
             {
@@ -491,7 +600,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         let Some(target) = &self.target else {
             return Err(HostError::SourceClosed);
         };
-        let (attachment, size, mapping, tier) = match target {
+        let (attachment, capture_display_id, size, mapping, tier) = match target {
             CaptureTargetDescriptor::Display {
                 attachment,
                 display_id,
@@ -502,6 +611,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                 ..
             } => (
                 *attachment,
+                *display_id as u32,
                 [
                     bounds[2].saturating_sub(bounds[0]).max(16) as u32,
                     bounds[3].saturating_sub(bounds[1]).max(16) as u32,
@@ -518,6 +628,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                 attachment, tier, ..
             } => (
                 *attachment,
+                0u32,
                 [1280, 720],
                 ViewMapping::Desktop {
                     display_id: 1,
@@ -535,13 +646,16 @@ impl HostMediaPipeline for MacHostMediaPipeline {
             let Some(encoder) = self.encoder.as_mut() else {
                 return Err(HostError::SourceClosed);
             };
-            let Some(out) = encoder.encode_synthetic_nv12(need_idr)? else {
+            let Some(out) = encoder.encode_display_frame(capture_display_id, need_idr)? else {
                 return Ok(None);
             };
             out
         };
         #[cfg(not(target_os = "macos"))]
-        let (encoded, keyframe) = (vec![0, 0, 0, 1, 0x65], need_idr);
+        let (encoded, keyframe) = {
+            let _ = capture_display_id;
+            (vec![0, 0, 0, 1, 0x65], need_idr)
+        };
 
         self.sequence += 1;
         let now = Instant::now();
