@@ -19,8 +19,6 @@
         "resizable": false,
         "maximizable": false,
         "decorations": false,
-        "transparent": true,
-        "shadow": true,
         "alwaysOnTop": true,
         "visible": false,
         "center": true,
@@ -49,9 +47,6 @@
     "homepage": "https://github.com/vilicvane/anyremote",
     "shortDescription": "Your apps, a little closer.",
     "category": "Productivity",
-    "macOS": {
-      "minimumSystemVersion": "13.0"
-    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",

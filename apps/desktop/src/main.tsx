@@ -42,8 +42,11 @@ class ErrorBoundary extends Component<
 
 function createGateway() {
   if (isTauri()) {
-    if (/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)) {
+    const ua = navigator.platform || navigator.userAgent;
+    if (/Mac|iPhone|iPad/i.test(ua)) {
       document.documentElement.dataset.platform = 'macos';
+    } else if (/Win/i.test(ua)) {
+      document.documentElement.dataset.platform = 'windows';
     }
     return new DesktopGateway();
   }

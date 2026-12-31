@@ -357,3 +357,49 @@ pub(crate) async fn pick_remote_identity(view: WebviewWindow) -> Result<Option<P
     authorize(&view, None)?;
     crate::profiles::pick_identity_file(view).await
 }
+
+#[tauri::command]
+pub(crate) async fn switch_remote_view_mode(
+    view: WebviewWindow,
+    host: State<'_, Host>,
+    id: String,
+    mode: String,
+    target_id: Option<u64>,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    let snapshot = host.snapshot()?;
+    match mode.as_str() {
+        "desktop" => {
+            let display_id = if let Some(raw) = target_id {
+                format!("{id}:disp:{raw}")
+            } else {
+                snapshot
+                    .displays
+                    .iter()
+                    .filter(|d| d.backend_id == id)
+                    .find(|d| d.primary)
+                    .or_else(|| snapshot.displays.iter().find(|d| d.backend_id == id))
+                    .map(|d| d.id.clone())
+                    .ok_or_else(|| "当前远端没有可用的显示器。".to_owned())?
+            };
+            crate::host::select_remote_display(view, host, display_id, true).await?;
+            Ok(())
+        }
+        "window" => {
+            let window_id = if let Some(raw) = target_id {
+                format!("{id}:win:{raw}")
+            } else {
+                let prefix = format!("{id}:");
+                snapshot
+                    .windows
+                    .iter()
+                    .find(|w| w.id.starts_with(&prefix))
+                    .map(|w| w.id.clone())
+                    .ok_or_else(|| "当前远端没有可见窗口。".to_owned())?
+            };
+            crate::host::open_mapped_window(view, host, window_id).await?;
+            Ok(())
+        }
+        other => Err(format!("不支持的视图模式 '{other}'。")),
+    }
+}

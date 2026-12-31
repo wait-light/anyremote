@@ -40,6 +40,17 @@
   user-select: text;
   -webkit-user-select: text;
 }
+:root[data-platform='windows'],
+:root[data-platform='windows'] .launcher-host {
+  font-family:
+    'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+  user-select: none;
+}
+:root[data-platform='windows'] input,
+:root[data-platform='windows'] textarea,
+:root[data-platform='windows'] code {
+  user-select: text;
+}
 :root:has(.launcher-host.desktop),
 :root:has(.launcher-host.desktop) body,
 :root:has(.launcher-host.desktop) #root {

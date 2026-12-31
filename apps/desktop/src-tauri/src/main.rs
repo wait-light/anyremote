@@ -180,6 +180,8 @@ fn main() {
                 profile_commands::pair_remote_profile,
                 #[cfg(windows)]
                 profile_commands::inspect_remote_identity,
+                #[cfg(windows)]
+                profile_commands::switch_remote_view_mode,
                 #[cfg(target_os = "macos")]
                 macos_remote::list_remote_profiles,
                 #[cfg(target_os = "macos")]
