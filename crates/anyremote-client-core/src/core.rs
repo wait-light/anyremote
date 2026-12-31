@@ -2691,12 +2691,15 @@ impl ClientCore {
                         });
                     if invalid || (matches!(outcome, InputOutcome::Rejected { .. }) && !idle_hover)
                     {
-                        #[cfg(windows)]
                         if let InputOutcome::Rejected { error } = outcome {
-                            crate::log_diagnostic(&format!(
-                                "input_rejected_invalidated kind={:?} code={:?} msg={} cleanup={:?} invalid={invalid}",
-                                pending.input_kind, error.code, error.message, cleanup
-                            ));
+                            self.log(json!({
+                                "event": "input_rejected_invalidated",
+                                "kind": format!("{:?}", pending.input_kind),
+                                "code": format!("{:?}", error.code),
+                                "message": error.message,
+                                "cleanup": format!("{:?}", cleanup),
+                                "invalid": invalid,
+                            }));
                         }
                         let recovery = if pending.input_kind == PendingInput::Reset
                             && matches!(cleanup, Some(CleanupResult::Complete))
@@ -2943,38 +2946,6 @@ impl ClientCore {
 }
 
 fn local_client_hostname() -> Option<String> {
-    #[cfg(windows)]
-    {
-        use windows::{
-            Win32::System::SystemInformation::{
-                ComputerNamePhysicalDnsHostname, GetComputerNameExW,
-            },
-            core::PWSTR,
-        };
-        let mut len = 0u32;
-        // SAFETY: probes required UTF-16 buffer length for the local DNS hostname.
-        let _ = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) };
-        if len > 1 && len <= 256 {
-            let mut buf = vec![0u16; len as usize];
-            // SAFETY: buffer is sized to the reported UTF-16 length.
-            if unsafe {
-                GetComputerNameExW(
-                    ComputerNamePhysicalDnsHostname,
-                    Some(PWSTR(buf.as_mut_ptr())),
-                    &mut len,
-                )
-            }
-            .is_ok()
-            {
-                let name = anyremote_session::sanitize_device_name(&String::from_utf16_lossy(
-                    &buf[..len as usize],
-                ));
-                if !name.is_empty() {
-                    return Some(name);
-                }
-            }
-        }
-    }
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
