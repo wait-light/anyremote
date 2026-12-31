@@ -50,15 +50,20 @@ mod native {
             mouse_cursor_position: CGPoint,
             mouse_button: u32,
         ) -> CGEventRef;
-        fn CGEventCreateScrollWheelEvent(
+        fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+        fn CGEventCreateScrollWheelEvent2(
             source: CGEventSourceRef,
             units: u32,
             wheel_count: u32,
             wheel1: i32,
-            ...
+            wheel2: i32,
+            wheel3: i32,
         ) -> CGEventRef;
         fn CGEventPost(tap: u32, event: CGEventRef);
     }
+
+    // kCGMouseEventClickState = 1
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 
     unsafe extern "C" {
         fn anyremote_macos_activate_pid(pid: i32);
@@ -140,6 +145,7 @@ mod native {
         button: Button,
         down: bool,
         point: [f64; 2],
+        click_state: i64,
     ) -> Result<(), HostError> {
         ensure_accessibility()?;
         // CGEventType: LeftDown=1, LeftUp=2, RightDown=3, RightUp=4, OtherDown=25, OtherUp=26
@@ -155,7 +161,7 @@ mod native {
             (Button::X2, true) => (25u32, 4u32),
             (Button::X2, false) => (26u32, 4u32),
         };
-        // SAFETY: Creates and immediately posts/releases a mouse CGEvent.
+        // SAFETY: Creates, tags click state, and immediately posts/releases a mouse CGEvent.
         unsafe {
             let ev = CGEventCreateMouseEvent(
                 ptr::null(),
@@ -169,6 +175,7 @@ mod native {
             if ev.is_null() {
                 return Err(HostError::Native("CGEventCreateMouseEvent failed".into()));
             }
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state.max(1));
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
@@ -203,15 +210,22 @@ mod native {
 
     pub(super) fn post_scroll(delta: i32, horizontal: bool) -> Result<(), HostError> {
         ensure_accessibility()?;
-        // kCGScrollEventUnitPixel = 0, kCGScrollEventUnitLine = 1
-        let lines = (delta / 40).clamp(-32, 32);
+        if delta == 0 {
+            return Ok(());
+        }
+        // kCGScrollEventUnitLine = 1; preserve sign for small touchpad/high-res wheel deltas.
+        let lines = if delta > 0 {
+            (delta / 40).clamp(1, 32)
+        } else {
+            (delta / 40).clamp(-32, -1)
+        };
         let (v, h) = if horizontal { (0, lines) } else { (lines, 0) };
-        // SAFETY: Creates and immediately posts/releases a 2-axis scroll wheel CGEvent.
+        // SAFETY: Calls non-variadic `CGEventCreateScrollWheelEvent2` and posts/releases it.
         unsafe {
-            let ev = CGEventCreateScrollWheelEvent(ptr::null(), 1, 2, v, h);
+            let ev = CGEventCreateScrollWheelEvent2(ptr::null(), 1, 2, v, h, 0);
             if ev.is_null() {
                 return Err(HostError::Native(
-                    "CGEventCreateScrollWheelEvent failed".into(),
+                    "CGEventCreateScrollWheelEvent2 failed".into(),
                 ));
             }
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
@@ -314,6 +328,9 @@ pub fn hid_to_macos_vk(key: PhysicalKey) -> Option<u16> {
 #[derive(Default)]
 pub struct MacInputInjector {
     cursor_pt: [f64; 2],
+    last_click_at: Option<std::time::Instant>,
+    last_click_pt: [f64; 2],
+    click_state: i64,
 }
 
 impl MacInputInjector {
@@ -441,13 +458,30 @@ impl ButtonBackend for MacInputInjector {
     type Error = HostError;
 
     fn insert(&mut self, button: Button, down: bool) -> Result<(), Self::Error> {
+        if down {
+            let now = std::time::Instant::now();
+            let same_spot = (self.cursor_pt[0] - self.last_click_pt[0]).abs() <= 4.0
+                && (self.cursor_pt[1] - self.last_click_pt[1]).abs() <= 4.0;
+            if same_spot
+                && self
+                    .last_click_at
+                    .is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(500))
+            {
+                self.click_state = (self.click_state + 1).clamp(1, 3);
+            } else {
+                self.click_state = 1;
+            }
+            self.last_click_at = Some(now);
+            self.last_click_pt = self.cursor_pt;
+        }
+        let click_state = self.click_state.max(1);
         #[cfg(target_os = "macos")]
         {
-            native::post_mouse_button(button, down, self.cursor_pt)
+            native::post_mouse_button(button, down, self.cursor_pt, click_state)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (button, down);
+            let _ = (button, down, click_state);
             Err(HostError::Unsupported("macos_cgevent_input"))
         }
     }

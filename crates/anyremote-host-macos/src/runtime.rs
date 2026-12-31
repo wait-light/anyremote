@@ -345,6 +345,9 @@ impl MacHostServer {
 
         // Spawn dedicated input channel handler preserving key/button ownership.
         let input_task = tokio::spawn(async move {
+            use std::io::Write as _;
+            let mut diag_log = std::fs::File::create("/tmp/anyremote-macos-host-input.log").ok();
+            let mut diag_count = 0u32;
             let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
             let mut pointer_injector = MacInputInjector::new();
             let mut text_host = MacRemoteTextHost::new();
@@ -397,6 +400,18 @@ impl MacHostServer {
                     origin,
                     &req.command,
                 );
+                if diag_count < 80
+                    && !matches!(req.command, InputCommand::Hover { .. })
+                    && let Some(f) = diag_log.as_mut()
+                {
+                    diag_count += 1;
+                    let _ = writeln!(
+                        f,
+                        "#{diag_count} att={} origin={origin:?} cmd={:?} seq={sequence:?} outcome={outcome:?}",
+                        req.attachment,
+                        req.command.diagnostic()
+                    );
+                }
                 let snapshot = InputSnapshot {
                     keyboard: kb_receiver.state().into(),
                     buttons: Button::ALL
@@ -1403,6 +1418,9 @@ fn apply_input_command(
             ..
         } => {
             let screen = to_screen(*point);
+            if *down {
+                let _ = injector.move_pointer(screen, false);
+            }
             injector.set_cursor_point(screen);
             let btn: Button = (*button).into();
             match buttons.set(btn, *down, injector) {
