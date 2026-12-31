@@ -42,6 +42,7 @@ mod native {
         fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
         fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
         fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
+        fn CGEventSourceCounterForEventType(state_id: i32, event_type: u32) -> u32;
         fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
         fn CGEventCreateKeyboardEvent(
             source: CGEventSourceRef,
@@ -90,6 +91,42 @@ mod native {
 
     // kCGMouseEventClickState = 1
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    // kCGMouseEventNumber = 0
+    const K_CG_MOUSE_EVENT_NUMBER: u32 = 0;
+    // kCGEventSourceStateHIDSystemState = 1
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_ID: i32 = 1;
+    // kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+
+    /// Allocates the number that identifies one physical mouse-button gesture.
+    ///
+    /// macOS 27 uses `kCGMouseEventNumber` to associate the down, dragged, and
+    /// up events of a click. CGEvent-created clicks default to zero, which makes
+    /// Dock activation and Carbon-backed window activation silently fail. The
+    /// first synthetic number must also stay ahead of the counters maintained
+    /// for real HID button-down events.
+    pub(super) fn next_mouse_event_number(previous: i64) -> i64 {
+        // SAFETY: Read-only CoreGraphics event-source counters.
+        let system_count = unsafe {
+            i64::from(CGEventSourceCounterForEventType(
+                K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_ID,
+                K_CG_EVENT_LEFT_MOUSE_DOWN,
+            )) + i64::from(CGEventSourceCounterForEventType(
+                K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_ID,
+                K_CG_EVENT_RIGHT_MOUSE_DOWN,
+            )) + i64::from(CGEventSourceCounterForEventType(
+                K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_ID,
+                K_CG_EVENT_OTHER_MOUSE_DOWN,
+            ))
+        };
+        advance_mouse_event_number(previous, system_count)
+    }
+
+    pub(super) fn advance_mouse_event_number(previous: i64, system_count: i64) -> i64 {
+        previous.max(system_count).saturating_add(1)
+    }
 
     unsafe extern "C" {
         fn anyremote_macos_activate_window(
@@ -196,6 +233,7 @@ mod native {
         down: bool,
         point: [f64; 2],
         click_state: i64,
+        event_number: i64,
     ) -> Result<(), HostError> {
         ensure_accessibility()?;
         // CGEventType: LeftDown=1, LeftUp=2, RightDown=3, RightUp=4, OtherDown=25, OtherUp=26
@@ -230,13 +268,18 @@ mod native {
                 return Err(HostError::Native("CGEventCreateMouseEvent failed".into()));
             }
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state.max(1));
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, event_number);
             CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
         Ok(())
     }
 
-    pub(super) fn post_mouse_move(point: [f64; 2], left_drag: bool) -> Result<(), HostError> {
+    pub(super) fn post_mouse_move(
+        point: [f64; 2],
+        left_drag: bool,
+        event_number: Option<i64>,
+    ) -> Result<(), HostError> {
         ensure_accessibility()?;
         // kCGEventMouseMoved = 5, kCGEventLeftMouseDragged = 6
         let ev_type = if left_drag { 6u32 } else { 5u32 };
@@ -260,6 +303,9 @@ mod native {
                 return Err(HostError::Native(
                     "CGEventCreateMouseEvent(move) failed".into(),
                 ));
+            }
+            if let Some(event_number) = event_number {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, event_number);
             }
             CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
             CFRelease(ev.cast());
@@ -421,6 +467,8 @@ pub struct MacInputInjector {
     last_click_at: Option<std::time::Instant>,
     last_click_pt: [f64; 2],
     click_state: i64,
+    mouse_event_number: i64,
+    button_event_numbers: [i64; Button::ALL.len()],
 }
 
 impl MacInputInjector {
@@ -461,13 +509,16 @@ impl MacInputInjector {
 
     pub fn move_pointer(&mut self, point_pt: [f64; 2], left_drag: bool) -> Result<(), HostError> {
         self.cursor_pt = point_pt;
+        let drag_event_number = left_drag
+            .then(|| self.button_event_numbers[Button::Left as usize])
+            .filter(|number| *number > 0);
         #[cfg(target_os = "macos")]
         {
-            native::post_mouse_move(point_pt, left_drag)
+            native::post_mouse_move(point_pt, left_drag, drag_event_number)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = left_drag;
+            let _ = (left_drag, drag_event_number);
             Err(HostError::Unsupported("macos_cgevent_input"))
         }
     }
@@ -583,9 +634,26 @@ impl ButtonBackend for MacInputInjector {
             self.last_click_pt = self.cursor_pt;
         }
         let click_state = self.click_state.max(1);
+        let index = button as usize;
         #[cfg(target_os = "macos")]
         {
-            native::post_mouse_button(button, down, self.cursor_pt, click_state)
+            let event_number = if down {
+                native::next_mouse_event_number(self.mouse_event_number)
+            } else {
+                self.button_event_numbers[index]
+            }
+            .max(1);
+            let result =
+                native::post_mouse_button(button, down, self.cursor_pt, click_state, event_number);
+            if result.is_ok() {
+                if down {
+                    self.mouse_event_number = event_number;
+                    self.button_event_numbers[index] = event_number;
+                } else {
+                    self.button_event_numbers[index] = 0;
+                }
+            }
+            result
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -606,5 +674,13 @@ mod tests {
         let code = injector.key_code(a).unwrap();
         assert!((1..=0xfe).contains(&code));
         assert_eq!(code, 1); // kVK_ANSI_A (0x00) + 1
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn synthetic_mouse_event_numbers_stay_ahead_of_system_counters() {
+        assert_eq!(native::advance_mouse_event_number(0, 41), 42);
+        assert_eq!(native::advance_mouse_event_number(42, 41), 43);
+        assert_eq!(native::advance_mouse_event_number(43, 50), 51);
     }
 }

@@ -199,12 +199,26 @@ struct RunningHost {
 }
 
 impl RunningHost {
-    fn shutdown(mut self) {
+    fn signal_shutdown(&self) {
         self.stop.store(true, Ordering::Release);
         self.shutdown.notify_waiters();
+    }
+
+    fn shutdown(mut self) {
+        self.signal_shutdown();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+
+    fn shutdown_for_exit(mut self) {
+        self.signal_shutdown();
+        // This runs in Tauri's Exit callback on the UI thread. An active session
+        // may be inside ScreenCaptureKit's audio stop path, which is allowed to
+        // wait up to one second for its completion callback. Do not hold app
+        // termination behind that teardown: detach the already-signalled server
+        // thread and let process teardown release its sockets and capture handles.
+        self.handle.take();
     }
 }
 
@@ -582,7 +596,14 @@ impl MacLocalServer {
     }
 
     pub(crate) fn shutdown(&self) {
-        self.stop_host();
+        if let Some(running) = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            running.shutdown_for_exit();
+        }
     }
 }
 
@@ -1000,5 +1021,19 @@ mod tests {
         let wildcard = detect_candidate_addresses("0.0.0.0:24946");
         assert!(!wildcard.is_empty());
         assert!(wildcard.iter().all(|a| a.ends_with(":24946")));
+    }
+
+    #[test]
+    fn exit_shutdown_detaches_a_busy_host_thread() {
+        let worker = thread::spawn(|| thread::sleep(Duration::from_millis(500)));
+        let running = RunningHost {
+            stop: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+            active_clients: Arc::new(Mutex::new(Vec::new())),
+            handle: Some(worker),
+        };
+        let started = std::time::Instant::now();
+        running.shutdown_for_exit();
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 }
