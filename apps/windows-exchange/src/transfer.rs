@@ -5,10 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
-    exchange::{
-        CHUNK, Connection, Direction, ExchangeAction, ExchangeScope, Manifest, Request, Status,
-        Stream,
-    },
+    exchange::{CHUNK, Connection, Direction, Manifest, Request, Status, Stream},
     read_message, write_message,
 };
 use sha2::{Digest, Sha256};
@@ -34,8 +31,7 @@ async fn progress<T, E: Into<anyhow::Error>>(
         .map_err(Into::into)
 }
 
-pub use ExchangeAction as Action;
-pub use ExchangeScope as Scope;
+pub use anyremote_session::exchange::{ExchangeAction as Action, ExchangeScope as Scope};
 
 #[derive(Clone)]
 pub struct Exchange {
