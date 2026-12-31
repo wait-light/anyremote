@@ -6,7 +6,7 @@
 
 use crate::{
     appkit_view::MacViewEvent,
-    audio::{MacAudioOutput, MacOpusDecoder},
+    audio::{MacAudioInput, MacAudioOutput, MacOpusDecoder, MacOpusEncoder},
     clipboard::MacClipboardBackend,
     graphics::{MacFrame, MacGraphicsPipeline},
     keymap::{ModifierPolicy, macos_keycode_to_win32},
@@ -15,7 +15,10 @@ use anyhow::{Context, Result};
 use anyremote_client_core::{
     attachment_switch::SelectionTarget,
     core::{ClientCore, Effect, ViewAction},
-    platform::{AudioOutputBackend, ClipboardBackend, GraphicsPipeline, VideoDecoder},
+    platform::{
+        AudioInputBackend, AudioOutputBackend, ClipboardBackend, GraphicsPipeline, PcmCaptureSink,
+        VideoDecoder,
+    },
 };
 use anyremote_input::{RawKey, ScrollDelta};
 use anyremote_session::{
@@ -125,6 +128,7 @@ enum RuntimeIntent {
     CloseApp { app_id: u64 },
     ViewEvent(MacViewEvent),
     PublishClipboard(ClipboardOffer),
+    SetMicrophone(bool),
     Shutdown,
 }
 
@@ -220,6 +224,11 @@ impl MacEmbeddedClient {
     /// Publishes an inbound remote clipboard offer to the macOS `NSPasteboard` backend.
     pub fn publish_clipboard_offer(&self, offer: ClipboardOffer) -> Result<()> {
         self.send(RuntimeIntent::PublishClipboard(offer))
+    }
+
+    /// Enables or disables session-scoped macOS microphone uplink (`Opus10`).
+    pub fn set_microphone(&self, enabled: bool) -> Result<()> {
+        self.send(RuntimeIntent::SetMicrophone(enabled))
     }
 
     pub fn snapshot(&self) -> MacEmbeddedDirectory {
@@ -454,9 +463,14 @@ async fn run_client_loop(
     let latest_mapping_id = Arc::new(AtomicU64::new(0));
     let _decode_worker = spawn_decode_worker(video_rx, latest_mapping_id.clone(), on_event.clone());
     let (audio_tx, mut audio_rx) = mpsc::channel::<AudioPacket>(32);
+    let (mic_tx, _mic_rx_unused) = mpsc::channel::<AudioPacket>(16);
+    let mut active_mic_tx: Option<mpsc::Sender<AudioPacket>> = None;
+    let mut mic_input = MacAudioInput::new();
+    let mut mic_generation = 1u64;
     let mut audio_out = MacAudioOutput::new().ok();
     let mut opus_dec = MacOpusDecoder::new().ok();
     let mut clipboard = MacClipboardBackend::new();
+    let _ = mic_tx;
 
     let (server_ev_tx, mut server_ev_rx) = mpsc::channel::<ServerEvent>(128);
     let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<String>(4);
@@ -502,8 +516,10 @@ async fn run_client_loop(
                         let on_ev_clip = on_event.clone();
                         let (c_tx, mut c_rx) = mpsc::channel::<ControlRequest>(64);
                         let (i_tx, mut i_rx) = mpsc::channel::<InputRequest>(128);
+                        let (m_tx, mut m_rx) = mpsc::channel::<AudioPacket>(16);
                         active_ctrl_tx = Some(c_tx);
                         active_input_tx = Some(i_tx);
+                        active_mic_tx = Some(m_tx);
                         let conn_req_id = next_req_id;
                         next_req_id += 1;
                         let _ = core.connect(conn_req_id);
@@ -519,6 +535,7 @@ async fn run_client_loop(
                                 }
                             };
                             let mut media_recv = link.media_receiver();
+                            let mut mic_sender = link.audio_sender();
                             let mut ctrl_send = link.control.send;
                             let mut ctrl_recv = link.control.recv;
                             let mut input_send = link.input.send;
@@ -559,6 +576,15 @@ async fn run_client_loop(
                                 v_tx.clone(),
                                 on_ev_clip,
                             );
+                            let mic_writer = tokio::spawn(async move {
+                                while let Some(pkt) = m_rx.recv().await {
+                                    if matches!(mic_sender.try_send_datagram(&pkt), Ok(true)) {
+                                        continue;
+                                    }
+                                    let deadline = Instant::now() + Duration::from_millis(200);
+                                    let _ = mic_sender.start_app(&pkt, deadline).await;
+                                }
+                            });
                             let media_task = tokio::spawn(async move {
                                 while let Ok(packet) = media_recv.recv_packet().await {
                                     match packet {
@@ -581,15 +607,18 @@ async fn run_client_loop(
                                 _ = media_task => "media channel closed",
                             };
                             server_streams_task.abort();
+                            mic_writer.abort();
                             let _ = disc_tx.send("remote connection closed".into()).await;
                         }));
                     }
                     RuntimeIntent::Disconnect => {
+                        mic_input.stop_capture();
                         if let Some(task) = active_conn_task.take() {
                             task.abort();
                         }
                         active_ctrl_tx = None;
                         active_input_tx = None;
+                        active_mic_tx = None;
                         let _ = core.on_disconnected("user disconnected");
                         publish(&core);
                     }
@@ -645,6 +674,66 @@ async fn run_client_loop(
                         let _ = clipboard.publish_remote_offer(offer.clone());
                         on_event(MacEmbeddedEvent::ClipboardOffer(offer));
                     }
+                    RuntimeIntent::SetMicrophone(enabled) => {
+                        if enabled {
+                            if let Some(tx) = active_mic_tx.clone()
+                                && let Ok(encoder) = MacOpusEncoder::new(mic_generation)
+                            {
+                                mic_generation += 1;
+                                struct MicOpusSink {
+                                    encoder: MacOpusEncoder,
+                                    tx: mpsc::Sender<AudioPacket>,
+                                }
+                                impl PcmCaptureSink for MicOpusSink {
+                                    fn on_pcm_48k_stereo(&mut self, interleaved_s16: &[i16]) {
+                                        if let Ok(pkts) =
+                                            self.encoder.push_pcm_48k_stereo(interleaved_s16)
+                                        {
+                                            for pkt in pkts {
+                                                let _ = self.tx.try_send(pkt);
+                                            }
+                                        }
+                                    }
+
+                                    fn on_device_error(
+                                        &mut self,
+                                        _err: anyremote_client_core::platform::PlatformError,
+                                    ) {
+                                    }
+                                }
+                                if mic_input
+                                    .start_capture(None, Box::new(MicOpusSink { encoder, tx }))
+                                    .is_ok()
+                                    && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
+                                {
+                                    let id = next_req_id;
+                                    next_req_id += 1;
+                                    if let Some(req_id) = RequestId::new(id) {
+                                        let _ = ctrl_tx.try_send(ControlRequest {
+                                            id: req_id,
+                                            command: Command::StartSessionMicrophone {
+                                                profile: AudioProfile::Opus10,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            mic_input.stop_capture();
+                            if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                                let id = next_req_id;
+                                next_req_id += 1;
+                                if let Some(req_id) = RequestId::new(id) {
+                                    let _ = ctrl_tx.try_send(ControlRequest {
+                                        id: req_id,
+                                        command: Command::StopSessionMicrophone {
+                                            generation: mic_generation.saturating_sub(1).max(1),
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Some(event) = server_ev_rx.recv() => {
@@ -679,11 +768,13 @@ async fn run_client_loop(
                 publish(&core);
             }
             Some(reason) = disconnect_rx.recv() => {
+                mic_input.stop_capture();
                 if let Some(task) = active_conn_task.take() {
                     task.abort();
                 }
                 active_ctrl_tx = None;
                 active_input_tx = None;
+                active_mic_tx = None;
                 let _ = core.on_disconnected(&reason);
                 publish(&core);
                 on_event(MacEmbeddedEvent::Disconnected(reason));
@@ -691,6 +782,7 @@ async fn run_client_loop(
         }
     }
 
+    mic_input.stop_capture();
     if let Some(task) = active_conn_task.take() {
         task.abort();
     }

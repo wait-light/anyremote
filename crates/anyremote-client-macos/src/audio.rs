@@ -6,6 +6,9 @@
 use anyremote_client_core::platform::{
     AudioDeviceInfo, AudioInputBackend, AudioOutputBackend, PcmCaptureSink, PlatformError,
 };
+use anyremote_session::audio::{
+    AudioPacket, OPUS_BYTES, OPUS_FRAMES, PcmHeader, SESSION_MICROPHONE_ATTACHMENT,
+};
 use std::{
     collections::VecDeque,
     ffi::c_void,
@@ -485,6 +488,79 @@ impl MacOpusDecoder {
             .decode(&[], &mut self.scratch[..480 * 2], false)
             .map_err(|e| PlatformError::Native(Box::new(e)))?;
         Ok(&self.scratch[..frames * 2])
+    }
+}
+
+/// Stateful 48 kHz stereo 10 ms Opus encoder for macOS microphone uplink
+/// (`SESSION_MICROPHONE_ATTACHMENT`).
+pub struct MacOpusEncoder {
+    encoder: opus::Encoder,
+    generation: u64,
+    sequence: u64,
+    device_position: u64,
+    pending: VecDeque<i16>,
+}
+
+impl MacOpusEncoder {
+    pub fn new(generation: u64) -> Result<Self, PlatformError> {
+        let mut encoder =
+            opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Voip)
+                .map_err(|e| PlatformError::Native(Box::new(e)))?;
+        encoder
+            .set_bitrate(opus::Bitrate::Bits(96_000))
+            .map_err(|e| PlatformError::Native(Box::new(e)))?;
+        Ok(Self {
+            encoder,
+            generation: generation.max(1),
+            sequence: 0,
+            device_position: 0,
+            pending: VecDeque::with_capacity(OPUS_FRAMES as usize * 4),
+        })
+    }
+
+    /// Pushes interleaved 48 kHz stereo PCM16 samples and emits 10 ms Opus packets.
+    pub fn push_pcm_48k_stereo(
+        &mut self,
+        interleaved_s16: &[i16],
+    ) -> Result<Vec<AudioPacket>, PlatformError> {
+        self.pending.extend(interleaved_s16.iter().copied());
+        let chunk_samples = OPUS_FRAMES as usize * 2;
+        let mut out = Vec::new();
+        let mut frame_buf = [0i16; OPUS_FRAMES as usize * 2];
+        while self.pending.len() >= chunk_samples {
+            let mut all_zero = true;
+            for dst in &mut frame_buf {
+                let s = self.pending.pop_front().unwrap_or(0);
+                if s != 0 {
+                    all_zero = false;
+                }
+                *dst = s;
+            }
+            self.sequence += 1;
+            let header = PcmHeader {
+                attachment: SESSION_MICROPHONE_ATTACHMENT,
+                generation: self.generation,
+                sequence: self.sequence,
+                frames: OPUS_FRAMES,
+                device_position: self.device_position,
+                qpc_100ns: 0,
+                timestamp_valid: false,
+                discontinuity: self.sequence == 1,
+                silent: all_zero,
+            };
+            self.device_position = self.device_position.saturating_add(u64::from(OPUS_FRAMES));
+            let mut encoded = vec![0u8; OPUS_BYTES * 2];
+            let n = self
+                .encoder
+                .encode(&frame_buf, &mut encoded)
+                .map_err(|e| PlatformError::Native(Box::new(e)))?;
+            encoded.truncate(n);
+            out.push(AudioPacket::Opus {
+                header,
+                payload: encoded,
+            });
+        }
+        Ok(out)
     }
 }
 

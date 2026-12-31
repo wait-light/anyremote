@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>AnyRemote 需要屏幕录制权限以在作为 macOS 被控端时实时采集屏幕、窗口与系统音频。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>AnyRemote 需要麦克风权限以在远程会话中传输您的语音输入。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>AnyRemote 需要辅助功能与系统事件权限以在作为 macOS 被控端时注入远端键鼠输入。</string>
+</dict>
+</plist>

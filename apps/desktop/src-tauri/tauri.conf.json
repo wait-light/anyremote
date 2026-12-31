@@ -47,6 +47,9 @@
     "homepage": "https://github.com/vilicvane/anyremote",
     "shortDescription": "Your apps, a little closer.",
     "category": "Productivity",
+    "macOS": {
+      "minimumSystemVersion": "12.3"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",

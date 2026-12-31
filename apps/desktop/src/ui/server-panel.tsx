@@ -190,7 +190,12 @@ export function ServerPanel({
     (serverName.trim() !== snapshot.config.serverName ||
       listenAddress.trim() !== snapshot.config.listenAddress);
 
-  const needsExclusiveSetup = !!snapshot && !snapshot.exclusiveReadiness.ready;
+  const isMacOsHost =
+    snapshot?.exclusiveReadiness.installedHostBuild === 'macos-host';
+  const needsExclusiveSetup =
+    !!snapshot && !snapshot.exclusiveReadiness.ready && !isMacOsHost;
+  const needsMacPermissions =
+    !!snapshot && isMacOsHost && !snapshot.exclusiveReadiness.ready;
   const showServiceForm = needsExclusiveSetup || editingService;
   const heroDetail = snapshot ? t.server.statusDetail(snapshot) : '';
   const accountDisplay =
@@ -288,6 +293,34 @@ export function ServerPanel({
                 {t.server.hostBinaryMissingWarning}
               </p>
             )}
+
+          {needsMacPermissions && localServer.openPrivacySettings && (
+            <div role="status" className="server-banner">
+              <span>{snapshot.statusDetail}</span>
+              <div className="server-hero-actions">
+                <button
+                  type="button"
+                  className="launcher-footer-button launcher-primary"
+                  disabled={working}
+                  onClick={() =>
+                    void localServer.openPrivacySettings?.('screenCapture')
+                  }
+                >
+                  屏幕录制权限
+                </button>
+                <button
+                  type="button"
+                  className="launcher-footer-button"
+                  disabled={working}
+                  onClick={() =>
+                    void localServer.openPrivacySettings?.('accessibility')
+                  }
+                >
+                  辅助功能权限
+                </button>
+              </div>
+            </div>
+          )}
 
           {snapshot && (
             <>

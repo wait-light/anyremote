@@ -601,3 +601,11 @@ pub enum GesturePhase {
 - **验收标准**：
   - Windows 宿主机全部既有验收用例通过；
   - 新平台宿主机通过独立的协议集成与真机验收。
+
+---
+
+## 实施状态记录（2026-12）
+
+- **Phase 1–3（已完成）**：`crates/anyremote-client-core` 平台抽象与状态机解耦、`anyremote-input` USB HID 键位与精确滚动、`anyremote-session` 能力协商与跨平台配置解锁已合入 `main`。
+- **Phase 4（已完成）**：`crates/anyremote-client-macos` 已实现 AppKit 原生窗口与输入视图（`AnyRemoteMetalView`）、VideoToolbox H.264/HEVC 硬解、Metal BT.709 零拷贝渲染（含透明预乘）、CoreAudio `AudioQueue` 播放与麦克风采集 + Opus 编解码、`NSPasteboard` 双向多格式 `ARC1` 剪贴板，以及 `MacEmbeddedClient`（含 `ARV2` 持久化流）接入 `apps/desktop/src-tauri/src/macos_remote.rs`。
+- **Phase 5（已完成）**：`crates/anyremote-host-core` 与 `crates/anyremote-host-macos` 已实现 `ScreenCaptureKit`（`SCStream`）零拷贝 `420v` NV12 视频与 48 kHz 立体声系统/应用音频采集、VideoToolbox H.264/HEVC 硬编与码率/GOP 控制、`ARV2` 持久化流、CoreGraphics 键鼠与 UTF-16 IME 注入、`NSPasteboard` 双向 `ARC1` 剪贴板、Tauri 本机被控服务管理（`macos_local_server.rs`），并通过真实 `MacEmbeddedClient` ↔ `MacHostServer` QUIC mTLS + `ARV2` HEVC 端到端集成测试。
