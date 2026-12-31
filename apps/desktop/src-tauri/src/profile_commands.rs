@@ -397,7 +397,8 @@ pub(crate) async fn switch_remote_view_mode(
                     .map(|w| w.id.clone())
                     .ok_or_else(|| "当前远端没有可见窗口。".to_owned())?
             };
-            crate::host::open_mapped_window(view, host, window_id).await?;
+            let app = view.app_handle().clone();
+            crate::host::open_mapped_window(app, view, host, window_id).await?;
             Ok(())
         }
         other => Err(format!("不支持的视图模式 '{other}'。")),
