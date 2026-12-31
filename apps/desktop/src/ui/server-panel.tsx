@@ -196,6 +196,20 @@ export function ServerPanel({
     !!snapshot && !snapshot.exclusiveReadiness.ready && !isMacOsHost;
   const needsMacPermissions =
     !!snapshot && isMacOsHost && !snapshot.exclusiveReadiness.ready;
+  useEffect(() => {
+    if (!isMacOsHost) return;
+    const onFocus = () => {
+      void localServer
+        .snapshot()
+        .then((next) => {
+          if (liveRef.current) applySnapshot(next, false);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [isMacOsHost, localServer]);
+
   const showServiceForm = needsExclusiveSetup || editingService;
   const heroDetail = snapshot ? t.server.statusDetail(snapshot) : '';
   const accountDisplay =

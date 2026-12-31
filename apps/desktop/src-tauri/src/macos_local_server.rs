@@ -392,11 +392,24 @@ impl MacLocalServer {
             if perms.fully_ready() {
                 "macOS 被控服务运行中（已授权屏幕录制与辅助功能）".into()
             } else {
-                format!(
-                    "macOS 被控服务运行中，请在系统设置中授权：{}",
-                    perms.detail.as_deref().unwrap_or_default()
-                )
+                let mut missing = Vec::new();
+                if !perms.screen_capture_granted {
+                    missing.push("屏幕录制（授权后需重启应用生效）");
+                }
+                if !perms.input_injection_granted {
+                    missing.push("辅助功能");
+                }
+                format!("macOS 被控服务运行中，待授权：{}", missing.join("、"))
             }
+        } else if !perms.fully_ready() {
+            let mut missing = Vec::new();
+            if !perms.screen_capture_granted {
+                missing.push("屏幕录制（授权后需重启应用生效）");
+            }
+            if !perms.input_injection_granted {
+                missing.push("辅助功能");
+            }
+            format!("macOS 被控服务未开启；待授权：{}", missing.join("、"))
         } else {
             "macOS 被控服务未开启".into()
         };
@@ -828,7 +841,8 @@ pub(crate) async fn reset_local_server_service(
     server.snapshot()
 }
 
-/// Opens the macOS System Settings Privacy pane for Screen Recording or Accessibility.
+/// Requests the macOS TCC prompt (registering this exact signed `.app` in System Settings)
+/// and opens the corresponding macOS System Settings Privacy pane.
 #[tauri::command]
 pub(crate) async fn open_macos_privacy_settings(
     view: WebviewWindow,
@@ -837,9 +851,52 @@ pub(crate) async fn open_macos_privacy_settings(
     authorize(&view, None)?;
     let url = match pane.as_str() {
         "screenCapture" | "screen_capture" => {
+            #[link(name = "CoreGraphics", kind = "framework")]
+            unsafe extern "C" {
+                fn CGRequestScreenCaptureAccess() -> bool;
+            }
+            // SAFETY: Triggers macOS TCC registration for this running app bundle.
+            let _ = unsafe { CGRequestScreenCaptureAccess() };
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
         }
         "accessibility" => {
+            #[link(name = "CoreFoundation", kind = "framework")]
+            unsafe extern "C" {
+                static kCFBooleanTrue: *const std::ffi::c_void;
+                static kCFTypeDictionaryKeyCallBacks: std::ffi::c_void;
+                static kCFTypeDictionaryValueCallBacks: std::ffi::c_void;
+                fn CFDictionaryCreate(
+                    allocator: *const std::ffi::c_void,
+                    keys: *const *const std::ffi::c_void,
+                    values: *const *const std::ffi::c_void,
+                    num_values: isize,
+                    key_callbacks: *const std::ffi::c_void,
+                    value_callbacks: *const std::ffi::c_void,
+                ) -> *const std::ffi::c_void;
+                fn CFRelease(cf: *const std::ffi::c_void);
+            }
+            #[link(name = "ApplicationServices", kind = "framework")]
+            unsafe extern "C" {
+                static kAXTrustedCheckOptionPrompt: *const std::ffi::c_void;
+                fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
+            }
+            // SAFETY: Creates a 1-entry CFDictionary `{ kAXTrustedCheckOptionPrompt: true }` and releases it.
+            unsafe {
+                let keys = [kAXTrustedCheckOptionPrompt];
+                let values = [kCFBooleanTrue];
+                let dict = CFDictionaryCreate(
+                    std::ptr::null(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                );
+                if !dict.is_null() {
+                    let _ = AXIsProcessTrustedWithOptions(dict);
+                    CFRelease(dict);
+                }
+            }
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         }
         other => {
