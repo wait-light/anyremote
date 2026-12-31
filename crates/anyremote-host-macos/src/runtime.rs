@@ -20,17 +20,50 @@ use anyremote_session::{
 use std::{
     net::SocketAddr,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+
+/// Live metadata for an authenticated client currently connected to [`MacHostServer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedClientInfo {
+    pub connection_id: u64,
+    pub fingerprint: String,
+    pub remote_address: SocketAddr,
+}
+
+type ClientsChangedCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Authenticated QUIC server hosting a macOS desktop/application session.
 pub struct MacHostServer {
     server: Server,
     authority: MacSessionAuthority,
     observer: MacDesktopObserver,
+    active_clients: Arc<Mutex<Vec<ConnectedClientInfo>>>,
+    on_clients_changed: Option<ClientsChangedCallback>,
+}
+
+struct ActiveClientGuard {
+    connection_id: u64,
+    active_clients: Arc<Mutex<Vec<ConnectedClientInfo>>>,
+    on_clients_changed: Option<ClientsChangedCallback>,
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .active_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|c| c.connection_id != self.connection_id);
+        }
+        if let Some(cb) = &self.on_clients_changed {
+            cb();
+        }
+    }
 }
 
 struct ActiveStream {
@@ -54,6 +87,8 @@ impl MacHostServer {
             server,
             authority: MacSessionAuthority::new(),
             observer: MacDesktopObserver::new(),
+            active_clients: Arc::new(Mutex::new(Vec::new())),
+            on_clients_changed: None,
         })
     }
 
@@ -73,11 +108,84 @@ impl MacHostServer {
         &self.observer
     }
 
+    /// Returns a shared handle to the currently connected authenticated clients.
+    pub fn active_clients_handle(&self) -> Arc<Mutex<Vec<ConnectedClientInfo>>> {
+        self.active_clients.clone()
+    }
+
+    /// Registers an event-driven callback invoked whenever a client connects or disconnects.
+    pub fn set_on_clients_changed(&mut self, cb: impl Fn() + Send + Sync + 'static) {
+        self.on_clients_changed = Some(Arc::new(cb));
+    }
+
+    /// Event-driven accept & serve loop that runs until `stop` / `shutdown` is triggered
+    /// or the QUIC endpoint closes.
+    pub async fn serve_until_shutdown(
+        &mut self,
+        stop: Arc<AtomicBool>,
+        shutdown: Arc<tokio::sync::Notify>,
+        next_conn_id: Arc<AtomicU64>,
+    ) {
+        while !stop.load(Ordering::Acquire) {
+            let link = tokio::select! {
+                _ = shutdown.notified() => break,
+                accepted = self.server.accept() => match accepted {
+                    Ok(link) => link,
+                    Err(_) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            };
+            let cid = next_conn_id.fetch_add(1, Ordering::Relaxed);
+            let conn = link.connection.clone();
+            tokio::select! {
+                _ = shutdown.notified() => {
+                    conn.close(0u32.into(), b"server stopped");
+                    break;
+                }
+                _ = self.serve_link(cid, link) => {}
+            }
+        }
+        self.close();
+    }
+
     /// Accepts one authenticated QUIC client link and serves control handshake,
     /// live display/window discovery, real-time VideoToolbox H.264 streaming,
     /// and `anyremote-input`-backed keyboard/mouse injection with release cleanup.
     pub async fn serve_next_client(&mut self, connection_id: u64) -> Result<()> {
         let link = self.server.accept().await?;
+        self.serve_link(connection_id, link).await
+    }
+
+    async fn serve_link(
+        &mut self,
+        connection_id: u64,
+        link: anyremote_session::Link,
+    ) -> Result<()> {
+        let client_info = ConnectedClientInfo {
+            connection_id,
+            fingerprint: link.peer_id.clone(),
+            remote_address: link.connection.remote_address(),
+        };
+        {
+            let mut guard = self
+                .active_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.push(client_info);
+        }
+        if let Some(cb) = &self.on_clients_changed {
+            cb();
+        }
+        let _client_guard = ActiveClientGuard {
+            connection_id,
+            active_clients: self.active_clients.clone(),
+            on_clients_changed: self.on_clients_changed.clone(),
+        };
+
         let media_sender = link.media_sender();
         let mut ctrl_send = link.control.send;
         let mut ctrl_recv = link.control.recv;
@@ -483,6 +591,12 @@ mod tests {
         let mut host =
             MacHostServer::bind("127.0.0.1:0".parse().unwrap(), trust).expect("bind MacHostServer");
         let addr = host.local_addr().unwrap();
+        let active_clients = host.active_clients_handle();
+        let change_events = Arc::new(AtomicU64::new(0));
+        let change_events_cb = change_events.clone();
+        host.set_on_clients_changed(move || {
+            change_events_cb.fetch_add(1, Ordering::AcqRel);
+        });
 
         let server_task = tokio::spawn(async move {
             let _ = host.serve_next_client(1).await;
@@ -492,6 +606,8 @@ mod tests {
         let mut link = connect(addr, &client_id).await.expect("QUIC connect");
         let welcome: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
         assert!(matches!(welcome, ServerEvent::Welcome { .. }));
+        assert_eq!(active_clients.lock().unwrap().len(), 1);
+        assert!(change_events.load(Ordering::Acquire) >= 1);
 
         let displays_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
         let ServerEvent::DisplaysChanged { displays } = displays_ev else {
@@ -540,5 +656,7 @@ mod tests {
 
         drop(link);
         let _ = server_task.await;
+        assert!(active_clients.lock().unwrap().is_empty());
+        assert!(change_events.load(Ordering::Acquire) >= 2);
     }
 }

@@ -7,7 +7,7 @@
 
 use crate::host::authorize;
 use anyremote_host_core::SessionAuthority;
-use anyremote_host_macos::{MacHostServer, MacSessionAuthority};
+use anyremote_host_macos::{ConnectedClientInfo, MacHostServer, MacSessionAuthority};
 use anyremote_session::{Identity, ServerTrust, format_pairing_uri, pairing::unix_now_ms};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -191,12 +191,15 @@ pub struct LocalServerSnapshot {
 
 struct RunningHost {
     stop: Arc<AtomicBool>,
+    shutdown: Arc<tokio::sync::Notify>,
+    active_clients: Arc<Mutex<Vec<ConnectedClientInfo>>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl RunningHost {
     fn shutdown(mut self) {
         self.stop.store(true, Ordering::Release);
+        self.shutdown.notify_waiters();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -236,7 +239,7 @@ impl MacLocalServer {
     pub(crate) fn initialize(&self, app: &AppHandle) {
         let cfg = self.load_config();
         if cfg.enabled
-            && let Err(err) = self.start_host(&cfg)
+            && let Err(err) = self.start_host(Some(app), &cfg)
         {
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
         }
@@ -263,7 +266,7 @@ impl MacLocalServer {
         fs::write(self.root_dir.join(SERVER_CONFIG_FILE), json).map_err(|e| e.to_string())
     }
 
-    fn start_host(&self, cfg: &ServerConfig) -> Result<(), String> {
+    fn start_host(&self, app: Option<&AppHandle>, cfg: &ServerConfig) -> Result<(), String> {
         self.stop_host();
         let listen_addr: SocketAddr = cfg
             .effective_listen_address()
@@ -272,9 +275,14 @@ impl MacLocalServer {
         let trust = self.trust.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let shutdown_notify = shutdown.clone();
         let conn_counter = self.next_conn_id.clone();
+        let app_handle = app.cloned();
 
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<
+            Result<Arc<Mutex<Vec<ConnectedClientInfo>>>, String>,
+        >(1);
         let handle = thread::Builder::new()
             .name("anyremote-macos-host".into())
             .spawn(move || {
@@ -288,47 +296,47 @@ impl MacLocalServer {
                 };
                 rt.block_on(async move {
                     let mut host = match MacHostServer::bind(listen_addr, trust) {
-                        Ok(h) => {
-                            let _ = ready_tx.send(Ok(()));
-                            h
-                        }
+                        Ok(h) => h,
                         Err(err) => {
                             let _ = ready_tx.send(Err(format!("{err:#}")));
                             return;
                         }
                     };
-                    while !stop_flag.load(Ordering::Acquire) {
-                        let cid = conn_counter.fetch_add(1, Ordering::Relaxed);
-                        let accept = tokio::time::timeout(
-                            Duration::from_millis(250),
-                            host.serve_next_client(cid),
-                        )
-                        .await;
-                        if let Ok(Err(_)) = accept {
-                            break;
-                        }
+                    if let Some(app_cb) = app_handle {
+                        host.set_on_clients_changed(move || {
+                            if let Some(state) = app_cb.try_state::<MacLocalServer>() {
+                                state.emit_changed(&app_cb);
+                            }
+                        });
                     }
-                    host.close();
+                    let clients_handle = host.active_clients_handle();
+                    let _ = ready_tx.send(Ok(clients_handle));
+                    host.serve_until_shutdown(stop_flag, shutdown_notify, conn_counter)
+                        .await;
                 });
             })
             .map_err(|e| format!("spawn macOS host thread: {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(())) => {
+            Ok(Ok(active_clients)) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningHost {
                     stop,
+                    shutdown,
+                    active_clients,
                     handle: Some(handle),
                 });
                 Ok(())
             }
             Ok(Err(err)) => {
                 stop.store(true, Ordering::Release);
+                shutdown.notify_waiters();
                 let _ = handle.join();
                 Err(err)
             }
             Err(_) => {
                 stop.store(true, Ordering::Release);
+                shutdown.notify_waiters();
                 Err("macOS host startup timed out".into())
             }
         }
@@ -347,11 +355,20 @@ impl MacLocalServer {
 
     pub(crate) fn snapshot(&self) -> Result<LocalServerSnapshot, String> {
         let config = self.load_config();
-        let is_running = self
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
+        let (is_running, live_clients) = {
+            let guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(running) => (
+                    true,
+                    running
+                        .active_clients
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                ),
+                None => (false, Vec::new()),
+            }
+        };
         let last_err = self
             .last_error
             .lock()
@@ -421,14 +438,19 @@ impl MacLocalServer {
             .list_clients()
             .unwrap_or_default()
             .into_iter()
-            .map(|c| AuthorizedClientView {
-                id: c.id,
-                name: c.name,
-                fingerprint: c.fingerprint,
-                paired_at_ms: c.paired_at_ms,
-                last_connected_at_ms: c.last_connected_at_ms,
-                online: false,
-                remote_address: None,
+            .map(|c| {
+                let live = live_clients
+                    .iter()
+                    .find(|l| l.fingerprint.eq_ignore_ascii_case(&c.fingerprint));
+                AuthorizedClientView {
+                    id: c.id,
+                    name: c.name,
+                    fingerprint: c.fingerprint,
+                    paired_at_ms: c.paired_at_ms,
+                    last_connected_at_ms: c.last_connected_at_ms,
+                    online: live.is_some(),
+                    remote_address: live.map(|l| l.remote_address.to_string()),
+                }
             })
             .collect();
 
@@ -441,7 +463,7 @@ impl MacLocalServer {
             auto_start_user_login: false,
             server_fingerprint,
             candidate_addresses,
-            active_client_count: 0,
+            active_client_count: live_clients.len(),
             active_pairing,
             authorized_clients,
             exclusive_readiness: ExclusiveReadiness {
@@ -480,7 +502,7 @@ impl MacLocalServer {
         }
         self.store_config(&cfg)?;
         if cfg.enabled {
-            if let Err(err) = self.start_host(&cfg) {
+            if let Err(err) = self.start_host(Some(app), &cfg) {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
             }
         } else {
@@ -538,7 +560,7 @@ impl MacLocalServer {
         let cfg = self.load_config();
         self.stop_host();
         if cfg.enabled {
-            let _ = self.start_host(&cfg);
+            let _ = self.start_host(Some(app), &cfg);
         }
         self.emit_changed(app);
         self.snapshot()
@@ -693,7 +715,7 @@ pub(crate) async fn setup_local_server_service(
     }
     server.store_config(&cfg)?;
     if cfg.enabled {
-        let _ = server.start_host(&cfg);
+        let _ = server.start_host(Some(view.app_handle()), &cfg);
     }
     server.emit_changed(view.app_handle());
     server.snapshot()

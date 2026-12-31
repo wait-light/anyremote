@@ -13,7 +13,7 @@ pub use authority::MacSessionAuthority;
 pub use input::{MacInputInjector, hid_to_macos_vk};
 pub use media::MacHostMediaPipeline;
 pub use observer::{MacDesktopObserver, MacDisplayHandle, MacWindowHandle};
-pub use runtime::MacHostServer;
+pub use runtime::{ConnectedClientInfo, MacHostServer};
 pub use text::MacRemoteTextHost;
 
 use anyremote_session::{PeerCapabilities, PeerOs};

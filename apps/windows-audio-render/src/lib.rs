@@ -7,6 +7,7 @@ mod native;
 pub use native::{Endpoint, Playback, PlaybackStats, RenderEndpointChanged};
 #[cfg(windows)]
 mod packets;
+#[cfg(windows)]
 pub use packets::split_capture;
 #[cfg(windows)]
 mod codec;

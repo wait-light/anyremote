@@ -15,8 +15,8 @@ done
 
 echo "==> Checking Rust cross-platform & macOS crates"
 cargo fmt --all --check
-cargo test -p anyremote-input -p anyremote-text -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos --locked
-cargo clippy -p anyremote-input -p anyremote-text -p anyremote-session -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos --all-targets --locked -- -D warnings
+cargo test -p anyremote-input -p anyremote-text -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-host-macos --locked
+cargo clippy -p anyremote-input -p anyremote-text -p anyremote-session -p anyremote-client-core -p anyremote-host-core -p anyremote-client-macos -p anyremote-host-macos --all-targets --locked -- -D warnings
 
 echo "==> Checking and building Tauri desktop frontend"
 pnpm --dir "$ROOT_DIR/apps/desktop" install --frozen-lockfile
