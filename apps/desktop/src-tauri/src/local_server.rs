@@ -106,6 +106,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub owner_sid: Option<String>,
     #[serde(default)]
+    pub direct_mode: bool,
+    #[serde(default)]
     pub config_schema_version: u32,
 }
 
@@ -172,6 +174,7 @@ impl Default for ServerConfig {
             exclusive_user,
             exclusive_domain,
             owner_sid: current_user_sid().ok(),
+            direct_mode: false,
             config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
         }
     }
@@ -187,6 +190,8 @@ pub struct ServerConfigDraft {
     pub exclusive_user: Option<String>,
     #[serde(default)]
     pub exclusive_domain: Option<String>,
+    #[serde(default)]
+    pub direct_mode: Option<bool>,
     #[serde(default)]
     pub auto_start_user_login: Option<bool>,
 }
@@ -373,10 +378,18 @@ impl Drop for StateWatcher {
     }
 }
 
+struct DirectHostChild {
+    child: std::process::Child,
+    listen_address: String,
+    server_name: String,
+}
+
 pub(crate) struct LocalServer {
     user_root: PathBuf,
     cached_pairing: Mutex<Option<CachedPairing>>,
     watcher: Mutex<Option<StateWatcher>>,
+    direct_host: Mutex<Option<DirectHostChild>>,
+    direct_host_error: Mutex<Option<String>>,
     op_lock: Mutex<()>,
 }
 
@@ -1235,6 +1248,8 @@ impl LocalServer {
             user_root,
             cached_pairing: Mutex::new(None),
             watcher: Mutex::new(None),
+            direct_host: Mutex::new(None),
+            direct_host_error: Mutex::new(None),
             op_lock: Mutex::new(()),
         }
     }
@@ -1242,6 +1257,10 @@ impl LocalServer {
     pub(crate) fn initialize(&self, app: &AppHandle) {
         let _ = fs::create_dir_all(&self.user_root);
         self.start_state_watcher(app.clone());
+        let cfg = self.load_config();
+        if cfg.direct_mode && cfg.enabled {
+            let _ = self.reconcile_direct_host(&cfg);
+        }
     }
 
     fn start_state_watcher(&self, app: AppHandle) {
@@ -1312,11 +1331,133 @@ impl LocalServer {
     }
 
     pub(crate) fn shutdown(&self) {
+        self.stop_direct_host();
         let _ = self
             .watcher
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
+    }
+
+    fn stop_direct_host(&self) {
+        let mut guard = self.direct_host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut running) = guard.take() {
+            let (_, state_dir) = self.active_paths();
+            let _ = fs::write(state_dir.join("stop-host.signal"), b"stop");
+            for _ in 0..10 {
+                if running.child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+    }
+
+    fn reconcile_direct_host(&self, config: &ServerConfig) -> Result<(), String> {
+        if !config.direct_mode || !config.enabled {
+            self.stop_direct_host();
+            *self
+                .direct_host_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            return Ok(());
+        }
+
+        let listen = config.effective_listen_address().to_owned();
+        let server_name = config.effective_server_name();
+        {
+            let mut guard = self.direct_host.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(running) = guard.as_mut() {
+                if running.child.try_wait().ok().flatten().is_none()
+                    && running.listen_address == listen
+                    && running.server_name == server_name
+                {
+                    return Ok(());
+                }
+            }
+        }
+
+        self.stop_direct_host();
+        let Some(host_bin) = find_host_binary() else {
+            let msg = "未找到 anyremote-windows-host.exe，无法启动直连被控服务。".to_owned();
+            *self
+                .direct_host_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
+            return Err(msg);
+        };
+        let (identity_path, state_dir) = self.active_paths();
+        let _ = self.open_trust(&server_name)?;
+        let _ = fs::remove_file(state_dir.join("stop-host.signal"));
+
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new(&host_bin);
+        cmd.args([
+            "--listen",
+            &listen,
+            "--identity",
+            &identity_path.to_string_lossy(),
+            "--state-directory",
+            &state_dir.to_string_lossy(),
+            "--server-name",
+            &server_name,
+            "--desktop",
+            "--workspace-drag",
+            "--allow-app-search",
+            "--allow-launch-by-path",
+            "--allow-clipboard-exchange",
+            "--allow-passkey",
+            "--allow-app-audio",
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+
+        match cmd.spawn() {
+            Ok(child) => {
+                *self
+                    .direct_host_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
+                *self.direct_host.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(DirectHostChild {
+                        child,
+                        listen_address: listen,
+                        server_name,
+                    });
+                Ok(())
+            }
+            Err(err) => {
+                let msg = format!("启动直连被控服务失败：{err}");
+                *self
+                    .direct_host_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    fn is_direct_host_alive(&self) -> bool {
+        let mut guard = self.direct_host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(running) = guard.as_mut() {
+            match running.child.try_wait() {
+                Ok(None) => return true,
+                Ok(Some(status)) => {
+                    *self
+                        .direct_host_error
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("直连被控进程已退出（{status}）。"));
+                    *guard = None;
+                }
+                Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+        false
     }
 
     /// Returns `(identity_path, state_dir)` using `C:\ProgramData\AnyRemote\Server`
@@ -1458,7 +1599,31 @@ impl LocalServer {
             .map(|h| h.active_clients.as_slice())
             .unwrap_or(&[]);
 
-        let (status, status_detail) = if !config.enabled || !readiness.service_installed {
+        let (status, status_detail) = if config.direct_mode {
+            if !config.enabled {
+                ("stopped", String::new())
+            } else if self.is_direct_host_alive() {
+                if !active_clients_raw.is_empty() {
+                    (
+                        "connected",
+                        "直连当前桌面模式（无需 Windows 密码）".to_owned(),
+                    )
+                } else {
+                    (
+                        "running",
+                        "直连当前桌面模式（无需 Windows 密码）".to_owned(),
+                    )
+                }
+            } else {
+                let err = self
+                    .direct_host_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| "直连被控服务未运行".to_owned());
+                ("error", err)
+            }
+        } else if !config.enabled || !readiness.service_installed {
             ("stopped", String::new())
         } else if readiness.service_running
             && let Some(svc) = &svc_status
@@ -1594,11 +1759,13 @@ impl LocalServer {
                 .filter(|s| !s.is_empty())
                 .or(previous.exclusive_domain),
             owner_sid: previous.owner_sid.or_else(|| current_user_sid().ok()),
+            direct_mode: draft.direct_mode.unwrap_or(previous.direct_mode),
             config_schema_version: previous.config_schema_version,
         };
 
         let (_, state_dir) = self.active_paths();
         write_json_atomic(&state_dir.join(SERVER_CONFIG_FILE), &next)?;
+        let _ = self.reconcile_direct_host(&next);
 
         self.snapshot()
     }
@@ -1948,6 +2115,8 @@ mod tests {
             user_root: temp.path().join("server"),
             cached_pairing: Mutex::new(None),
             watcher: Mutex::new(None),
+            direct_host: Mutex::new(None),
+            direct_host_error: Mutex::new(None),
             op_lock: Mutex::new(()),
         };
         let (_, state_dir) = (

@@ -87,6 +87,10 @@ export class DesktopGateway implements ClientGateway {
       ),
     openPrivacySettings: (pane) =>
       invoke('open_macos_privacy_settings', { pane }),
+    installVirtualHid: async () =>
+      localServerSnapshotSchema.parse(
+        await invoke('install_macos_virtual_hid'),
+      ),
     subscribeOpen: async (listener) =>
       listen('open-local-server', () => listener()),
     subscribeChanged: async (listener) =>

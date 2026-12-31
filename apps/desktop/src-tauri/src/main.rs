@@ -242,6 +242,8 @@ fn main() {
                 macos_local_server::reset_local_server_service,
                 #[cfg(target_os = "macos")]
                 macos_local_server::open_macos_privacy_settings,
+                #[cfg(target_os = "macos")]
+                macos_local_server::install_macos_virtual_hid,
             ])
             .build(tauri::generate_context!())?
             .run(|app, event| {

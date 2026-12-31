@@ -478,7 +478,9 @@ async fn run_client_loop(
     let mut active_ctrl_tx: Option<mpsc::Sender<ControlRequest>> = None;
     let mut active_input_tx: Option<mpsc::Sender<InputRequest>> = None;
     let mut active_conn_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut next_req_id = 1u64;
+    // Keep out-of-band request IDs disjoint from `ClientCore`'s internal low
+    // request IDs (1, 2, 3...) used for `ListWindows`, `ListDisplays`, `ListApps`, etc.
+    let mut next_req_id = 1_000_000u64;
 
     let publish = |core: &ClientCore| {
         let snap = MacEmbeddedDirectory::from_core(core);

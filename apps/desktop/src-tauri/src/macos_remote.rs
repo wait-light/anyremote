@@ -6,7 +6,9 @@
 
 use crate::{
     host::{Host, authorize},
-    model::{Application, Backend, Capabilities, RemoteDisplay, RemoteWindow, TrayCatalogState},
+    model::{
+        Application, Backend, Capabilities, Mapping, RemoteDisplay, RemoteWindow, TrayCatalogState,
+    },
     profiles::{Profile, ProfileDraft, ProfileStore, RemoteAppearance},
 };
 use anyremote_client_core::platform::{
@@ -238,6 +240,7 @@ impl MacRemotes {
         let mut backends = Vec::new();
         let mut applications = Vec::new();
         let mut windows = Vec::new();
+        let mut mappings = Vec::new();
         let mut displays = Vec::new();
 
         for entry in guard.values() {
@@ -264,25 +267,67 @@ impl MacRemotes {
                 compatibility: None,
             });
 
+            let mut backend_apps: HashMap<u64, Application> = HashMap::new();
             for app_info in &snap.apps {
-                applications.push(Application {
-                    id: format!("{backend_id}:app:{}", app_info.app_id),
-                    backend_id: backend_id.clone(),
-                    name: app_info.label.clone(),
-                    kind: "app".into(),
-                    icon_url: None,
-                    capabilities: Capabilities {
-                        media: false,
-                        progress: false,
+                backend_apps.insert(
+                    app_info.app_id,
+                    Application {
+                        id: format!("{backend_id}:app:{}", app_info.app_id),
+                        backend_id: backend_id.clone(),
+                        name: app_info.label.clone(),
+                        kind: "app".into(),
+                        icon_url: None,
+                        capabilities: Capabilities {
+                            media: false,
+                            progress: false,
+                        },
                     },
-                });
+                );
             }
 
-            for win in &snap.windows {
+            for win in snap.windows.iter().filter(|info| {
+                info.role == anyremote_session::WindowRole::Independent
+                    && !info.transient_popup
+                    && !info.floating_overlay
+                    && (info.visible || info.minimized)
+            }) {
+                // Windows hosts may return windows whose `app_id` is not present in
+                // `ListApps`. Synthesize a matching `Application` entry so the UI's
+                // `windowEntries()` never drops those windows as orphans.
+                let app = backend_apps.entry(win.app_id).or_insert_with(|| {
+                    let name = win
+                        .app_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("进程 {}", win.process_id));
+                    Application {
+                        id: format!("{backend_id}:app:{}", win.app_id),
+                        backend_id: backend_id.clone(),
+                        name,
+                        kind: "generic".into(),
+                        icon_url: None,
+                        capabilities: Capabilities {
+                            media: false,
+                            progress: false,
+                        },
+                    }
+                });
+                let win_ui_id = format!("{backend_id}:win:{}", win.window_id);
+                if snap.mapped_window == Some(win.window_id) {
+                    mappings.push(Mapping {
+                        window_id: win_ui_id.clone(),
+                    });
+                }
                 windows.push(RemoteWindow {
-                    id: format!("{backend_id}:win:{}", win.window_id),
-                    application_id: format!("{backend_id}:app:{}", win.app_id),
-                    title: win.title.clone(),
+                    id: win_ui_id,
+                    application_id: app.id.clone(),
+                    title: if win.title.trim().is_empty() {
+                        app.name.clone()
+                    } else {
+                        win.title.clone()
+                    },
                     subtitle: win.app_name.clone().unwrap_or_default(),
                     opening: false,
                     progress: None,
@@ -290,6 +335,7 @@ impl MacRemotes {
                     aspect_size: None,
                 });
             }
+            applications.extend(backend_apps.into_values());
 
             for disp in &snap.displays {
                 let w = disp.bounds[2].saturating_sub(disp.bounds[0]).max(0) as u32;
@@ -313,6 +359,7 @@ impl MacRemotes {
                 dir.backends = backends;
                 dir.applications = applications;
                 dir.windows = windows;
+                dir.mappings = mappings;
                 dir.displays = displays;
                 Ok(())
             });

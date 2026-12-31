@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod authority;
 pub mod clipboard;
+pub mod hid_broker;
 pub mod input;
 pub mod media;
 pub mod observer;
@@ -14,6 +15,10 @@ pub mod text;
 pub use audio::{MacAudioCaptureBackend, MacAudioPacketizer};
 pub use authority::MacSessionAuthority;
 pub use clipboard::{ClipboardSyncState, HostPasteboard, MacHostClipboard};
+pub use hid_broker::{
+    DEFAULT_HID_BROKER_SOCKET, HID_BROKER_SOCKET_ENV, HidBrokerClient, HidBrokerCommand,
+    HidBrokerReply, HidMouseButton,
+};
 pub use input::{MacInputInjector, hid_to_macos_vk};
 pub use media::MacHostMediaPipeline;
 pub use observer::{MacDesktopObserver, MacDisplayHandle, MacWindowHandle};

@@ -7,7 +7,9 @@
 
 use crate::host::authorize;
 use anyremote_host_core::SessionAuthority;
-use anyremote_host_macos::{ConnectedClientInfo, MacHostServer, MacSessionAuthority};
+use anyremote_host_macos::{
+    ConnectedClientInfo, HidBrokerClient, MacHostServer, MacSessionAuthority,
+};
 use anyremote_session::{Identity, ServerTrust, format_pairing_uri, pairing::unix_now_ms};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -55,6 +57,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub owner_sid: Option<String>,
     #[serde(default)]
+    pub direct_mode: bool,
+    #[serde(default)]
     pub config_schema_version: u32,
 }
 
@@ -100,6 +104,7 @@ impl Default for ServerConfig {
             exclusive_user: std::env::var("USER").ok(),
             exclusive_domain: None,
             owner_sid: None,
+            direct_mode: false,
             config_schema_version: 3,
         }
     }
@@ -115,6 +120,8 @@ pub struct ServerConfigDraft {
     pub exclusive_user: Option<String>,
     #[serde(default)]
     pub exclusive_domain: Option<String>,
+    #[serde(default)]
+    pub direct_mode: Option<bool>,
     #[serde(default)]
     pub auto_start_user_login: Option<bool>,
 }
@@ -175,6 +182,14 @@ pub struct ExclusiveReadiness {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MacosVirtualHidStatus {
+    pub driver_installed: bool,
+    pub broker_running: bool,
+    pub pointing_ready: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalServerSnapshot {
     pub config: ServerConfig,
     pub default_server_name: String,
@@ -189,6 +204,7 @@ pub struct LocalServerSnapshot {
     pub active_pairing: Option<ActivePairingView>,
     pub authorized_clients: Vec<AuthorizedClientView>,
     pub exclusive_readiness: ExclusiveReadiness,
+    pub macos_virtual_hid: MacosVirtualHidStatus,
 }
 
 struct RunningHost {
@@ -510,6 +526,7 @@ impl MacLocalServer {
                 installed_host_build: Some("macos-host".to_owned()),
                 bundled_app_version: env!("CARGO_PKG_VERSION").to_owned(),
             },
+            macos_virtual_hid: probe_macos_virtual_hid(),
             config,
         })
     }
@@ -896,12 +913,17 @@ pub(crate) async fn open_macos_privacy_settings(
                 ) -> *const std::ffi::c_void;
                 fn CFRelease(cf: *const std::ffi::c_void);
             }
+            #[link(name = "CoreGraphics", kind = "framework")]
+            unsafe extern "C" {
+                fn CGRequestPostEventAccess() -> bool;
+            }
             #[link(name = "ApplicationServices", kind = "framework")]
             unsafe extern "C" {
                 static kAXTrustedCheckOptionPrompt: *const std::ffi::c_void;
                 fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
             }
-            // SAFETY: Creates a 1-entry CFDictionary `{ kAXTrustedCheckOptionPrompt: true }` and releases it.
+            // SAFETY: Creates a 1-entry CFDictionary `{ kAXTrustedCheckOptionPrompt: true }`,
+            // triggers both Accessibility and PostEvent TCC registration, and releases the dict.
             unsafe {
                 let keys = [kAXTrustedCheckOptionPrompt];
                 let values = [kCFBooleanTrue];
@@ -917,6 +939,7 @@ pub(crate) async fn open_macos_privacy_settings(
                     let _ = AXIsProcessTrustedWithOptions(dict);
                     CFRelease(dict);
                 }
+                let _ = CGRequestPostEventAccess();
             }
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         }
@@ -931,6 +954,124 @@ pub(crate) async fn open_macos_privacy_settings(
         .spawn()
         .map_err(|e| format!("failed to open macOS System Settings: {e}"))?;
     Ok(())
+}
+
+fn probe_macos_virtual_hid() -> MacosVirtualHidStatus {
+    let driver_installed =
+        Path::new("/Applications/.Karabiner-VirtualHIDDevice-Manager.app").exists();
+    let mut client = HidBrokerClient::default();
+    let (broker_running, pointing_ready) = match client.ping() {
+        Some((_backend, ready)) => (true, ready),
+        None => (false, false),
+    };
+    MacosVirtualHidStatus {
+        driver_installed,
+        broker_running,
+        pointing_ready,
+    }
+}
+
+fn shell_quote(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn locate_bundled_hid_installer() -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
+    let exe_dir = exe.parent().ok_or("invalid executable path")?;
+    let contents_dir = exe_dir.parent();
+
+    let mut script_candidates: Vec<PathBuf> = Vec::new();
+    let mut broker_candidates: Vec<PathBuf> = Vec::new();
+    let mut pkg_candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(contents) = contents_dir {
+        script_candidates.push(contents.join("Resources/Install-MacOsInputBroker.sh"));
+        broker_candidates.push(contents.join("Helpers/anyremote-macos-input-broker"));
+        pkg_candidates
+            .push(contents.join("Resources/Karabiner-DriverKit-VirtualHIDDevice-8.0.0.pkg"));
+    }
+
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent());
+    if let Some(root) = manifest_root {
+        script_candidates.push(root.join("scripts/Install-MacOsInputBroker.sh"));
+        broker_candidates
+            .push(root.join("apps/macos-input-broker/target/release/anyremote-macos-input-broker"));
+        pkg_candidates.push(root.join("artifacts/Karabiner-DriverKit-VirtualHIDDevice-8.0.0.pkg"));
+    }
+
+    let script = script_candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or("未找到 Install-MacOsInputBroker.sh 安装脚本，请重新打包 AnyRemote.app。")?;
+    let broker = broker_candidates.into_iter().find(|p| p.is_file()).ok_or(
+        "未找到 anyremote-macos-input-broker 可执行文件，请重新运行 Build-MacOsRelease.sh。",
+    )?;
+    let pkg = pkg_candidates.into_iter().find(|p| p.is_file());
+    Ok((script, broker, pkg))
+}
+
+/// One-click privileged setup for the macOS Virtual HID stack (Karabiner DriverKit
+/// `.pkg` + `anyremote-macos-input-broker` + `LaunchDaemon`s).
+#[tauri::command]
+pub(crate) async fn install_macos_virtual_hid(
+    view: WebviewWindow,
+    server: State<'_, MacLocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    let (script, broker, pkg) = locate_bundled_hid_installer()?;
+
+    let mut shell_cmd = format!(
+        "/bin/bash {} --broker {}",
+        shell_quote(&script),
+        shell_quote(&broker)
+    );
+    if let Some(pkg_path) = pkg {
+        shell_cmd.push_str(&format!(" --pkg {}", shell_quote(&pkg_path)));
+    }
+    let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let osa_script = format!("do shell script \"{escaped}\" with administrator privileges");
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new("/usr/bin/osascript")
+                .arg("-e")
+                .arg(osa_script)
+                .output()
+        }),
+    )
+    .await
+    .map_err(|_| "安装 macOS 虚拟 HID 驱动超时，请检查系统设置中的扩展授权弹窗后重试。".to_owned())?
+    .map_err(|e| format!("installer task failed: {e}"))?
+    .map_err(|e| format!("failed to launch macOS privilege prompt: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() {
+            "安装 macOS 虚拟 HID 驱动已取消或失败。".to_owned()
+        } else {
+            format!("安装 macOS 虚拟 HID 驱动失败：{detail}")
+        });
+    }
+
+    // Give LaunchDaemon a moment to bind `/tmp/anyremote-macos-hid.sock` and initialize.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let hid = probe_macos_virtual_hid();
+    if !hid.pointing_ready {
+        // macOS only shows the DriverKit approval modal once; open Login Items &
+        // Extensions directly so the user can toggle the Driver Extension on.
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+            .spawn();
+    }
+    server.emit_changed(view.app_handle());
+    server.snapshot()
 }
 
 #[cfg(test)]

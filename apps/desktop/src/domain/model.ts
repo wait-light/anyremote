@@ -88,6 +88,7 @@ export const serverConfigSchema = z.object({
   exclusiveUser: z.string().nullable().optional(),
   exclusiveDomain: z.string().nullable().optional(),
   ownerSid: z.string().nullable().optional(),
+  directMode: z.boolean().optional(),
 });
 export type ServerConfig = z.infer<typeof serverConfigSchema>;
 
@@ -101,6 +102,7 @@ export interface ServerConfigDraft {
   allowPasskey: boolean;
   exclusiveUser?: string | null;
   exclusiveDomain?: string | null;
+  directMode?: boolean;
   autoStartUserLogin?: boolean;
 }
 
@@ -149,6 +151,13 @@ export const localServerStatusSchema = z.enum([
 ]);
 export type LocalServerStatus = z.infer<typeof localServerStatusSchema>;
 
+export const macosVirtualHidSchema = z.object({
+  driverInstalled: z.boolean(),
+  brokerRunning: z.boolean(),
+  pointingReady: z.boolean(),
+});
+export type MacosVirtualHidStatus = z.infer<typeof macosVirtualHidSchema>;
+
 export const localServerSnapshotSchema = z.object({
   config: serverConfigSchema,
   defaultServerName: z.string().optional(),
@@ -163,6 +172,7 @@ export const localServerSnapshotSchema = z.object({
   activePairing: activePairingViewSchema.nullable(),
   authorizedClients: z.array(authorizedClientViewSchema),
   exclusiveReadiness: exclusiveReadinessSchema,
+  macosVirtualHid: macosVirtualHidSchema.optional(),
 });
 export type LocalServerSnapshot = z.infer<typeof localServerSnapshotSchema>;
 

@@ -27,6 +27,7 @@ function toDraft(
     allowPasskey: snapshot.config.allowPasskey,
     exclusiveUser: snapshot.config.exclusiveUser ?? undefined,
     exclusiveDomain: snapshot.config.exclusiveDomain ?? undefined,
+    directMode: snapshot.config.directMode ?? false,
     ...overrides,
   };
 }
@@ -192,8 +193,12 @@ export function ServerPanel({
 
   const isMacOsHost =
     snapshot?.exclusiveReadiness.installedHostBuild === 'macos-host';
+  const isDirectMode = Boolean(snapshot?.config.directMode);
   const needsExclusiveSetup =
-    !!snapshot && !snapshot.exclusiveReadiness.ready && !isMacOsHost;
+    !!snapshot &&
+    !snapshot.exclusiveReadiness.ready &&
+    !isMacOsHost &&
+    !isDirectMode;
   const needsMacPermissions =
     !!snapshot && isMacOsHost && !snapshot.exclusiveReadiness.ready;
   useEffect(() => {
@@ -336,6 +341,37 @@ export function ServerPanel({
             </div>
           )}
 
+          {snapshot?.macosVirtualHid &&
+            !snapshot.macosVirtualHid.pointingReady &&
+            localServer.installVirtualHid && (
+              <div role="status" className="server-banner">
+                <span>
+                  {snapshot.macosVirtualHid.driverInstalled &&
+                  snapshot.macosVirtualHid.brokerRunning
+                    ? '虚拟 HID 驱动已安装，请在 macOS「系统设置 → 通用 → 登录项与扩展」中允许 Karabiner DriverKit 扩展后刷新。'
+                    : '启用虚拟 HID 驱动后，远端桌面可原生点击 macOS Dock、顶部菜单栏与控制中心。'}
+                </span>
+                <div className="server-hero-actions">
+                  <button
+                    type="button"
+                    className="launcher-footer-button launcher-primary"
+                    disabled={working}
+                    onClick={() =>
+                      void runOp(
+                        () => localServer.installVirtualHid!(),
+                        '虚拟 HID 驱动安装命令已执行，如弹出系统扩展提示请在系统设置中允许。',
+                        true,
+                      )
+                    }
+                  >
+                    {snapshot.macosVirtualHid.driverInstalled
+                      ? '重新激活虚拟 HID'
+                      : '一键启用虚拟 HID 驱动'}
+                  </button>
+                </div>
+              </div>
+            )}
+
           {snapshot && (
             <>
               <section
@@ -440,36 +476,62 @@ export function ServerPanel({
                 </div>
               </section>
 
-              <section
-                className="server-section"
-                aria-labelledby={`${id}-mode`}
-              >
-                <div className="server-section-header">
-                  <h2 id={`${id}-mode`} className="server-section-title">
-                    {t.server.sectionExclusiveTitle}
-                  </h2>
-                  {!needsExclusiveSetup && (
-                    <button
-                      type="button"
-                      className="server-collapse-toggle"
-                      aria-expanded={showServiceForm}
-                      onClick={() => {
-                        setConfirmingReset(false);
-                        setEditingService((open) => !open);
-                      }}
-                    >
-                      {showServiceForm
-                        ? t.server.hideServiceSetup
-                        : t.server.editServiceSetup}
-                      {showServiceForm ? (
-                        <ChevronUp aria-hidden="true" />
-                      ) : (
-                        <ChevronDown aria-hidden="true" />
+              {!isMacOsHost && (
+                <section
+                  className="server-section"
+                  aria-labelledby={`${id}-mode`}
+                >
+                  <div className="server-section-header">
+                    <h2 id={`${id}-mode`} className="server-section-title">
+                      {isDirectMode
+                        ? '直连当前桌面模式（无需 Windows 密码）'
+                        : t.server.sectionExclusiveTitle}
+                    </h2>
+                    <div className="server-hero-actions">
+                      <button
+                        type="button"
+                        className="launcher-footer-button"
+                        disabled={working}
+                        onClick={() =>
+                          updateConfig({ directMode: !isDirectMode })
+                        }
+                      >
+                        {isDirectMode
+                          ? '切换到独占虚拟屏模式'
+                          : '切换到无密码直连模式'}
+                      </button>
+                      {!isDirectMode && !needsExclusiveSetup && (
+                        <button
+                          type="button"
+                          className="server-collapse-toggle"
+                          aria-expanded={showServiceForm}
+                          onClick={() => {
+                            setConfirmingReset(false);
+                            setEditingService((open) => !open);
+                          }}
+                        >
+                          {showServiceForm
+                            ? t.server.hideServiceSetup
+                            : t.server.editServiceSetup}
+                          {showServiceForm ? (
+                            <ChevronUp aria-hidden="true" />
+                          ) : (
+                            <ChevronDown aria-hidden="true" />
+                          )}
+                        </button>
                       )}
-                    </button>
-                  )}
-                </div>
-                <div className="server-card server-service-card">
+                    </div>
+                  </div>
+                  {isDirectMode ? (
+                    <div className="server-card server-service-card">
+                      <p className="server-hero-detail">
+                        直接共享当前已登录的 Windows 交互桌面，无需设置 Windows
+                        账户密码或安装独占系统服务；关闭 AnyRemote
+                        客户端后被控服务会随之停止。
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="server-card server-service-card">
                   <div className="server-readiness-grid">
                     <div className="server-readiness-item">
                       <span>{t.server.readinessService}</span>
@@ -707,7 +769,9 @@ export function ServerPanel({
                     </div>
                   )}
                 </div>
-              </section>
+                  )}
+                </section>
+              )}
 
               <section
                 className="server-section"

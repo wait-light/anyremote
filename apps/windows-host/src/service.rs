@@ -1270,6 +1270,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         match &mut active {
             Some(ActiveChild::ExclusiveStandby(gate)) => {
                 if !config.enabled
+                    || config.direct_mode
                     || gate.listen_address != config.effective_listen_address()
                     || gate.server_name != config.effective_server_name()
                 {
@@ -1299,6 +1300,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                 ..
             }) => {
                 let needs_restart = !config.enabled
+                    || config.direct_mode
                     || run.config_snapshot.effective_listen_address()
                         != config.effective_listen_address();
                 if needs_restart {
@@ -1364,7 +1366,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
             None => {}
         }
 
-        if !config.enabled {
+        if !config.enabled || config.direct_mode {
             exclusive_wake_pending = false;
             wake_allowed_at = None;
             last_error = None;

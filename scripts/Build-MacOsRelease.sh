@@ -51,6 +51,10 @@ cargo build --manifest-path "$ROOT_DIR/apps/desktop/src-tauri/Cargo.toml" \
   --features tauri/custom-protocol \
   --locked
 
+echo "==> Building macOS Virtual HID input broker"
+cargo build --manifest-path "$ROOT_DIR/apps/macos-input-broker/Cargo.toml" \
+  --release
+
 if [[ "$SKIP_BUNDLE" -eq 0 ]]; then
   echo "==> Bundling macOS Tauri release ($BUNDLES)"
   (
@@ -60,6 +64,32 @@ if [[ "$SKIP_BUNDLE" -eq 0 ]]; then
 
   APP_BUNDLE="$ROOT_DIR/apps/desktop/src-tauri/target/release/bundle/macos/AnyRemote.app"
   if [[ -d "$APP_BUNDLE" ]]; then
+    BROKER_BIN="$ROOT_DIR/apps/macos-input-broker/target/release/anyremote-macos-input-broker"
+    if [[ -x "$BROKER_BIN" ]]; then
+      mkdir -p "$APP_BUNDLE/Contents/Helpers"
+      cp "$BROKER_BIN" "$APP_BUNDLE/Contents/Helpers/anyremote-macos-input-broker"
+      chmod 755 "$APP_BUNDLE/Contents/Helpers/anyremote-macos-input-broker"
+    fi
+    if [[ -f "$ROOT_DIR/scripts/Install-MacOsInputBroker.sh" ]]; then
+      mkdir -p "$APP_BUNDLE/Contents/Resources"
+      cp "$ROOT_DIR/scripts/Install-MacOsInputBroker.sh" "$APP_BUNDLE/Contents/Resources/Install-MacOsInputBroker.sh"
+      chmod 755 "$APP_BUNDLE/Contents/Resources/Install-MacOsInputBroker.sh"
+    fi
+    KARABINER_PKG_NAME="Karabiner-DriverKit-VirtualHIDDevice-8.0.0.pkg"
+    KARABINER_PKG_URL="https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/releases/download/v8.0.0/${KARABINER_PKG_NAME}"
+    KARABINER_PKG="${ANYREMOTE_KARABINER_PKG:-$ROOT_DIR/artifacts/${KARABINER_PKG_NAME}}"
+    if [[ ! -f "$KARABINER_PKG" ]]; then
+      echo "==> Downloading ${KARABINER_PKG_NAME} into $(dirname "$KARABINER_PKG")"
+      mkdir -p "$(dirname "$KARABINER_PKG")"
+      /usr/bin/curl -fsSL --retry 2 -o "${KARABINER_PKG}.part" "$KARABINER_PKG_URL"
+      mv "${KARABINER_PKG}.part" "$KARABINER_PKG"
+    fi
+    if [[ -f "$KARABINER_PKG" ]]; then
+      echo "==> Embedding $(basename "$KARABINER_PKG") into AnyRemote.app/Contents/Resources/"
+      mkdir -p "$APP_BUNDLE/Contents/Resources"
+      cp "$KARABINER_PKG" "$APP_BUNDLE/Contents/Resources/${KARABINER_PKG_NAME}"
+    fi
+
     SIGN_ID="${ANYREMOTE_MACOS_SIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-}}"
     if [[ -z "$SIGN_ID" ]]; then
       SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \

@@ -57,6 +57,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub owner_sid: Option<String>,
     #[serde(default)]
+    pub direct_mode: bool,
+    #[serde(default)]
     pub config_schema_version: u32,
 }
 
@@ -101,6 +103,7 @@ impl Default for ServerConfig {
             exclusive_user: None,
             exclusive_domain: None,
             owner_sid: None,
+            direct_mode: false,
             config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
         }
     }

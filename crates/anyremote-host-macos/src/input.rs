@@ -1,6 +1,7 @@
 //! macOS input injector implementing `anyremote-input`'s [`KeyboardBackend`]
 //! and [`ButtonBackend`] over CoreGraphics `CGEventPost`.
 
+use crate::hid_broker::HidBrokerClient;
 use anyremote_host_core::HostError;
 use anyremote_input::{Button, ButtonBackend, KeyIdentity, KeyboardBackend, PhysicalKey};
 
@@ -11,8 +12,11 @@ mod native {
 
     type CGEventRef = *mut c_void;
     type CGEventSourceRef = *const c_void;
-    // kCGSessionEventTap (1) works reliably for non-root GUI apps on macOS 15/27
-    // where kCGHIDEventTap (0) can be dropped when PostEvent TCC is not granted.
+    // Prefer `kCGHIDEventTap` (0) whenever CoreGraphics PostEvent access is granted
+    // so WindowServer routes synthetic clicks natively through the HID pipeline to
+    // the Menu Bar, Control Center, Dock, and unfocused windows. Fall back to
+    // `kCGSessionEventTap` (1) only when PostEvent TCC is not yet granted.
+    const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_EVENT_SOURCE_STATE_COMBINED: i32 = 0;
     const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
@@ -89,6 +93,18 @@ mod native {
         unsafe { CGPreflightPostEventAccess() }
     }
 
+    pub(super) fn select_event_tap(has_post_event_access: bool) -> u32 {
+        if has_post_event_access {
+            K_CG_HID_EVENT_TAP
+        } else {
+            K_CG_SESSION_EVENT_TAP
+        }
+    }
+
+    fn preferred_event_tap() -> u32 {
+        select_event_tap(post_event_access())
+    }
+
     // kCGMouseEventClickState = 1
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
     // kCGMouseEventNumber = 0
@@ -151,13 +167,19 @@ mod native {
     }
 
     pub(super) fn ensure_accessibility() -> Result<(), HostError> {
-        // SAFETY: Read-only Accessibility & PostEvent trust queries.
-        let trusted = unsafe { AXIsProcessTrusted() || CGPreflightPostEventAccess() };
-        if trusted {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static REQUESTED_POST_EVENT: AtomicBool = AtomicBool::new(false);
+        // SAFETY: Read-only Accessibility trust query.
+        let ax_trusted = unsafe { AXIsProcessTrusted() };
+        // SAFETY: Read-only CoreGraphics PostEvent TCC query.
+        let post_trusted = unsafe { CGPreflightPostEventAccess() };
+        if !post_trusted && !REQUESTED_POST_EVENT.swap(true, Ordering::AcqRel) {
+            // SAFETY: Triggers one-time PostEvent TCC registration if not yet granted.
+            let _ = unsafe { CGRequestPostEventAccess() };
+        }
+        if ax_trusted || post_trusted {
             Ok(())
         } else {
-            // SAFETY: Triggers system prompt if not yet granted.
-            let _ = unsafe { CGRequestPostEventAccess() };
             Err(HostError::PermissionDenied {
                 capability: "macos_accessibility",
                 source: None,
@@ -184,7 +206,7 @@ mod native {
                     "CGEventCreateKeyboardEvent failed".into(),
                 ));
             }
-            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+            CGEventPost(preferred_event_tap(), ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -210,13 +232,13 @@ mod native {
                     ));
                 }
                 CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
-                CGEventPost(K_CG_SESSION_EVENT_TAP, down);
+                CGEventPost(preferred_event_tap(), down);
                 CFRelease(down.cast());
 
                 let up = CGEventCreateKeyboardEvent(src, 0, false);
                 if !up.is_null() {
                     CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
-                    CGEventPost(K_CG_SESSION_EVENT_TAP, up);
+                    CGEventPost(preferred_event_tap(), up);
                     CFRelease(up.cast());
                 }
             }
@@ -269,7 +291,7 @@ mod native {
             }
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state.max(1));
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, event_number);
-            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+            CGEventPost(preferred_event_tap(), ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -307,7 +329,7 @@ mod native {
             if let Some(event_number) = event_number {
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, event_number);
             }
-            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+            CGEventPost(preferred_event_tap(), ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -337,7 +359,7 @@ mod native {
                     "CGEventCreateScrollWheelEvent2 failed".into(),
                 ));
             }
-            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
+            CGEventPost(preferred_event_tap(), ev);
             CFRelease(ev.cast());
         }
         Ok(())
@@ -460,15 +482,19 @@ pub fn hid_to_macos_vk(key: PhysicalKey) -> Option<u16> {
     })
 }
 
-/// macOS `KeyboardBackend` & `ButtonBackend` backed by CoreGraphics `CGEventPost`.
+/// macOS `KeyboardBackend` & `ButtonBackend` backed by CoreGraphics `CGEventPost`,
+/// automatically upgrading mouse buttons, drags, and scroll events to hardware-level
+/// virtual HID injection whenever `macos-input-broker` is available.
 #[derive(Default)]
 pub struct MacInputInjector {
     cursor_pt: [f64; 2],
+    cursor_initialized: bool,
     last_click_at: Option<std::time::Instant>,
     last_click_pt: [f64; 2],
     click_state: i64,
     mouse_event_number: i64,
     button_event_numbers: [i64; Button::ALL.len()],
+    hid_broker: HidBrokerClient,
 }
 
 impl MacInputInjector {
@@ -505,10 +531,31 @@ impl MacInputInjector {
 
     pub fn set_cursor_point(&mut self, point_pt: [f64; 2]) {
         self.cursor_pt = point_pt;
+        self.cursor_initialized = true;
+    }
+
+    fn pointer_changed(&self, point_pt: [f64; 2]) -> bool {
+        !self.cursor_initialized
+            || (self.cursor_pt[0] - point_pt[0]).abs() > 0.25
+            || (self.cursor_pt[1] - point_pt[1]).abs() > 0.25
     }
 
     pub fn move_pointer(&mut self, point_pt: [f64; 2], left_drag: bool) -> Result<(), HostError> {
+        let prev = self.cursor_pt;
+        let moved = self.pointer_changed(point_pt);
         self.cursor_pt = point_pt;
+        self.cursor_initialized = true;
+        if left_drag {
+            let dx = (point_pt[0] - prev[0]).round() as i32;
+            let dy = (point_pt[1] - prev[1]).round() as i32;
+            if self.hid_broker.try_move_relative(dx, dy) {
+                return Ok(());
+            }
+        } else if !moved {
+            // Skip redundant `CGWarpMouseCursorPosition` + `MouseMoved` right before a
+            // click when the cursor is already hovering at the target coordinates.
+            return Ok(());
+        }
         let drag_event_number = left_drag
             .then(|| self.button_event_numbers[Button::Left as usize])
             .filter(|number| *number > 0);
@@ -524,6 +571,18 @@ impl MacInputInjector {
     }
 
     pub fn scroll(&mut self, delta: i32, horizontal: bool) -> Result<(), HostError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let lines = if delta > 0 {
+            (delta / 40).clamp(1, 32) as i8
+        } else {
+            (delta / 40).clamp(-32, -1) as i8
+        };
+        let (v, h) = if horizontal { (0, lines) } else { (lines, 0) };
+        if self.hid_broker.try_scroll(v, h) {
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         {
             native::post_scroll(delta, horizontal)
@@ -635,6 +694,9 @@ impl ButtonBackend for MacInputInjector {
         }
         let click_state = self.click_state.max(1);
         let index = button as usize;
+        if self.hid_broker.try_set_button(button, down) {
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         {
             let event_number = if down {
@@ -682,5 +744,22 @@ mod tests {
         assert_eq!(native::advance_mouse_event_number(0, 41), 42);
         assert_eq!(native::advance_mouse_event_number(42, 41), 43);
         assert_eq!(native::advance_mouse_event_number(43, 50), 51);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prefers_hid_event_tap_when_post_event_access_is_granted() {
+        assert_eq!(native::select_event_tap(true), 0);
+        assert_eq!(native::select_event_tap(false), 1);
+    }
+
+    #[test]
+    fn pointer_changed_detects_initial_origin_and_skips_redundant_same_point() {
+        let mut injector = MacInputInjector::new();
+        assert!(injector.pointer_changed([0.0, 0.0]));
+        injector.set_cursor_point([0.0, 0.0]);
+        assert!(!injector.pointer_changed([0.0, 0.0]));
+        assert!(!injector.pointer_changed([0.2, 0.2]));
+        assert!(injector.pointer_changed([1.0, 0.0]));
     }
 }

@@ -182,27 +182,20 @@ mod native {
     }
 
     pub(super) fn window_at_point(x: f64, y: f64) -> Option<(u32, [i32; 2])> {
-        // Only a layer-0 app window may be raised. A system surface above it
-        // (Dock, menu bar) can have a full-screen transparent CGWindow, so the
-        // CGWindow layer list alone cannot tell whether the app window is the
-        // actual click target. Cross-check the Accessibility hit test first.
-        let hit_pid = accessibility_pid_at_point(x, y);
-
         // SAFETY: Queries CoreGraphics for visible non-desktop windows in front-to-back z-order.
         let list = unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) };
         if list.is_null() {
             return None;
         }
-        let mut found = None;
+        let self_pid = std::process::id() as i64;
+        let mut candidate: Option<(u32, [i32; 2])> = None;
+        let mut hit_self_window = false;
         // SAFETY: Iterates front-to-back over visible windows and releases `list`.
         unsafe {
             let count = CFArrayGetCount(list);
             for i in 0..count {
                 let dict = CFArrayGetValueAtIndex(list, i);
                 if dict.is_null() {
-                    continue;
-                }
-                if dict_i64(dict, c"kCGWindowLayer").unwrap_or(-1) != 0 {
                     continue;
                 }
                 let alpha = dict_f64(dict, c"kCGWindowAlpha").unwrap_or(1.0);
@@ -212,23 +205,29 @@ mod native {
                 let Some(rect) = dict_rect(dict, c"kCGWindowBounds") else {
                     continue;
                 };
-                if x >= rect.origin.x
+                if !(x >= rect.origin.x
                     && x < rect.origin.x + rect.size.width
                     && y >= rect.origin.y
-                    && y < rect.origin.y + rect.size.height
-                    && let Some(pid) = dict_i64(dict, c"kCGWindowOwnerPID")
-                    && pid > 0
+                    && y < rect.origin.y + rect.size.height)
                 {
-                    if hit_pid.is_some_and(|hit| hit != pid as u32) {
-                        // The actual hit is above this layer-0 window: do not
-                        // skip it and activate an unrelated app underneath the
-                        // Dock, menu bar, or another app's popup.
-                        break;
-                    }
-                    if pid == std::process::id() as i64 {
-                        break;
-                    }
-                    found = Some((
+                    continue;
+                }
+                let Some(pid) = dict_i64(dict, c"kCGWindowOwnerPID") else {
+                    continue;
+                };
+                if pid == self_pid {
+                    // Never invoke `AXUIElementCopyElementAtPosition` off the main
+                    // thread when the hit lands on AnyRemote's own WebView window:
+                    // AppKit/WebKit dispatches in-process AX hit-tests synchronously
+                    // on the caller thread and trips `_dispatch_assert_queue_fail`.
+                    hit_self_window = true;
+                    break;
+                }
+                if dict_i64(dict, c"kCGWindowLayer").unwrap_or(-1) != 0 {
+                    continue;
+                }
+                if pid > 0 {
+                    candidate = Some((
                         pid as u32,
                         [rect.origin.x.round() as i32, rect.origin.y.round() as i32],
                     ));
@@ -237,7 +236,18 @@ mod native {
             }
             CFRelease(list);
         }
-        found
+
+        if hit_self_window {
+            return None;
+        }
+        let (pid, origin) = candidate?;
+        // Cross-check Accessibility hit test only after confirming the point is not
+        // over our own process's window.
+        let hit_pid = accessibility_pid_at_point(x, y);
+        if hit_pid.is_some_and(|hit| hit != pid) {
+            return None;
+        }
+        Some((pid, origin))
     }
 
     pub(super) fn window_exists(window_id: u64) -> bool {

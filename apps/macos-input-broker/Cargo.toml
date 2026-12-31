@@ -1,0 +1,19 @@
+[package]
+name = "anyremote-macos-input-broker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+repository = "https://github.com/vilicvane/anyremote"
+description = "Privileged macOS virtual HID input broker bridging AnyRemote desktop host to Karabiner-DriverKit-VirtualHIDDevice"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+karabiner-driverkit = "0.4"

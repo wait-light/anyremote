@@ -53,10 +53,12 @@ type ClientsChangedCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct MacHostServer {
     server: Server,
     authority: MacSessionAuthority,
-    observer: MacDesktopObserver,
+    observer: Arc<MacDesktopObserver>,
     active_clients: Arc<Mutex<Vec<ConnectedClientInfo>>>,
     on_clients_changed: Option<ClientsChangedCallback>,
 }
+
+const MAX_CONCURRENT_CLIENTS: usize = 16;
 
 struct ActiveClientGuard {
     connection_id: u64,
@@ -133,7 +135,7 @@ impl MacHostServer {
         Ok(Self {
             server,
             authority: MacSessionAuthority::new(),
-            observer: MacDesktopObserver::new(),
+            observer: Arc::new(MacDesktopObserver::new()),
             active_clients: Arc::new(Mutex::new(Vec::new())),
             on_clients_changed: None,
         })
@@ -167,35 +169,79 @@ impl MacHostServer {
 
     /// Event-driven accept & serve loop that runs until `stop` / `shutdown` is triggered
     /// or the QUIC endpoint closes.
+    ///
+    /// Keeps `self.server.accept()` continuously polled while serving active clients so
+    /// incoming online pairing (`anyremote-pair-1`) and additional client connections are
+    /// never blocked behind an already-connected session.
     pub async fn serve_until_shutdown(
         &mut self,
         stop: Arc<AtomicBool>,
         shutdown: Arc<tokio::sync::Notify>,
         next_conn_id: Arc<AtomicU64>,
     ) {
+        let mut clients = tokio::task::JoinSet::new();
+        let live_connections: Arc<Mutex<HashMap<u64, quinn::Connection>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mut accepting = Box::pin(self.server.accept());
         while !stop.load(Ordering::Acquire) {
-            let link = tokio::select! {
-                _ = shutdown.notified() => break,
-                accepted = self.server.accept() => match accepted {
-                    Ok(link) => link,
-                    Err(_) => {
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-            };
-            let cid = next_conn_id.fetch_add(1, Ordering::Relaxed);
-            let conn = link.connection.clone();
             tokio::select! {
-                _ = shutdown.notified() => {
-                    conn.close(0u32.into(), b"server stopped");
-                    break;
+                _ = shutdown.notified() => break,
+                accepted = &mut accepting => {
+                    match accepted {
+                        Ok(link) => {
+                            if clients.len() >= MAX_CONCURRENT_CLIENTS {
+                                link.connection.close(1u32.into(), b"host connection limit");
+                            } else {
+                                let cid = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                                live_connections
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(cid, link.connection.clone());
+                                let observer = self.observer.clone();
+                                let server_fingerprint =
+                                    self.server.trust().server_fingerprint().to_owned();
+                                let active_clients = self.active_clients.clone();
+                                let on_clients_changed = self.on_clients_changed.clone();
+                                let live_conns = live_connections.clone();
+                                clients.spawn(async move {
+                                    let _ = serve_link_session(
+                                        cid,
+                                        link,
+                                        observer,
+                                        server_fingerprint,
+                                        active_clients,
+                                        on_clients_changed,
+                                    )
+                                    .await;
+                                    live_conns
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&cid);
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    }
+                    accepting = Box::pin(self.server.accept());
                 }
-                _ = self.serve_link(cid, link) => {}
+                _ = clients.join_next(), if !clients.is_empty() => {}
             }
         }
+        let open_connections: Vec<quinn::Connection> = live_connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for conn in open_connections {
+            conn.close(0u32.into(), b"server stopped");
+        }
+        clients.abort_all();
+        while clients.join_next().await.is_some() {}
         self.close();
     }
 
@@ -204,405 +250,430 @@ impl MacHostServer {
     /// and `anyremote-input`-backed keyboard/mouse injection with release cleanup.
     pub async fn serve_next_client(&mut self, connection_id: u64) -> Result<()> {
         let link = self.server.accept().await?;
-        self.serve_link(connection_id, link).await
+        serve_link_session(
+            connection_id,
+            link,
+            self.observer.clone(),
+            self.server.trust().server_fingerprint().to_owned(),
+            self.active_clients.clone(),
+            self.on_clients_changed.clone(),
+        )
+        .await
     }
 
-    async fn serve_link(
-        &mut self,
-        connection_id: u64,
-        link: anyremote_session::Link,
-    ) -> Result<()> {
-        let client_info = ConnectedClientInfo {
-            connection_id,
-            fingerprint: link.peer_id.clone(),
-            remote_address: link.connection.remote_address(),
-        };
-        {
-            let mut guard = self
-                .active_clients
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.push(client_info);
-        }
-        if let Some(cb) = &self.on_clients_changed {
-            cb();
-        }
-        let _client_guard = ActiveClientGuard {
-            connection_id,
-            active_clients: self.active_clients.clone(),
-            on_clients_changed: self.on_clients_changed.clone(),
-        };
+    /// Closes the QUIC endpoint.
+    pub fn close(&self) {
+        self.server.close();
+    }
+}
 
-        let media_sender = link.media_sender();
-        let audio_sender = link.audio_sender();
-        let mut ctrl_send = link.control.send;
-        let mut ctrl_recv = link.control.recv;
-        let mut input_send = link.input.send;
-        let mut input_recv = link.input.recv;
+async fn serve_link_session(
+    connection_id: u64,
+    link: anyremote_session::Link,
+    observer: Arc<MacDesktopObserver>,
+    server_fingerprint: String,
+    active_clients: Arc<Mutex<Vec<ConnectedClientInfo>>>,
+    on_clients_changed: Option<ClientsChangedCallback>,
+) -> Result<()> {
+    let client_info = ConnectedClientInfo {
+        connection_id,
+        fingerprint: link.peer_id.clone(),
+        remote_address: link.connection.remote_address(),
+    };
+    {
+        let mut guard = active_clients.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(client_info);
+    }
+    if let Some(cb) = &on_clients_changed {
+        cb();
+    }
+    let _client_guard = ActiveClientGuard {
+        connection_id,
+        active_clients: active_clients.clone(),
+        on_clients_changed: on_clients_changed.clone(),
+    };
 
-        let welcome = ServerEvent::Welcome {
-            version: PROTOCOL_VERSION,
-            session_id: 1,
-            connection_id,
-            clipboard_exchange: false,
-            app_audio: true,
-            app_audio_opus10: true,
-            session_audio: true,
-            microphone: false,
-            microphone_session: false,
-            window_mode_control: false,
-            window_close: false,
-            desktop_text: false,
-            mapped_pointer_gestures: false,
-            mapped_window_layout: false,
-            workspace_displays: false,
-            workspace_launch: false,
-            exclusive_session: false,
-            tray_icons: false,
-            hover_pointer: true,
-            cursor_shape: false,
-            clipboard_sync: true,
-            notifications: false,
-            media_controls: false,
-            window_occlusion: false,
-            video_config: true,
-            tray_audio: false,
-            pointer_input: false,
-            client_telemetry: false,
-            client_identity: false,
-            video_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
-            host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            host_build: Some("macos-host".to_owned()),
-        };
-        write_message(&mut ctrl_send, &welcome).await?;
+    let media_sender = link.media_sender();
+    let audio_sender = link.audio_sender();
+    let mut ctrl_send = link.control.send;
+    let mut ctrl_recv = link.control.recv;
+    let mut input_send = link.input.send;
+    let mut input_recv = link.input.recv;
 
-        let session_status = WindowsSessionInfo {
-            windows_session_id: 1,
-            session_identity: self.server.trust().server_fingerprint().to_owned(),
-            generation: 1,
+    let welcome = ServerEvent::Welcome {
+        version: PROTOCOL_VERSION,
+        session_id: 1,
+        connection_id,
+        clipboard_exchange: false,
+        app_audio: true,
+        app_audio_opus10: true,
+        session_audio: true,
+        microphone: false,
+        microphone_session: false,
+        window_mode_control: false,
+        window_close: false,
+        desktop_text: false,
+        mapped_pointer_gestures: false,
+        mapped_window_layout: false,
+        workspace_displays: false,
+        workspace_launch: false,
+        exclusive_session: false,
+        tray_icons: false,
+        hover_pointer: true,
+        cursor_shape: false,
+        clipboard_sync: true,
+        notifications: false,
+        media_controls: false,
+        window_occlusion: false,
+        video_config: true,
+        tray_audio: false,
+        pointer_input: false,
+        client_telemetry: false,
+        client_identity: false,
+        video_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+        host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        host_build: Some("macos-host".to_owned()),
+    };
+    write_message(&mut ctrl_send, &welcome).await?;
+
+    let session_status = WindowsSessionInfo {
+        windows_session_id: 1,
+        session_identity: server_fingerprint,
+        generation: 1,
+        revision: 1,
+        state: WindowsSessionState::RemoteAllowed,
+        reason: None,
+        cleanup: CleanupResult::Complete,
+    };
+
+    // Publish session authority & input-desktop readiness so `ClientCore`
+    // transitions to `remote_allowed() == true` for both macOS and Windows clients.
+    write_message(
+        &mut ctrl_send,
+        &ServerEvent::WindowsSessionChanged {
+            status: session_status.clone(),
+        },
+    )
+    .await?;
+    write_message(
+        &mut ctrl_send,
+        &ServerEvent::InputDesktopChanged {
             revision: 1,
-            state: WindowsSessionState::RemoteAllowed,
-            reason: None,
-            cleanup: CleanupResult::Complete,
-        };
+            state: InputDesktopState::DefaultActive,
+        },
+    )
+    .await?;
+    write_message(
+        &mut ctrl_send,
+        &ServerEvent::InputDesktopReady { revision: 1 },
+    )
+    .await?;
 
-        // Publish session authority & input-desktop readiness so `ClientCore`
-        // transitions to `remote_allowed() == true` for both macOS and Windows clients.
-        write_message(
+    let mut last_displays: Vec<_> = observer
+        .snapshot_displays()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.info)
+        .collect();
+    if !last_displays.is_empty() {
+        let _ = write_message(
             &mut ctrl_send,
-            &ServerEvent::WindowsSessionChanged {
-                status: session_status.clone(),
+            &ServerEvent::DisplaysChanged {
+                displays: last_displays.clone(),
             },
         )
-        .await?;
-        write_message(
-            &mut ctrl_send,
-            &ServerEvent::InputDesktopChanged {
-                revision: 1,
-                state: InputDesktopState::DefaultActive,
-            },
-        )
-        .await?;
-        write_message(
-            &mut ctrl_send,
-            &ServerEvent::InputDesktopReady { revision: 1 },
-        )
-        .await?;
+        .await;
+    }
+    let mut last_windows: Vec<_> = observer
+        .snapshot_windows()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| w.info)
+        .collect();
 
-        let mut last_displays: Vec<_> = self
-            .observer
-            .snapshot_displays()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| d.info)
-            .collect();
-        if !last_displays.is_empty() {
-            let _ = write_message(
-                &mut ctrl_send,
-                &ServerEvent::DisplaysChanged {
-                    displays: last_displays.clone(),
-                },
-            )
-            .await;
-        }
-        let mut last_windows: Vec<_> = self
-            .observer
-            .snapshot_windows()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|w| w.info)
-            .collect();
+    // Spawn bidirectional lazy clipboard sync (`ARC1`) acceptor for this link.
+    let clipboard_task = spawn_clipboard_sync_task(link.connection.clone());
 
-        // Spawn bidirectional lazy clipboard sync (`ARC1`) acceptor for this link.
-        let clipboard_task = spawn_clipboard_sync_task(link.connection.clone());
+    type AttachmentOriginMap = Arc<Mutex<HashMap<u64, ([i32; 2], f64, Option<u32>)>>>;
+    type AttachmentKeyframeMap = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
+    // Shared map of active attachment ID -> `(origin_pt, input_scale, window_pid)` so the
+    // input task translates image-local pixels into macOS global 1x CoreGraphics
+    // screen points and raises the target window before injecting clicks.
+    let attachment_origins: AttachmentOriginMap = Arc::new(Mutex::new(HashMap::new()));
+    let input_origins = attachment_origins.clone();
+    // Shared map of active attachment ID -> stream `force_keyframe` flag so
+    // `KeyboardReset` / `BeginClick` immediately emits a fresh frame (`mapping_id + 1`)
+    // to satisfy `ClientCore::input`'s `Handshake::Mapping` barrier even on a static screen.
+    let attachment_keyframes: AttachmentKeyframeMap = Arc::new(Mutex::new(HashMap::new()));
+    let input_keyframes = attachment_keyframes.clone();
 
-        type AttachmentOriginMap = Arc<Mutex<HashMap<u64, ([i32; 2], f64, Option<u32>)>>>;
-        type AttachmentKeyframeMap = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
-        // Shared map of active attachment ID -> `(origin_pt, input_scale, window_pid)` so the
-        // input task translates image-local pixels into macOS global 1x CoreGraphics
-        // screen points and raises the target window before injecting clicks.
-        let attachment_origins: AttachmentOriginMap = Arc::new(Mutex::new(HashMap::new()));
-        let input_origins = attachment_origins.clone();
-        // Shared map of active attachment ID -> stream `force_keyframe` flag so
-        // `KeyboardReset` / `BeginClick` immediately emits a fresh frame (`mapping_id + 1`)
-        // to satisfy `ClientCore::input`'s `Handshake::Mapping` barrier even on a static screen.
-        let attachment_keyframes: AttachmentKeyframeMap = Arc::new(Mutex::new(HashMap::new()));
-        let input_keyframes = attachment_keyframes.clone();
+    // Spawn dedicated input channel handler preserving key/button ownership.
+    let input_task = tokio::spawn(async move {
+        let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
+        let mut pointer_injector = MacInputInjector::new();
+        let mut text_host = MacRemoteTextHost::new();
+        let mut buttons = Buttons::default();
+        let mut text_generation = 0u64;
+        let mut text_window_id = 1u64;
 
-        // Spawn dedicated input channel handler preserving key/button ownership.
-        let input_task = tokio::spawn(async move {
-            let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
-            let mut pointer_injector = MacInputInjector::new();
-            let mut text_host = MacRemoteTextHost::new();
-            let mut buttons = Buttons::default();
-            let mut text_generation = 0u64;
-            let mut text_window_id = 1u64;
-
-            while let Ok(req) = read_message::<_, InputRequest>(&mut input_recv).await {
-                let (origin, input_scale, target_pid) = input_origins
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&req.attachment)
-                    .copied()
-                    .unwrap_or(([0, 0], 1.0, None));
-                if let InputCommand::Text { command, .. } = &req.command {
-                    // Expose a `can_insert: true, supported: false` virtual text context so
-                    // Windows activates its native IME candidate window locally and delivers
-                    // committed UTF-16 strings via `Operation::Insert`, which macOS injects
-                    // directly via `CGEventKeyboardSetUnicodeString`.
-                    let make_ctx = |epoch: u64, hwnd: u64| anyremote_text::Context {
-                        epoch: epoch.max(1),
-                        revision: 1,
-                        hwnd: hwnd.max(1),
-                        supported: false,
-                        can_insert: true,
-                        ..Default::default()
-                    };
-                    let (gen_out, outcome, cleanup) = match command {
-                        anyremote_session::TextCommand::Open { window_id }
-                        | anyremote_session::TextCommand::OpenDesktop { window_id, .. } => {
-                            text_generation = text_generation.saturating_add(1).max(1);
-                            text_window_id = (*window_id).max(1);
-                            (
-                                Some(text_generation),
-                                Ok(anyremote_text::Reply::accepted(make_ctx(
-                                    text_generation,
-                                    text_window_id,
-                                ))),
-                                None,
-                            )
-                        }
-                        anyremote_session::TextCommand::Snapshot { generation } => (
-                            Some(*generation),
+        while let Ok(req) = read_message::<_, InputRequest>(&mut input_recv).await {
+            let (origin, input_scale, target_pid) = input_origins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&req.attachment)
+                .copied()
+                .unwrap_or(([0, 0], 1.0, None));
+            if let InputCommand::Text { command, .. } = &req.command {
+                // Expose a `can_insert: true, supported: false` virtual text context so
+                // Windows activates its native IME candidate window locally and delivers
+                // committed UTF-16 strings via `Operation::Insert`, which macOS injects
+                // directly via `CGEventKeyboardSetUnicodeString`.
+                let make_ctx = |epoch: u64, hwnd: u64| anyremote_text::Context {
+                    epoch: epoch.max(1),
+                    revision: 1,
+                    hwnd: hwnd.max(1),
+                    supported: false,
+                    can_insert: true,
+                    ..Default::default()
+                };
+                let (gen_out, outcome, cleanup) = match command {
+                    anyremote_session::TextCommand::Open { window_id }
+                    | anyremote_session::TextCommand::OpenDesktop { window_id, .. } => {
+                        text_generation = text_generation.saturating_add(1).max(1);
+                        text_window_id = (*window_id).max(1);
+                        (
+                            Some(text_generation),
                             Ok(anyremote_text::Reply::accepted(make_ctx(
-                                *generation,
+                                text_generation,
                                 text_window_id,
                             ))),
                             None,
-                        ),
-                        anyremote_session::TextCommand::Close { generation } => (
-                            Some(*generation),
-                            Ok(anyremote_text::Reply::accepted(make_ctx(
+                        )
+                    }
+                    anyremote_session::TextCommand::Snapshot { generation } => (
+                        Some(*generation),
+                        Ok(anyremote_text::Reply::accepted(make_ctx(
+                            *generation,
+                            text_window_id,
+                        ))),
+                        None,
+                    ),
+                    anyremote_session::TextCommand::Close { generation } => (
+                        Some(*generation),
+                        Ok(anyremote_text::Reply::accepted(make_ctx(
+                            *generation,
+                            text_window_id,
+                        ))),
+                        Some(CleanupResult::Complete),
+                    ),
+                    anyremote_session::TextCommand::Apply {
+                        generation,
+                        operation,
+                    } => {
+                        let res = match operation {
+                            anyremote_text::Operation::Insert { .. }
+                            | anyremote_text::Operation::Commit { .. } => {
+                                match text_host.apply_text_command(MacWindowHandle(0), command) {
+                                    Ok(_) => Ok(anyremote_text::Reply::accepted(make_ctx(
+                                        *generation,
+                                        text_window_id,
+                                    ))),
+                                    Err(err) => Err(anyremote_text::Failure::new(
+                                        anyremote_text::FailureKind::Unavailable,
+                                        err.to_string(),
+                                    )),
+                                }
+                            }
+                            _ => Ok(anyremote_text::Reply::accepted(make_ctx(
                                 *generation,
                                 text_window_id,
                             ))),
-                            Some(CleanupResult::Complete),
-                        ),
-                        anyremote_session::TextCommand::Apply {
-                            generation,
-                            operation,
-                        } => {
-                            let res = match operation {
-                                anyremote_text::Operation::Insert { .. }
-                                | anyremote_text::Operation::Commit { .. } => {
-                                    match text_host.apply_text_command(MacWindowHandle(0), command)
-                                    {
-                                        Ok(_) => Ok(anyremote_text::Reply::accepted(make_ctx(
-                                            *generation,
-                                            text_window_id,
-                                        ))),
-                                        Err(err) => Err(anyremote_text::Failure::new(
-                                            anyremote_text::FailureKind::Unavailable,
-                                            err.to_string(),
-                                        )),
-                                    }
-                                }
-                                _ => Ok(anyremote_text::Reply::accepted(make_ctx(
-                                    *generation,
-                                    text_window_id,
-                                ))),
-                            };
-                            (Some(*generation), res, None)
-                        }
-                    };
-                    let reply = ServerEvent::TextResult {
-                        request_id: req.id,
-                        attachment: req.attachment.max(1),
-                        generation: gen_out,
-                        outcome,
-                        cleanup,
-                    };
-                    if write_message(&mut input_send, &reply).await.is_err() {
-                        break;
+                        };
+                        (Some(*generation), res, None)
                     }
-                    continue;
+                };
+                let reply = ServerEvent::TextResult {
+                    request_id: req.id,
+                    attachment: req.attachment.max(1),
+                    generation: gen_out,
+                    outcome,
+                    cleanup,
+                };
+                if write_message(&mut input_send, &reply).await.is_err() {
+                    break;
                 }
-                let triggers_handshake_frame = matches!(
-                    &req.command,
-                    InputCommand::BeginClick { .. }
-                ) || matches!(
+                continue;
+            }
+            let triggers_handshake_frame = matches!(&req.command, InputCommand::BeginClick { .. })
+                || matches!(
                     &req.command,
                     InputCommand::Keyboard { events, .. }
                         if events
                             .iter()
                             .any(|e| matches!(e, anyremote_session::KeyboardEvent::KeyboardReset { .. }))
                 );
-                if triggers_handshake_frame
-                    && let Some(kf) = input_keyframes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&req.attachment)
-                        .cloned()
-                {
-                    kf.store(true, Ordering::Release);
-                }
-                let (sequence, outcome) = apply_input_command(
-                    &mut kb_receiver,
-                    &mut pointer_injector,
-                    &mut text_host,
-                    &mut buttons,
-                    (origin, input_scale, target_pid),
-                    &req.command,
-                );
-                let snapshot = InputSnapshot {
-                    keyboard: kb_receiver.state().into(),
-                    buttons: Button::ALL
-                        .iter()
-                        .copied()
-                        .filter(|b| buttons.contains(*b))
-                        .map(Into::into)
-                        .collect(),
-                };
-                let reply = ServerEvent::InputResult {
-                    request_id: req.id,
-                    attachment: req.attachment,
-                    sequence,
-                    outcome,
-                    state: (req.attachment != 0).then_some(snapshot),
-                    cleanup: None,
-                };
-                if write_message(&mut input_send, &reply).await.is_err() {
-                    break;
-                }
+            if triggers_handshake_frame
+                && let Some(kf) = input_keyframes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&req.attachment)
+                    .cloned()
+            {
+                kf.store(true, Ordering::Release);
             }
+            let (sequence, outcome) = apply_input_command(
+                &mut kb_receiver,
+                &mut pointer_injector,
+                &mut text_host,
+                &mut buttons,
+                (origin, input_scale, target_pid),
+                &req.command,
+            );
+            let snapshot = InputSnapshot {
+                keyboard: kb_receiver.state().into(),
+                buttons: Button::ALL
+                    .iter()
+                    .copied()
+                    .filter(|b| buttons.contains(*b))
+                    .map(Into::into)
+                    .collect(),
+            };
+            let reply = ServerEvent::InputResult {
+                request_id: req.id,
+                attachment: req.attachment,
+                sequence,
+                outcome,
+                state: (req.attachment != 0).then_some(snapshot),
+                cleanup: None,
+            };
+            if write_message(&mut input_send, &reply).await.is_err() {
+                break;
+            }
+        }
 
-            // Always attempt explicit release of remotely owned keys/buttons on disconnect.
-            let _ = kb_receiver.release_all();
-            let _ = buttons.release_all(&mut pointer_injector);
-        });
+        // Always attempt explicit release of remotely owned keys/buttons on disconnect.
+        let _ = kb_receiver.release_all();
+        let _ = buttons.release_all(&mut pointer_injector);
+    });
 
-        let mut next_attachment_id = 1u64;
-        let mut next_audio_generation = 1u64;
-        let mut active_codec = VideoCodec::H264;
-        let mut persistent_video = false;
-        let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
-        let mut active_audio: Option<ActiveAudioStream> = None;
-        let mut attachment_pids: HashMap<u64, u32> = HashMap::new();
-        let mut attachment_windows: HashMap<u64, WindowInfo> = HashMap::new();
-        let mut directory_tick = tokio::time::interval(Duration::from_secs(2));
-        directory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_attachment_id = 1u64;
+    let mut next_audio_generation = 1u64;
+    let mut active_codec = VideoCodec::H264;
+    let mut persistent_video = false;
+    let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
+    let mut active_audio: Option<ActiveAudioStream> = None;
+    let mut attachment_pids: HashMap<u64, u32> = HashMap::new();
+    let mut attachment_windows: HashMap<u64, WindowInfo> = HashMap::new();
+    let mut directory_tick = tokio::time::interval(Duration::from_secs(2));
+    directory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        loop {
-            let req = tokio::select! {
-                _ = directory_tick.tick() => {
-                    let cur_displays: Vec<_> = self
-                        .observer
-                        .snapshot_displays()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|d| d.info)
-                        .collect();
-                    if cur_displays != last_displays {
-                        last_displays = cur_displays.clone();
+    loop {
+        let req = tokio::select! {
+            _ = directory_tick.tick() => {
+                let cur_displays: Vec<_> = observer
+                    .snapshot_displays()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.info)
+                    .collect();
+                if cur_displays != last_displays {
+                    last_displays = cur_displays.clone();
+                    if write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::DisplaysChanged { displays: cur_displays },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                let cur_windows: Vec<_> = observer
+                    .snapshot_windows()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|w| w.info)
+                    .collect();
+                // Only emit `WindowClosed` when CoreGraphics confirms the window ID
+                // truly no longer exists (not merely occluded, minimized, or on another Space).
+                // Preserve surviving windows in `last_windows` so temporary occlusion
+                // never causes `WindowClosed` / `WindowChanged` churn or closes mapped views.
+                let mut next_windows: Vec<WindowInfo> = Vec::with_capacity(
+                    last_windows.len().max(cur_windows.len()),
+                );
+                let mut send_err = false;
+                for old in &last_windows {
+                    if let Some(updated_ref) =
+                        cur_windows.iter().find(|w| w.window_id == old.window_id)
+                    {
+                        let mut updated = updated_ref.clone();
+                        let is_attached = attachment_windows
+                            .values()
+                            .any(|w| w.window_id == updated.window_id);
+                        if is_attached {
+                            // Preserve `foreground = true` for active mapped windows so
+                            // title/geometry updates never flip `ClientCore::foreground()`
+                            // to `false` and silently stall keyboard/mouse input.
+                            updated.foreground = true;
+                        }
+                        if updated.geometry.window != old.geometry.window {
+                            let mut origins = attachment_origins
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            for (att_id, win_info) in attachment_windows.iter_mut() {
+                                if win_info.window_id == updated.window_id {
+                                    *win_info = updated.clone();
+                                    let pid = u32::try_from(updated.app_id)
+                                        .ok()
+                                        .filter(|&p| p != 0);
+                                    origins.insert(
+                                        *att_id,
+                                        (updated.geometry.capture_origin, 1.0, pid),
+                                    );
+                                }
+                            }
+                        }
+                        if (updated.title != old.title
+                            || updated.geometry.window != old.geometry.window)
+                            && write_message(
+                                &mut ctrl_send,
+                                &ServerEvent::WindowChanged {
+                                    window: updated.clone(),
+                                    root_translation: None,
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
+                            send_err = true;
+                            break;
+                        }
+                        next_windows.push(updated);
+                    } else if MacDesktopObserver::window_exists(old.window_id) {
+                        next_windows.push(old.clone());
+                    } else {
                         if write_message(
                             &mut ctrl_send,
-                            &ServerEvent::DisplaysChanged { displays: cur_displays },
+                            &ServerEvent::WindowClosed {
+                                window_id: old.window_id,
+                            },
                         )
                         .await
                         .is_err()
                         {
+                            send_err = true;
                             break;
                         }
                     }
-                    let cur_windows: Vec<_> = self
-                        .observer
-                        .snapshot_windows()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|w| w.info)
-                        .collect();
-                    // Only emit `WindowClosed` when CoreGraphics confirms the window ID
-                    // truly no longer exists (not merely occluded, minimized, or on another Space).
-                    // Preserve surviving windows in `last_windows` so temporary occlusion
-                    // never causes `WindowClosed` / `WindowChanged` churn or closes mapped views.
-                    let mut next_windows: Vec<WindowInfo> = Vec::with_capacity(
-                        last_windows.len().max(cur_windows.len()),
-                    );
-                    let mut send_err = false;
-                    for old in &last_windows {
-                        if let Some(updated_ref) =
-                            cur_windows.iter().find(|w| w.window_id == old.window_id)
-                        {
-                            let mut updated = updated_ref.clone();
-                            let is_attached = attachment_windows
-                                .values()
-                                .any(|w| w.window_id == updated.window_id);
-                            if is_attached {
-                                // Preserve `foreground = true` for active mapped windows so
-                                // title/geometry updates never flip `ClientCore::foreground()`
-                                // to `false` and silently stall keyboard/mouse input.
-                                updated.foreground = true;
-                            }
-                            if updated.geometry.window != old.geometry.window {
-                                let mut origins = attachment_origins
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                for (att_id, win_info) in attachment_windows.iter_mut() {
-                                    if win_info.window_id == updated.window_id {
-                                        *win_info = updated.clone();
-                                        let pid = u32::try_from(updated.app_id)
-                                            .ok()
-                                            .filter(|&p| p != 0);
-                                        origins.insert(
-                                            *att_id,
-                                            (updated.geometry.capture_origin, 1.0, pid),
-                                        );
-                                    }
-                                }
-                            }
-                            if (updated.title != old.title
-                                || updated.geometry.window != old.geometry.window)
-                                && write_message(
-                                    &mut ctrl_send,
-                                    &ServerEvent::WindowChanged {
-                                        window: updated.clone(),
-                                        root_translation: None,
-                                    },
-                                )
-                                .await
-                                .is_err()
-                            {
-                                send_err = true;
-                                break;
-                            }
-                            next_windows.push(updated);
-                        } else if MacDesktopObserver::window_exists(old.window_id) {
-                            next_windows.push(old.clone());
-                        } else {
+                }
+                if !send_err {
+                    for win in &cur_windows {
+                        if !next_windows.iter().any(|w| w.window_id == win.window_id) {
                             if write_message(
                                 &mut ctrl_send,
-                                &ServerEvent::WindowClosed {
-                                    window_id: old.window_id,
+                                &ServerEvent::WindowChanged {
+                                    window: win.clone(),
+                                    root_translation: None,
                                 },
                             )
                             .await
@@ -611,582 +682,553 @@ impl MacHostServer {
                                 send_err = true;
                                 break;
                             }
-                        }
-                    }
-                    if !send_err {
-                        for win in &cur_windows {
-                            if !next_windows.iter().any(|w| w.window_id == win.window_id) {
-                                if write_message(
-                                    &mut ctrl_send,
-                                    &ServerEvent::WindowChanged {
-                                        window: win.clone(),
-                                        root_translation: None,
-                                    },
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    send_err = true;
-                                    break;
-                                }
-                                next_windows.push(win.clone());
-                            }
-                        }
-                    }
-                    if send_err {
-                        break;
-                    }
-                    last_windows = next_windows;
-                    continue;
-                }
-                next_req = read_message::<_, ControlRequest>(&mut ctrl_recv) => match next_req {
-                    Ok(r) => r,
-                    Err(_) => break,
-                }
-            };
-            match req.command {
-                Command::ConfigureVideo {
-                    codec,
-                    persistent_stream,
-                } => {
-                    active_codec = codec;
-                    persistent_video = persistent_stream;
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::VideoConfigured {
-                            request_id: req.id,
-                            codec,
-                            persistent_stream,
-                        },
-                    )
-                    .await;
-                }
-                Command::WindowsSessionStatus => {
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::WindowsSessionStatus {
-                            request_id: req.id,
-                            status: session_status.clone(),
-                        },
-                    )
-                    .await;
-                }
-                Command::ListApps => {
-                    let mut seen = std::collections::HashSet::new();
-                    let apps: Vec<AppInfo> = self
-                        .observer
-                        .snapshot_windows()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|w| {
-                            if seen.insert(w.info.app_id) {
-                                Some(AppInfo {
-                                    app_id: w.info.app_id,
-                                    launcher_id: Some(format!("macos-pid-{}", w.info.process_id)),
-                                    label: w
-                                        .info
-                                        .app_name
-                                        .clone()
-                                        .unwrap_or_else(|| w.info.title.clone()),
-                                    process_id: Some(w.info.process_id),
-                                    state: AppState::Running,
-                                })
-                            } else {
-                                None
-                            }
-                        })
-                        .take(64)
-                        .collect();
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::Apps {
-                            request_id: req.id,
-                            apps,
-                        },
-                    )
-                    .await;
-                }
-                Command::ListLaunchers => {
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::Launchers {
-                            request_id: req.id,
-                            launchers: Vec::new(),
-                            launcher_icons: false,
-                            app_search: false,
-                            launch_by_path: false,
-                        },
-                    )
-                    .await;
-                }
-                Command::SelectView { attachment } => {
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::ViewSelected {
-                            request_id: req.id,
-                            attachment,
-                        },
-                    )
-                    .await;
-                }
-                Command::ListDisplays => {
-                    let displays: Vec<_> = self
-                        .observer
-                        .snapshot_displays()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|d| d.info)
-                        .collect();
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::Displays {
-                            request_id: req.id,
-                            displays,
-                        },
-                    )
-                    .await;
-                }
-                Command::ListWindows => {
-                    let windows: Vec<_> = self
-                        .observer
-                        .snapshot_windows()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|w| w.info)
-                        .collect();
-                    last_windows = windows.clone();
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::Windows {
-                            request_id: req.id,
-                            windows,
-                        },
-                    )
-                    .await;
-                }
-                Command::AttachDesktop { display_id } => {
-                    let displays = self.observer.snapshot_displays().unwrap_or_default();
-                    let Some(disp) = displays
-                        .into_iter()
-                        .map(|d| d.info)
-                        .find(|d| d.display_id == display_id)
-                    else {
-                        let _ = write_message(
-                            &mut ctrl_send,
-                            &ServerEvent::Error {
-                                request_id: req.id,
-                                attachment: None,
-                                error: Failure {
-                                    code: ErrorCode::SourceClosed,
-                                    message: format!("display {display_id} not found"),
-                                },
-                            },
-                        )
-                        .await;
-                        continue;
-                    };
-
-                    let att_id = next_attachment_id;
-                    next_attachment_id += 1;
-                    let display_scale = (f64::from(disp.dpi) / 96.0).clamp(1.0, 4.0);
-                    let display_origin_pt = [
-                        (f64::from(disp.bounds[0]) / display_scale).round() as i32,
-                        (f64::from(disp.bounds[1]) / display_scale).round() as i32,
-                    ];
-                    attachment_origins
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(att_id, (display_origin_pt, display_scale, None));
-                    let attachment = Attachment {
-                        id: att_id,
-                        connection_id,
-                        target: ViewTarget::Desktop { display_id },
-                    };
-                    let target = CaptureTargetDescriptor::Display {
-                        attachment: att_id,
-                        display_id,
-                        topology_revision: disp.revision,
-                        bounds: disp.bounds,
-                        dpi: disp.dpi,
-                        codec: active_codec,
-                        tier: VideoTier::Active,
-                    };
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::Attached {
-                            request_id: req.id,
-                            attachment,
-                            view: ViewInfo::Desktop(disp),
-                            selected: true,
-                        },
-                    )
-                    .await;
-                    let stream = spawn_stream_task(
-                        att_id,
-                        target,
-                        media_sender.clone(),
-                        link.connection.clone(),
-                        persistent_video,
-                    );
-                    attachment_keyframes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(att_id, stream.force_keyframe.clone());
-                    active_streams.insert(att_id, stream);
-                }
-                Command::Attach { window_id } => {
-                    let windows = self.observer.snapshot_windows().unwrap_or_default();
-                    let Some(win) = windows
-                        .into_iter()
-                        .map(|w| w.info)
-                        .find(|w| w.window_id == window_id)
-                        .or_else(|| {
-                            last_windows
-                                .iter()
-                                .find(|w| w.window_id == window_id)
-                                .cloned()
-                        })
-                    else {
-                        let _ = write_message(
-                            &mut ctrl_send,
-                            &ServerEvent::Error {
-                                request_id: req.id,
-                                attachment: None,
-                                error: Failure {
-                                    code: ErrorCode::SourceClosed,
-                                    message: format!("window {window_id} not found"),
-                                },
-                            },
-                        )
-                        .await;
-                        continue;
-                    };
-
-                    let att_id = next_attachment_id;
-                    next_attachment_id += 1;
-                    let win_pid = u32::try_from(win.app_id).ok().filter(|&p| p != 0);
-                    if let Some(pid) = win_pid {
-                        attachment_pids.insert(att_id, pid);
-                        MacInputInjector::activate_window(pid, Some(win.geometry.capture_origin));
-                    }
-                    attachment_windows.insert(att_id, win.clone());
-                    attachment_origins
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(att_id, (win.geometry.capture_origin, 1.0, win_pid));
-                    let attachment = Attachment {
-                        id: att_id,
-                        connection_id,
-                        target: ViewTarget::Window {
-                            app_id: win.app_id,
-                            window_id,
-                        },
-                    };
-                    let target = CaptureTargetDescriptor::WindowFamily {
-                        attachment: att_id,
-                        root_window_id: window_id,
-                        member_window_ids: vec![window_id],
-                        codec: active_codec,
-                        tier: VideoTier::Active,
-                    };
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::Attached {
-                            request_id: req.id,
-                            attachment,
-                            view: ViewInfo::Window(win),
-                            selected: true,
-                        },
-                    )
-                    .await;
-                    let stream = spawn_stream_task(
-                        att_id,
-                        target,
-                        media_sender.clone(),
-                        link.connection.clone(),
-                        persistent_video,
-                    );
-                    attachment_keyframes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(att_id, stream.force_keyframe.clone());
-                    active_streams.insert(att_id, stream);
-                }
-                Command::ReadWindowAsset { window_id, kind } => {
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::WindowAsset {
-                            request_id: req.id,
-                            window_id,
-                            asset: anyremote_session::WindowAsset::Unavailable(kind),
-                        },
-                    )
-                    .await;
-                }
-                Command::SetWindowViewport {
-                    attachment, size, ..
-                } => {
-                    let actual_size = attachment_windows
-                        .get(&attachment)
-                        .map(|w| {
-                            let b = w.geometry.window;
-                            [
-                                (((b[2].saturating_sub(b[0]).max(16)) as u32) & !1).max(16),
-                                (((b[3].saturating_sub(b[1]).max(16)) as u32) & !1).max(16),
-                            ]
-                        })
-                        .unwrap_or_else(|| {
-                            [
-                                ((size[0].max(16)) & !1).max(16),
-                                ((size[1].max(16)) & !1).max(16),
-                            ]
-                        });
-                    if let Some(stream) = active_streams.get(&attachment) {
-                        stream.force_keyframe.store(true, Ordering::Release);
-                    }
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::WindowViewport {
-                            request_id: req.id,
-                            attachment,
-                            size: actual_size,
-                            window_dpi: 96,
-                            monitor_dpi: 96,
-                            mode: WindowViewportMode::Preserved,
-                            min_mapping_id: 1,
-                            workspace_origin: [0, 0],
-                        },
-                    )
-                    .await;
-                }
-                Command::Activate { attachment } => {
-                    if let Some(mut win) = attachment_windows.get(&attachment).cloned() {
-                        if let Some(&pid) = attachment_pids.get(&attachment) {
-                            MacInputInjector::activate_window(
-                                pid,
-                                Some(win.geometry.capture_origin),
-                            );
-                        }
-                        // Trigger a fresh frame with `mapping_id > barrier.mapping` so
-                        // `ClientCore::input` immediately completes `Handshake::Mapping -> Ready`
-                        // even when the macOS window is completely static.
-                        if let Some(stream) = active_streams.get(&attachment) {
-                            stream.force_keyframe.store(true, Ordering::Release);
-                        }
-                        // `ServerEvent::validate()` requires `window.foreground` to match
-                        // `ActivationOutcome::Foreground`.
-                        win.foreground = true;
-                        let _ = write_message(
-                            &mut ctrl_send,
-                            &ServerEvent::Activation {
-                                request_id: req.id,
-                                attachment,
-                                outcome: ActivationOutcome::Foreground,
-                                window: win,
-                            },
-                        )
-                        .await;
-                    } else {
-                        let _ = write_message(
-                            &mut ctrl_send,
-                            &ServerEvent::Error {
-                                request_id: req.id,
-                                attachment: Some(attachment),
-                                error: Failure {
-                                    code: ErrorCode::StaleAttachment,
-                                    message: "unknown window attachment".into(),
-                                },
-                            },
-                        )
-                        .await;
-                    }
-                }
-                Command::Resize { attachment, size } => {
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::Resized {
-                            request_id: req.id,
-                            attachment,
-                            size,
-                        },
-                    )
-                    .await;
-                }
-                Command::WindowHitTest {
-                    attachment,
-                    mapping_id,
-                    point,
-                    ..
-                } => {
-                    let window_id = attachment_windows
-                        .get(&attachment)
-                        .map(|w| w.window_id)
-                        .unwrap_or(attachment);
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::WindowHitTest {
-                            request_id: req.id,
-                            attachment,
-                            mapping_id,
-                            window_id,
-                            point,
-                            hit: WindowHit::Client,
-                            supports_root_drag: false,
-                            supports_ordered_release: false,
-                            supports_source_landing: false,
-                            layout_generation: None,
-                            presented_landings: false,
-                            preserves_drag_modifiers: false,
-                            caption_menu: false,
-                        },
-                    )
-                    .await;
-                }
-                Command::SetWindowOcclusion { .. } => {
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::WindowOcclusionSet { request_id: req.id },
-                    )
-                    .await;
-                }
-                Command::RequestKeyframe { attachment } => {
-                    if let Some(stream) = active_streams.get(&attachment) {
-                        stream.force_keyframe.store(true, Ordering::Release);
-                    }
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::KeyframeRequested {
-                            request_id: req.id,
-                            attachment,
-                        },
-                    )
-                    .await;
-                }
-                Command::Detach { attachment } => {
-                    if let Some(stream) = active_streams.remove(&attachment) {
-                        stream.shutdown();
-                    }
-                    attachment_pids.remove(&attachment);
-                    attachment_windows.remove(&attachment);
-                    attachment_origins
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&attachment);
-                    attachment_keyframes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&attachment);
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::Detached {
-                            request_id: req.id,
-                            attachment,
-                            cleanup: CleanupResult::Complete,
-                        },
-                    )
-                    .await;
-                }
-                Command::StartAppAudio {
-                    attachment,
-                    profile,
-                } => {
-                    if let Some(old) = active_audio.take() {
-                        old.shutdown();
-                    }
-                    let generation = next_audio_generation;
-                    next_audio_generation += 1;
-                    let target_pid = attachment_pids.get(&attachment).copied();
-                    match start_audio_stream(
-                        attachment,
-                        generation,
-                        profile,
-                        target_pid,
-                        audio_sender.clone(),
-                    ) {
-                        Ok(stream) => {
-                            active_audio = Some(stream);
-                            let _ = write_message(
-                                &mut ctrl_send,
-                                &ServerEvent::AppAudioStarted {
-                                    request_id: req.id,
-                                    attachment,
-                                    generation,
-                                    profile,
-                                },
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            let _ = write_message(
-                                &mut ctrl_send,
-                                &ServerEvent::Error {
-                                    request_id: req.id,
-                                    attachment: Some(attachment),
-                                    error: Failure {
-                                        code: ErrorCode::SourceClosed,
-                                        message: err.to_string(),
-                                    },
-                                },
-                            )
-                            .await;
+                            next_windows.push(win.clone());
                         }
                     }
                 }
-                Command::StopAppAudio {
-                    attachment,
-                    generation,
-                } => {
-                    if let Some(old) = active_audio.take() {
-                        if old.attachment == attachment
-                            && (generation == 0 || old.generation == generation)
-                        {
-                            old.shutdown();
+                if send_err {
+                    break;
+                }
+                last_windows = next_windows;
+                continue;
+            }
+            next_req = read_message::<_, ControlRequest>(&mut ctrl_recv) => match next_req {
+                Ok(r) => r,
+                Err(_) => break,
+            }
+        };
+        match req.command {
+            Command::ConfigureVideo {
+                codec,
+                persistent_stream,
+            } => {
+                active_codec = codec;
+                persistent_video = persistent_stream;
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::VideoConfigured {
+                        request_id: req.id,
+                        codec,
+                        persistent_stream,
+                    },
+                )
+                .await;
+            }
+            Command::WindowsSessionStatus => {
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::WindowsSessionStatus {
+                        request_id: req.id,
+                        status: session_status.clone(),
+                    },
+                )
+                .await;
+            }
+            Command::ListApps => {
+                let mut seen = std::collections::HashSet::new();
+                let apps: Vec<AppInfo> = observer
+                    .snapshot_windows()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|w| {
+                        if seen.insert(w.info.app_id) {
+                            Some(AppInfo {
+                                app_id: w.info.app_id,
+                                launcher_id: Some(format!("macos-pid-{}", w.info.process_id)),
+                                label: w
+                                    .info
+                                    .app_name
+                                    .clone()
+                                    .unwrap_or_else(|| w.info.title.clone()),
+                                process_id: Some(w.info.process_id),
+                                state: AppState::Running,
+                            })
                         } else {
-                            active_audio = Some(old);
+                            None
                         }
-                    }
-                    let _ = write_message(
-                        &mut ctrl_send,
-                        &ServerEvent::AppAudioStopped {
-                            request_id: Some(req.id),
-                            attachment,
-                            generation,
-                            reason: None,
-                        },
-                    )
-                    .await;
-                }
-                _ => {
+                    })
+                    .take(64)
+                    .collect();
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::Apps {
+                        request_id: req.id,
+                        apps,
+                    },
+                )
+                .await;
+            }
+            Command::ListLaunchers => {
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::Launchers {
+                        request_id: req.id,
+                        launchers: Vec::new(),
+                        launcher_icons: false,
+                        app_search: false,
+                        launch_by_path: false,
+                    },
+                )
+                .await;
+            }
+            Command::SelectView { attachment } => {
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::ViewSelected {
+                        request_id: req.id,
+                        attachment,
+                    },
+                )
+                .await;
+            }
+            Command::ListDisplays => {
+                let displays: Vec<_> = observer
+                    .snapshot_displays()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.info)
+                    .collect();
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::Displays {
+                        request_id: req.id,
+                        displays,
+                    },
+                )
+                .await;
+            }
+            Command::ListWindows => {
+                let windows: Vec<_> = observer
+                    .snapshot_windows()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|w| w.info)
+                    .collect();
+                last_windows = windows.clone();
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::Windows {
+                        request_id: req.id,
+                        windows,
+                    },
+                )
+                .await;
+            }
+            Command::AttachDesktop { display_id } => {
+                let displays = observer.snapshot_displays().unwrap_or_default();
+                let Some(disp) = displays
+                    .into_iter()
+                    .map(|d| d.info)
+                    .find(|d| d.display_id == display_id)
+                else {
                     let _ = write_message(
                         &mut ctrl_send,
                         &ServerEvent::Error {
                             request_id: req.id,
                             attachment: None,
                             error: Failure {
-                                code: ErrorCode::Unavailable,
-                                message: "command not supported by macOS host".into(),
+                                code: ErrorCode::SourceClosed,
+                                message: format!("display {display_id} not found"),
+                            },
+                        },
+                    )
+                    .await;
+                    continue;
+                };
+
+                let att_id = next_attachment_id;
+                next_attachment_id += 1;
+                let display_scale = (f64::from(disp.dpi) / 96.0).clamp(1.0, 4.0);
+                let display_origin_pt = [
+                    (f64::from(disp.bounds[0]) / display_scale).round() as i32,
+                    (f64::from(disp.bounds[1]) / display_scale).round() as i32,
+                ];
+                attachment_origins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(att_id, (display_origin_pt, display_scale, None));
+                let attachment = Attachment {
+                    id: att_id,
+                    connection_id,
+                    target: ViewTarget::Desktop { display_id },
+                };
+                let target = CaptureTargetDescriptor::Display {
+                    attachment: att_id,
+                    display_id,
+                    topology_revision: disp.revision,
+                    bounds: disp.bounds,
+                    dpi: disp.dpi,
+                    codec: active_codec,
+                    tier: VideoTier::Active,
+                };
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::Attached {
+                        request_id: req.id,
+                        attachment,
+                        view: ViewInfo::Desktop(disp),
+                        selected: true,
+                    },
+                )
+                .await;
+                let stream = spawn_stream_task(
+                    att_id,
+                    target,
+                    media_sender.clone(),
+                    link.connection.clone(),
+                    persistent_video,
+                );
+                attachment_keyframes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(att_id, stream.force_keyframe.clone());
+                active_streams.insert(att_id, stream);
+            }
+            Command::Attach { window_id } => {
+                let windows = observer.snapshot_windows().unwrap_or_default();
+                let Some(win) = windows
+                    .into_iter()
+                    .map(|w| w.info)
+                    .find(|w| w.window_id == window_id)
+                    .or_else(|| {
+                        last_windows
+                            .iter()
+                            .find(|w| w.window_id == window_id)
+                            .cloned()
+                    })
+                else {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Error {
+                            request_id: req.id,
+                            attachment: None,
+                            error: Failure {
+                                code: ErrorCode::SourceClosed,
+                                message: format!("window {window_id} not found"),
+                            },
+                        },
+                    )
+                    .await;
+                    continue;
+                };
+
+                let att_id = next_attachment_id;
+                next_attachment_id += 1;
+                let win_pid = u32::try_from(win.app_id).ok().filter(|&p| p != 0);
+                if let Some(pid) = win_pid {
+                    attachment_pids.insert(att_id, pid);
+                    MacInputInjector::activate_window(pid, Some(win.geometry.capture_origin));
+                }
+                attachment_windows.insert(att_id, win.clone());
+                attachment_origins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(att_id, (win.geometry.capture_origin, 1.0, win_pid));
+                let attachment = Attachment {
+                    id: att_id,
+                    connection_id,
+                    target: ViewTarget::Window {
+                        app_id: win.app_id,
+                        window_id,
+                    },
+                };
+                let target = CaptureTargetDescriptor::WindowFamily {
+                    attachment: att_id,
+                    root_window_id: window_id,
+                    member_window_ids: vec![window_id],
+                    codec: active_codec,
+                    tier: VideoTier::Active,
+                };
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::Attached {
+                        request_id: req.id,
+                        attachment,
+                        view: ViewInfo::Window(win),
+                        selected: true,
+                    },
+                )
+                .await;
+                let stream = spawn_stream_task(
+                    att_id,
+                    target,
+                    media_sender.clone(),
+                    link.connection.clone(),
+                    persistent_video,
+                );
+                attachment_keyframes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(att_id, stream.force_keyframe.clone());
+                active_streams.insert(att_id, stream);
+            }
+            Command::ReadWindowAsset { window_id, kind } => {
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::WindowAsset {
+                        request_id: req.id,
+                        window_id,
+                        asset: anyremote_session::WindowAsset::Unavailable(kind),
+                    },
+                )
+                .await;
+            }
+            Command::SetWindowViewport {
+                attachment, size, ..
+            } => {
+                let actual_size = attachment_windows
+                    .get(&attachment)
+                    .map(|w| {
+                        let b = w.geometry.window;
+                        [
+                            (((b[2].saturating_sub(b[0]).max(16)) as u32) & !1).max(16),
+                            (((b[3].saturating_sub(b[1]).max(16)) as u32) & !1).max(16),
+                        ]
+                    })
+                    .unwrap_or_else(|| {
+                        [
+                            ((size[0].max(16)) & !1).max(16),
+                            ((size[1].max(16)) & !1).max(16),
+                        ]
+                    });
+                if let Some(stream) = active_streams.get(&attachment) {
+                    stream.force_keyframe.store(true, Ordering::Release);
+                }
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::WindowViewport {
+                        request_id: req.id,
+                        attachment,
+                        size: actual_size,
+                        window_dpi: 96,
+                        monitor_dpi: 96,
+                        mode: WindowViewportMode::Preserved,
+                        min_mapping_id: 1,
+                        workspace_origin: [0, 0],
+                    },
+                )
+                .await;
+            }
+            Command::Activate { attachment } => {
+                if let Some(mut win) = attachment_windows.get(&attachment).cloned() {
+                    if let Some(&pid) = attachment_pids.get(&attachment) {
+                        MacInputInjector::activate_window(pid, Some(win.geometry.capture_origin));
+                    }
+                    // Trigger a fresh frame with `mapping_id > barrier.mapping` so
+                    // `ClientCore::input` immediately completes `Handshake::Mapping -> Ready`
+                    // even when the macOS window is completely static.
+                    if let Some(stream) = active_streams.get(&attachment) {
+                        stream.force_keyframe.store(true, Ordering::Release);
+                    }
+                    // `ServerEvent::validate()` requires `window.foreground` to match
+                    // `ActivationOutcome::Foreground`.
+                    win.foreground = true;
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Activation {
+                            request_id: req.id,
+                            attachment,
+                            outcome: ActivationOutcome::Foreground,
+                            window: win,
+                        },
+                    )
+                    .await;
+                } else {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Error {
+                            request_id: req.id,
+                            attachment: Some(attachment),
+                            error: Failure {
+                                code: ErrorCode::StaleAttachment,
+                                message: "unknown window attachment".into(),
                             },
                         },
                     )
                     .await;
                 }
             }
+            Command::Resize { attachment, size } => {
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::Resized {
+                        request_id: req.id,
+                        attachment,
+                        size,
+                    },
+                )
+                .await;
+            }
+            Command::WindowHitTest {
+                attachment,
+                mapping_id,
+                point,
+                ..
+            } => {
+                let window_id = attachment_windows
+                    .get(&attachment)
+                    .map(|w| w.window_id)
+                    .unwrap_or(attachment);
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::WindowHitTest {
+                        request_id: req.id,
+                        attachment,
+                        mapping_id,
+                        window_id,
+                        point,
+                        hit: WindowHit::Client,
+                        supports_root_drag: false,
+                        supports_ordered_release: false,
+                        supports_source_landing: false,
+                        layout_generation: None,
+                        presented_landings: false,
+                        preserves_drag_modifiers: false,
+                        caption_menu: false,
+                    },
+                )
+                .await;
+            }
+            Command::SetWindowOcclusion { .. } => {
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::WindowOcclusionSet { request_id: req.id },
+                )
+                .await;
+            }
+            Command::RequestKeyframe { attachment } => {
+                if let Some(stream) = active_streams.get(&attachment) {
+                    stream.force_keyframe.store(true, Ordering::Release);
+                }
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::KeyframeRequested {
+                        request_id: req.id,
+                        attachment,
+                    },
+                )
+                .await;
+            }
+            Command::Detach { attachment } => {
+                if let Some(stream) = active_streams.remove(&attachment) {
+                    stream.shutdown();
+                }
+                attachment_pids.remove(&attachment);
+                attachment_windows.remove(&attachment);
+                attachment_origins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&attachment);
+                attachment_keyframes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&attachment);
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::Detached {
+                        request_id: req.id,
+                        attachment,
+                        cleanup: CleanupResult::Complete,
+                    },
+                )
+                .await;
+            }
+            Command::StartAppAudio {
+                attachment,
+                profile,
+            } => {
+                if let Some(old) = active_audio.take() {
+                    old.shutdown();
+                }
+                let generation = next_audio_generation;
+                next_audio_generation += 1;
+                let target_pid = attachment_pids.get(&attachment).copied();
+                match start_audio_stream(
+                    attachment,
+                    generation,
+                    profile,
+                    target_pid,
+                    audio_sender.clone(),
+                ) {
+                    Ok(stream) => {
+                        active_audio = Some(stream);
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::AppAudioStarted {
+                                request_id: req.id,
+                                attachment,
+                                generation,
+                                profile,
+                            },
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::Error {
+                                request_id: req.id,
+                                attachment: Some(attachment),
+                                error: Failure {
+                                    code: ErrorCode::SourceClosed,
+                                    message: err.to_string(),
+                                },
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            Command::StopAppAudio {
+                attachment,
+                generation,
+            } => {
+                if let Some(old) = active_audio.take() {
+                    if old.attachment == attachment
+                        && (generation == 0 || old.generation == generation)
+                    {
+                        old.shutdown();
+                    } else {
+                        active_audio = Some(old);
+                    }
+                }
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::AppAudioStopped {
+                        request_id: Some(req.id),
+                        attachment,
+                        generation,
+                        reason: None,
+                    },
+                )
+                .await;
+            }
+            _ => {
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::Error {
+                        request_id: req.id,
+                        attachment: None,
+                        error: Failure {
+                            code: ErrorCode::Unavailable,
+                            message: "command not supported by macOS host".into(),
+                        },
+                    },
+                )
+                .await;
+            }
         }
-
-        if let Some(audio) = active_audio.take() {
-            audio.shutdown();
-        }
-        for (_, stream) in active_streams.drain() {
-            stream.shutdown();
-        }
-        clipboard_task.abort();
-        input_task.abort();
-        Ok(())
     }
 
-    pub fn close(&self) {
-        self.server.close();
+    if let Some(audio) = active_audio.take() {
+        audio.shutdown();
     }
+    for (_, stream) in active_streams.drain() {
+        stream.shutdown();
+    }
+    clipboard_task.abort();
+    input_task.abort();
+    Ok(())
 }
 
 fn spawn_clipboard_sync_task(connection: quinn::Connection) -> tokio::task::JoinHandle<()> {
@@ -1849,5 +1891,80 @@ mod tests {
         let _ = server_task.await;
         assert!(active_clients.lock().unwrap().is_empty());
         assert!(change_events.load(Ordering::Acquire) >= 2);
+    }
+
+    #[tokio::test]
+    async fn online_pairing_succeeds_while_another_client_is_connected() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-macos-concurrent-pair-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let server_id = Identity::generate_server().unwrap();
+        let trust = ServerTrust::open_directory(server_id, "macOS Test Host", dir.clone()).unwrap();
+        let (_auth, bundle) = trust
+            .issue_pairing_bundle("Existing Client", vec!["127.0.0.1:24946".to_owned()])
+            .unwrap();
+        let existing_client_id = bundle.identity;
+
+        let mut host = MacHostServer::bind("127.0.0.1:0".parse().unwrap(), trust.clone())
+            .expect("bind MacHostServer");
+        let addr = host.local_addr().unwrap();
+        let active_clients = host.active_clients_handle();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let next_conn_id = Arc::new(AtomicU64::new(1));
+
+        let stop_srv = stop.clone();
+        let shutdown_srv = shutdown.clone();
+        let next_id_srv = next_conn_id.clone();
+        let server_task = tokio::spawn(async move {
+            host.serve_until_shutdown(stop_srv, shutdown_srv, next_id_srv)
+                .await;
+        });
+
+        // 1. Keep an authenticated client connected and active.
+        let mut existing_link = connect(addr, &existing_client_id)
+            .await
+            .expect("existing client connect");
+        let welcome: ServerEvent = read_message(&mut existing_link.control.recv)
+            .await
+            .expect("welcome");
+        assert!(matches!(welcome, ServerEvent::Welcome { .. }));
+        assert_eq!(active_clients.lock().unwrap().len(), 1);
+
+        // 2. While the existing client remains connected, issue a pairing code and pair a new client.
+        let issued = trust
+            .issue_pairing_code(std::time::Duration::from_secs(60))
+            .expect("issue pairing code");
+        let paired = anyremote_session::pair_online(
+            addr,
+            &issued.code,
+            Some(trust.server_fingerprint()),
+            "Windows Pairing Client",
+        )
+        .await
+        .expect("online pairing must succeed while another client is connected");
+        assert_eq!(paired.server_name, "macOS Test Host");
+
+        // 3. The newly paired client can also connect concurrently.
+        let mut second_link = connect(addr, &paired.identity)
+            .await
+            .expect("second client connect");
+        let second_welcome: ServerEvent = read_message(&mut second_link.control.recv)
+            .await
+            .expect("second welcome");
+        assert!(matches!(second_welcome, ServerEvent::Welcome { .. }));
+        assert_eq!(active_clients.lock().unwrap().len(), 2);
+
+        stop.store(true, Ordering::Release);
+        shutdown.notify_waiters();
+        let _ = server_task.await;
+        drop(existing_link);
+        drop(second_link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

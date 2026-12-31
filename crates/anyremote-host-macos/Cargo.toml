@@ -17,6 +17,7 @@ anyremote-text = { path = "../anyremote-text" }
 bytes = "1"
 opus = "0.4"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

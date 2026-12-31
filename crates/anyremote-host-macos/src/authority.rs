@@ -14,6 +14,7 @@ mod native {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGPreflightPostEventAccess() -> bool;
         fn CGSessionCopyCurrentDictionary() -> *const c_void;
     }
 
@@ -35,6 +36,11 @@ mod native {
     pub(super) fn has_accessibility() -> bool {
         // SAFETY: Read-only Accessibility trust check.
         unsafe { AXIsProcessTrusted() }
+    }
+
+    pub(super) fn has_post_event_access() -> bool {
+        // SAFETY: Read-only CoreGraphics PostEvent TCC check.
+        unsafe { CGPreflightPostEventAccess() }
     }
 
     pub(super) fn has_active_gui_session() -> bool {
@@ -83,9 +89,13 @@ impl SessionAuthority for MacSessionAuthority {
         #[cfg(target_os = "macos")]
         {
             let screen = native::has_screen_capture();
-            let input = native::has_accessibility();
+            let ax = native::has_accessibility();
+            let post_event = native::has_post_event_access();
+            let input = ax || post_event;
             let detail = if !screen || !input {
-                Some(format!("screen_recording={screen}, accessibility={input}"))
+                Some(format!(
+                    "screen_recording={screen}, accessibility={ax}, post_event={post_event}"
+                ))
             } else {
                 None
             };
