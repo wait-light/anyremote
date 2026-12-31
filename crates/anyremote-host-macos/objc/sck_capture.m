@@ -161,6 +161,12 @@ void *anyremote_sck_start(
                 // Exclude macOS single-window drop shadow so opaque 420v frames have no black halo.
                 cfg.ignoreShadowsSingleWindow = YES;
             }
+            // Match the system window chrome background color so any unclipped corner pixels
+            // under a framed Windows titlebar blend naturally instead of showing stark black.
+            CGColorRef bgColor = [NSColor windowBackgroundColor].CGColor;
+            if (bgColor != NULL) {
+                cfg.backgroundColor = bgColor;
+            }
             cfg.queueDepth = 3;
             uint32_t fps = max_fps > 0 ? max_fps : 60;
             cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);

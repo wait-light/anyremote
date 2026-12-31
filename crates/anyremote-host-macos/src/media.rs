@@ -808,7 +808,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         self.resolved_size = [width, height];
         self.window_alpha = match target {
             CaptureTargetDescriptor::WindowFamily { .. } => {
-                Some(build_rounded_corner_alpha(width, height, 10.0))
+                Some(build_rounded_corner_alpha(width, height, 16.0))
             }
             CaptureTargetDescriptor::Display { .. } => None,
         };
