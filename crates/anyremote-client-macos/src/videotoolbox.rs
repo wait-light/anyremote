@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
-use crate::nal::parse_h264_annex_b;
+use crate::nal::{parse_h264_annex_b, parse_hevc_annex_b};
 use anyremote_client_core::platform::PlatformError;
 use std::{
     ffi::c_void,
@@ -101,6 +101,16 @@ unsafe extern "C" {
         parameter_set_pointers: *const *const u8,
         parameter_set_sizes: *const usize,
         nal_unit_header_length: i32,
+        format_description_out: *mut CMVideoFormatDescriptionRef,
+    ) -> OSStatus;
+
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: CFAllocatorRef,
+        parameter_set_count: usize,
+        parameter_set_pointers: *const *const u8,
+        parameter_set_sizes: *const usize,
+        nal_unit_header_length: i32,
+        extensions: CFDictionaryRef,
         format_description_out: *mut CMVideoFormatDescriptionRef,
     ) -> OSStatus;
 
@@ -575,6 +585,273 @@ impl Default for VtH264Decoder {
 }
 
 impl Drop for VtH264Decoder {
+    fn drop(&mut self) {
+        self.destroy_session();
+    }
+}
+
+/// Real VideoToolbox H.265/HEVC hardware decoder producing Metal-compatible
+/// NV12 (`420v`) zero-copy `CvPixelBuffer` frames.
+pub struct VtHevcDecoder {
+    vps: Vec<u8>,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+    format_desc: Option<NonNull<c_void>>,
+    session: Option<NonNull<c_void>>,
+    slot: Box<CallbackSlot>,
+}
+
+// SAFETY: Exclusively owned and driven by a single decode worker thread (`&mut self`).
+unsafe impl Send for VtHevcDecoder {}
+
+impl VtHevcDecoder {
+    pub fn new() -> Self {
+        Self {
+            vps: Vec::new(),
+            sps: Vec::new(),
+            pps: Vec::new(),
+            format_desc: None,
+            session: None,
+            slot: Box::new(CallbackSlot {
+                last_frame: Mutex::new(Ok(None)),
+            }),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.destroy_session();
+        self.vps.clear();
+        self.sps.clear();
+        self.pps.clear();
+    }
+
+    fn destroy_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            // SAFETY: Valid owned `VTDecompressionSessionRef`; invalidate before release.
+            unsafe {
+                VTDecompressionSessionInvalidate(session.as_ptr());
+                CFRelease(session.as_ptr().cast());
+            }
+        }
+        if let Some(fmt) = self.format_desc.take() {
+            // SAFETY: Valid owned `CMVideoFormatDescriptionRef`.
+            unsafe { CFRelease(fmt.as_ptr().cast()) };
+        }
+    }
+
+    fn ensure_session(&mut self, vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<(), PlatformError> {
+        if self.session.is_some() && self.vps == vps && self.sps == sps && self.pps == pps {
+            return Ok(());
+        }
+        self.destroy_session();
+
+        let param_ptrs = [vps.as_ptr(), sps.as_ptr(), pps.as_ptr()];
+        let param_sizes = [vps.len(), sps.len(), pps.len()];
+        let mut format_desc: CMVideoFormatDescriptionRef = ptr::null_mut();
+        // SAFETY: Arrays have length 3 and remain valid across the call.
+        let status = unsafe {
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                ptr::null(),
+                3,
+                param_ptrs.as_ptr(),
+                param_sizes.as_ptr(),
+                4,
+                ptr::null(),
+                &mut format_desc,
+            )
+        };
+        check_status(
+            "CMVideoFormatDescriptionCreateFromHEVCParameterSets",
+            status,
+        )?;
+        let format_desc = NonNull::new(format_desc)
+            .ok_or_else(|| PlatformError::Native("null HEVC CMVideoFormatDescription".into()))?;
+
+        // SAFETY: Configure Metal-compatible IOSurface-backed NV12 (`420v`) destination attributes.
+        let attrs = unsafe {
+            let dict = CFDictionaryCreateMutable(
+                ptr::null(),
+                3,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            let fmt_val = K_CV_PIXEL_FORMAT_420_BIPLANAR_VIDEO_RANGE as i32;
+            let fmt_num = CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                (&fmt_val as *const i32).cast(),
+            );
+            let io_props = CFDictionaryCreateMutable(
+                ptr::null(),
+                0,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            CFDictionarySetValue(dict, kCVPixelBufferPixelFormatTypeKey, fmt_num);
+            CFDictionarySetValue(dict, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+            CFDictionarySetValue(dict, kCVPixelBufferIOSurfacePropertiesKey, io_props.cast());
+            CFRelease(fmt_num);
+            CFRelease(io_props.cast());
+            dict
+        };
+
+        let callback_record = VTDecompressionOutputCallbackRecord {
+            callback: vt_decode_callback,
+            refcon: (self.slot.as_mut() as *mut CallbackSlot).cast(),
+        };
+        let mut session: VTDecompressionSessionRef = ptr::null_mut();
+        // SAFETY: `format_desc`, `attrs`, and `callback_record` are valid for the call.
+        let create_status = unsafe {
+            let s = VTDecompressionSessionCreate(
+                ptr::null(),
+                format_desc.as_ptr(),
+                ptr::null(),
+                attrs.cast(),
+                &callback_record,
+                &mut session,
+            );
+            CFRelease(attrs.cast());
+            s
+        };
+        if create_status != 0 {
+            // SAFETY: Release `format_desc` on session creation failure.
+            unsafe { CFRelease(format_desc.as_ptr().cast()) };
+            return check_status("VTDecompressionSessionCreate(HEVC)", create_status);
+        }
+        let session = NonNull::new(session)
+            .ok_or_else(|| PlatformError::Native("null HEVC VTDecompressionSession".into()))?;
+        // SAFETY: Hint low-latency real-time HEVC decoding.
+        unsafe {
+            let _ = VTSessionSetProperty(
+                session.as_ptr().cast(),
+                kVTDecompressionPropertyKey_RealTime,
+                kCFBooleanTrue,
+            );
+        }
+
+        self.vps = vps.to_vec();
+        self.sps = sps.to_vec();
+        self.pps = pps.to_vec();
+        self.format_desc = Some(format_desc);
+        self.session = Some(session);
+        Ok(())
+    }
+
+    /// Decodes one Annex-B HEVC access unit synchronously into a zero-copy `CvPixelBuffer`.
+    pub fn decode_annex_b(
+        &mut self,
+        annex_b: &[u8],
+    ) -> Result<Option<CvPixelBuffer>, PlatformError> {
+        let parsed = parse_hevc_annex_b(annex_b);
+        if let (Some(vps), Some(sps), Some(pps)) = (parsed.vps, parsed.sps, parsed.pps) {
+            self.ensure_session(vps, sps, pps)?;
+        }
+        if parsed.hvcc_payload.is_empty() {
+            return Ok(None);
+        }
+        let (Some(session), Some(format_desc)) = (self.session, self.format_desc) else {
+            return Ok(None);
+        };
+
+        let len = parsed.hvcc_payload.len();
+        let mut block_buf: CMBlockBufferRef = ptr::null_mut();
+        // SAFETY: Allocates an owned CoreMedia memory block of `len` bytes.
+        let status = unsafe {
+            CMBlockBufferCreateWithMemoryBlock(
+                ptr::null(),
+                ptr::null_mut(),
+                len,
+                ptr::null(),
+                ptr::null(),
+                0,
+                len,
+                0,
+                &mut block_buf,
+            )
+        };
+        check_status("CMBlockBufferCreateWithMemoryBlock(HEVC)", status)?;
+
+        // SAFETY: `block_buf` has capacity `len` matching `hvcc_payload`.
+        let copy_status = unsafe {
+            CMBlockBufferReplaceDataBytes(parsed.hvcc_payload.as_ptr().cast(), block_buf, 0, len)
+        };
+        if copy_status != 0 {
+            // SAFETY: Release `block_buf` on failure.
+            unsafe { CFRelease(block_buf.cast()) };
+            check_status("CMBlockBufferReplaceDataBytes(HEVC)", copy_status)?;
+        }
+
+        let sample_sizes = [len];
+        let mut sample_buf: CMSampleBufferRef = ptr::null_mut();
+        // SAFETY: `block_buf` and `format_desc` are valid; `sample_buf` retains them.
+        let sample_status = unsafe {
+            let s = CMSampleBufferCreateReady(
+                ptr::null(),
+                block_buf,
+                format_desc.as_ptr(),
+                1,
+                0,
+                ptr::null(),
+                1,
+                sample_sizes.as_ptr(),
+                &mut sample_buf,
+            );
+            CFRelease(block_buf.cast());
+            s
+        };
+        check_status("CMSampleBufferCreateReady(HEVC)", sample_status)?;
+
+        {
+            let mut guard = self
+                .slot
+                .last_frame
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Ok(None);
+        }
+
+        let mut info_flags: u32 = 0;
+        // SAFETY: Synchronous decode + wait so the decoded `CvPixelBuffer` is immediately ready.
+        let decode_status = unsafe {
+            let s = VTDecompressionSessionDecodeFrame(
+                session.as_ptr(),
+                sample_buf,
+                0,
+                ptr::null_mut(),
+                &mut info_flags,
+            );
+            let wait_s = if s == 0 {
+                VTDecompressionSessionWaitForAsynchronousFrames(session.as_ptr())
+            } else {
+                0
+            };
+            CFRelease(sample_buf.cast());
+            if s != 0 { s } else { wait_s }
+        };
+        check_status("VTDecompressionSessionDecodeFrame(HEVC)", decode_status)?;
+
+        let mut guard = self
+            .slot
+            .last_frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *guard, Ok(None)) {
+            Ok(frame) => Ok(frame),
+            Err(cb_status) => {
+                check_status("VTDecompressionOutputCallback(HEVC)", cb_status)?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl Default for VtHevcDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for VtHevcDecoder {
     fn drop(&mut self) {
         self.destroy_session();
     }

@@ -275,7 +275,7 @@ pub struct Mapping {
 }
 
 impl Directory {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn empty_remote() -> Self {
         Self {
             revision: 0,

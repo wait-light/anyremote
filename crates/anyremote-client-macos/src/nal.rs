@@ -80,6 +80,45 @@ pub fn parse_h264_annex_b(data: &[u8]) -> ParsedH264Unit<'_> {
     parsed
 }
 
+/// Parsed H.265/HEVC access unit separated into VPS/SPS/PPS and HVCC-framed VCL slices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedHevcUnit<'a> {
+    pub vps: Option<&'a [u8]>,
+    pub sps: Option<&'a [u8]>,
+    pub pps: Option<&'a [u8]>,
+    pub has_idr: bool,
+    pub hvcc_payload: Vec<u8>,
+}
+
+/// Parses an Annex-B H.265/HEVC access unit, extracting VPS (32), SPS (33),
+/// PPS (34), and repacking VCL NAL units (types 0..=31) into 4-byte big-endian
+/// length-prefixed HVCC format for VideoToolbox.
+pub fn parse_hevc_annex_b(data: &[u8]) -> ParsedHevcUnit<'_> {
+    let mut parsed = ParsedHevcUnit::default();
+    for nal in split_annex_b(data) {
+        let Some(&first) = nal.first() else {
+            continue;
+        };
+        let nal_type = (first >> 1) & 0x3F;
+        match nal_type {
+            32 => parsed.vps = Some(nal),
+            33 => parsed.sps = Some(nal),
+            34 => parsed.pps = Some(nal),
+            0..=31 => {
+                if matches!(nal_type, 19..=21) {
+                    parsed.has_idr = true;
+                }
+                if let Ok(len) = u32::try_from(nal.len()) {
+                    parsed.hvcc_payload.extend_from_slice(&len.to_be_bytes());
+                    parsed.hvcc_payload.extend_from_slice(nal);
+                }
+            }
+            _ => {}
+        }
+    }
+    parsed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +148,25 @@ mod tests {
         assert!(parsed.pps.is_none());
         assert!(!parsed.has_idr);
         assert!(parsed.avcc_payload.is_empty());
+    }
+
+    #[test]
+    fn parses_hevc_annex_b_into_vps_sps_pps_and_hvcc() {
+        // HEVC NAL header byte 0 = (nal_type << 1): VPS=32 (0x40), SPS=33 (0x42), PPS=34 (0x44), IDR_W_RADL=19 (0x26)
+        let stream = [
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, // VPS
+            0, 0, 0, 1, 0x42, 0x01, 0x01, // SPS
+            0, 0, 1, 0x44, 0x01, 0xC0, // PPS
+            0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x02, // IDR
+        ];
+        let parsed = parse_hevc_annex_b(&stream);
+        assert_eq!(parsed.vps, Some(&[0x40, 0x01, 0x0C][..]));
+        assert_eq!(parsed.sps, Some(&[0x42, 0x01, 0x01][..]));
+        assert_eq!(parsed.pps, Some(&[0x44, 0x01, 0xC0][..]));
+        assert!(parsed.has_idr);
+        assert_eq!(
+            parsed.hvcc_payload,
+            vec![0, 0, 0, 4, 0x26, 0x01, 0xAF, 0x02]
+        );
     }
 }

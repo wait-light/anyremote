@@ -624,7 +624,7 @@ impl Host {
             .map_err(|_| "工作区状态不可用，请重新启动客户端。".into())
     }
 
-    fn update(
+    pub(crate) fn update(
         &self,
         app: &AppHandle,
         change: impl FnOnce(&mut Directory) -> Result<(), String>,
@@ -868,6 +868,15 @@ pub async fn select_remote_display(
         }
         return Ok(result);
     }
+    #[cfg(target_os = "macos")]
+    if snapshot.mode == "remote" {
+        if open {
+            view.app_handle()
+                .state::<crate::macos_remote::MacRemotes>()
+                .open_display_by_ui_id(&display_id)?;
+        }
+        return Ok(None);
+    }
     let _ = open;
     Err("当前连接不提供桌面。".into())
 }
@@ -880,6 +889,12 @@ pub async fn open_mapped_window(
     window_id: String,
 ) -> Result<Option<String>, String> {
     authorize(&view, Some(&window_id))?;
+    #[cfg(target_os = "macos")]
+    if host.snapshot()?.mode == "remote" {
+        app.state::<crate::macos_remote::MacRemotes>()
+            .open_window_by_ui_id(&window_id)?;
+        return Ok(None);
+    }
     open_window(app, &host, window_id, None)
         .await?
         .map(OpenReceipt::encode)

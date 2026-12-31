@@ -307,9 +307,61 @@ impl AudioInputBackend for MacAudioInput {
     }
 }
 
+/// Stateful 48 kHz stereo Opus decoder matching `anyremote-session::audio::AudioProfile::Opus10`.
+pub struct MacOpusDecoder {
+    decoder: opus::Decoder,
+    scratch: Vec<i16>,
+}
+
+impl MacOpusDecoder {
+    pub fn new() -> Result<Self, PlatformError> {
+        let decoder = opus::Decoder::new(48_000, opus::Channels::Stereo)
+            .map_err(|e| PlatformError::Native(Box::new(e)))?;
+        Ok(Self {
+            decoder,
+            // 20 ms max stereo buffer (960 frames * 2 channels).
+            scratch: vec![0i16; 960 * 2],
+        })
+    }
+
+    /// Decodes one Opus packet into interleaved 48 kHz stereo S16LE PCM samples.
+    pub fn decode_packet(&mut self, payload: &[u8]) -> Result<&[i16], PlatformError> {
+        let frames = self
+            .decoder
+            .decode(payload, &mut self.scratch, false)
+            .map_err(|e| PlatformError::Native(Box::new(e)))?;
+        Ok(&self.scratch[..frames * 2])
+    }
+
+    /// Generates one 10 ms PLC concealment frame when a packet is lost.
+    pub fn decode_plc(&mut self) -> Result<&[i16], PlatformError> {
+        let frames = self
+            .decoder
+            .decode(&[], &mut self.scratch[..480 * 2], false)
+            .map_err(|e| PlatformError::Native(Box::new(e)))?;
+        Ok(&self.scratch[..frames * 2])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opus_decoder_round_trips_48k_stereo_10ms_frame() {
+        let mut enc = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio)
+            .expect("Opus encoder");
+        let pcm_in = vec![0i16; 480 * 2];
+        let mut encoded = vec![0u8; 512];
+        let n = enc.encode(&pcm_in, &mut encoded).expect("Opus encode");
+        assert!(n > 0);
+
+        let mut dec = MacOpusDecoder::new().expect("MacOpusDecoder");
+        let pcm_out = dec.decode_packet(&encoded[..n]).expect("Opus decode");
+        assert_eq!(pcm_out.len(), 480 * 2);
+        let plc = dec.decode_plc().expect("Opus PLC");
+        assert_eq!(plc.len(), 480 * 2);
+    }
 
     #[test]
     fn mac_audio_output_starts_accepts_bounded_pcm_and_disposes_cleanly() {

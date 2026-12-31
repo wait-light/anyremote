@@ -1,24 +1,126 @@
 //! macOS Tauri bridge managing real `MacEmbeddedClient` sessions, saved
-//! connection profiles, and online pairing (`anyremote_session::pair_online`).
+//! connection profiles, live `Host::directory` synchronization, online pairing
+//! (`anyremote_session::pair_online`), and main-thread AppKit + Metal presentation.
 
 #![cfg(target_os = "macos")]
 
-use crate::profiles::{Profile, ProfileDraft, ProfileStore};
+use crate::{
+    host::Host,
+    model::{Application, Backend, Capabilities, RemoteDisplay, RemoteWindow, TrayCatalogState},
+    profiles::{Profile, ProfileDraft, ProfileStore},
+};
+use anyremote_client_core::platform::{
+    GraphicsPipeline, MappedWindowHost, PresentTarget, SurfaceKind, SurfaceRectPx, SurfaceSpec,
+    VideoPresenter, VirtualRectPx,
+};
 use anyremote_client_macos::{
-    MacClientConfig, MacEmbeddedClient, MacEmbeddedDirectory, MacEmbeddedEvent, ModifierPolicy,
+    MacClientConfig, MacDecodedFrame, MacEmbeddedClient, MacEmbeddedDirectory, MacEmbeddedEvent,
+    MacGraphicsPipeline, MacSurfaceId, MacVideoPresenter, MacWindowHost, ModifierPolicy,
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 struct ManagedSession {
     profile: Profile,
-    client: MacEmbeddedClient,
+    client: Arc<MacEmbeddedClient>,
     last_error: Option<String>,
+}
+
+struct MainThreadViewer {
+    host: MacWindowHost,
+    presenter: MacVideoPresenter,
+    surfaces: HashMap<(String, u64), MacSurfaceId>,
+}
+
+thread_local! {
+    static MAIN_VIEWER: RefCell<Option<MainThreadViewer>> = const { RefCell::new(None) };
+}
+
+fn present_on_main_thread(
+    profile_id: String,
+    decoded: MacDecodedFrame,
+    client: Arc<MacEmbeddedClient>,
+) {
+    MAIN_VIEWER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let pipeline = MacGraphicsPipeline;
+            let Ok(ctx) = pipeline.create_context() else {
+                return;
+            };
+            let Some(renderer) = ctx.metal_renderer().cloned() else {
+                return;
+            };
+            let Ok(presenter) = pipeline.create_presenter(&ctx) else {
+                return;
+            };
+            *slot = Some(MainThreadViewer {
+                host: MacWindowHost::with_native_appkit(renderer),
+                presenter,
+                surfaces: HashMap::new(),
+            });
+        }
+        let Some(viewer) = slot.as_mut() else {
+            return;
+        };
+
+        let key = (profile_id, decoded.header.attachment);
+        let surface_id = if let Some(&id) = viewer.surfaces.get(&key) {
+            id
+        } else {
+            let [w, h] = decoded.header.size;
+            let spec = SurfaceSpec {
+                title: "AnyRemote".into(),
+                kind: SurfaceKind::Independent,
+                alpha_composed: decoded.frame.has_alpha,
+                no_activate: false,
+                initial_bounds: Some(VirtualRectPx::new(120, 120, 120 + w as i32, 120 + h as i32)),
+                frame_caps: None,
+            };
+            let Ok(id) = viewer.host.create_surface(&spec) else {
+                return;
+            };
+            if let Some(layer) = viewer.host.surface_metal_layer(id) {
+                viewer.presenter.attach_metal_layer(id, layer);
+            }
+            viewer.surfaces.insert(key, id);
+            id
+        };
+
+        let [w, h] = decoded.header.size;
+        let targets = [PresentTarget {
+            surface: surface_id,
+            crop: SurfaceRectPx::new(0, 0, w as i32, h as i32),
+            alpha_composed: decoded.frame.has_alpha,
+        }];
+        let _ = viewer
+            .presenter
+            .present_batch(&decoded.header, &decoded.frame, &targets);
+
+        // Drain native AppKit keyboard/pointer/scroll/IME events and forward them to QUIC.
+        let mut events = Vec::new();
+        viewer.host.event_queue().drain(&mut events);
+        for ev in events {
+            let _ = client.send_view_event(ev);
+        }
+    });
+}
+
+fn shutdown_main_thread_viewer() {
+    MAIN_VIEWER.with(|cell| {
+        if let Some(mut viewer) = cell.borrow_mut().take() {
+            for (_, id) in viewer.surfaces.drain() {
+                viewer.presenter.destroy_surface(id);
+                viewer.host.destroy_surface(id);
+            }
+        }
+    });
 }
 
 /// Tauri-managed registry of macOS remote profiles and live `MacEmbeddedClient` runtimes.
@@ -67,6 +169,96 @@ impl MacRemotes {
                 );
             }
         }
+        Self::sync_host_directory(app, &self.sessions);
+    }
+
+    fn sync_host_directory(
+        app: &AppHandle,
+        sessions: &Arc<Mutex<HashMap<String, ManagedSession>>>,
+    ) {
+        let guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backends = Vec::new();
+        let mut applications = Vec::new();
+        let mut windows = Vec::new();
+        let mut displays = Vec::new();
+
+        for entry in guard.values() {
+            let snap: MacEmbeddedDirectory = entry.client.snapshot();
+            let backend_id = entry.profile.id.clone();
+            backends.push(Backend {
+                id: backend_id.clone(),
+                name: entry.profile.name.clone(),
+                hostname: entry.profile.address.to_string(),
+                description: entry.last_error.clone().unwrap_or_default(),
+                status: if snap.connected {
+                    "online".into()
+                } else {
+                    "offline".into()
+                },
+                latency_ms: None,
+                appearance: entry.profile.appearance.to_view(),
+                commands: Default::default(),
+                tray_state: TrayCatalogState::Unsupported,
+                exchange: None,
+                microphone: None,
+                session_audio: None,
+                session_microphone: None,
+                compatibility: None,
+            });
+
+            for app_info in &snap.apps {
+                applications.push(Application {
+                    id: format!("{backend_id}:app:{}", app_info.app_id),
+                    backend_id: backend_id.clone(),
+                    name: app_info.label.clone(),
+                    kind: "app".into(),
+                    icon_url: None,
+                    capabilities: Capabilities {
+                        media: false,
+                        progress: false,
+                    },
+                });
+            }
+
+            for win in &snap.windows {
+                windows.push(RemoteWindow {
+                    id: format!("{backend_id}:win:{}", win.window_id),
+                    application_id: format!("{backend_id}:app:{}", win.app_id),
+                    title: win.title.clone(),
+                    subtitle: win.app_name.clone().unwrap_or_default(),
+                    opening: false,
+                    progress: None,
+                    thumbnail: None,
+                    aspect_size: None,
+                });
+            }
+
+            for disp in &snap.displays {
+                let w = disp.bounds[2].saturating_sub(disp.bounds[0]).max(0) as u32;
+                let h = disp.bounds[3].saturating_sub(disp.bounds[1]).max(0) as u32;
+                displays.push(RemoteDisplay {
+                    id: format!("{backend_id}:disp:{}", disp.display_id),
+                    backend_id: backend_id.clone(),
+                    name: disp.name.clone(),
+                    width: w,
+                    height: h,
+                    primary: disp.primary,
+                    mapped: snap.mapped_display == Some(disp.display_id),
+                });
+            }
+        }
+        drop(guard);
+
+        if let Some(host) = app.try_state::<Host>() {
+            let _ = host.update(app, |dir| {
+                dir.mode = "remote".into();
+                dir.backends = backends;
+                dir.applications = applications;
+                dir.windows = windows;
+                dir.displays = displays;
+                Ok(())
+            });
+        }
     }
 
     fn install_profile(
@@ -85,38 +277,58 @@ impl MacRemotes {
         let app_handle = app.clone();
         let profile_id = profile.id.clone();
         let sessions_ref = self.sessions.clone();
-        let client = MacEmbeddedClient::spawn(config, move |event| match event {
-            MacEmbeddedEvent::Directory(dir) => {
-                let _ = app_handle.emit(
-                    "anyremote://macos-directory",
-                    serde_json::json!({
-                        "profileId": profile_id,
-                        "connected": dir.connected,
-                        "remoteAllowed": dir.remote_allowed,
-                        "windows": dir.windows.len(),
-                        "displays": dir.displays.len(),
-                    }),
-                );
-            }
-            MacEmbeddedEvent::DecodedFrame(_) => {}
-            MacEmbeddedEvent::Disconnected(reason) => {
-                if let Some(entry) = sessions_ref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&profile_id)
-                {
-                    entry.last_error = Some(reason.clone());
+        let client_slot: Arc<Mutex<Option<Arc<MacEmbeddedClient>>>> = Arc::new(Mutex::new(None));
+        let client_slot_cb = client_slot.clone();
+
+        let client = Arc::new(
+            MacEmbeddedClient::spawn(config, move |event| match event {
+                MacEmbeddedEvent::Directory(dir) => {
+                    Self::sync_host_directory(&app_handle, &sessions_ref);
+                    let _ = app_handle.emit(
+                        "anyremote://macos-directory",
+                        serde_json::json!({
+                            "profileId": profile_id,
+                            "connected": dir.connected,
+                            "remoteAllowed": dir.remote_allowed,
+                            "windows": dir.windows.len(),
+                            "displays": dir.displays.len(),
+                        }),
+                    );
                 }
-                let _ = app_handle.emit(
-                    "anyremote://macos-disconnected",
-                    serde_json::json!({
-                        "profileId": profile_id,
-                        "reason": reason,
-                    }),
-                );
-            }
-        })
-        .map_err(|e| format!("{e:#}"))?;
+                MacEmbeddedEvent::DecodedFrame(decoded) => {
+                    if let Some(client_arc) = client_slot_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
+                        let pid = profile_id.clone();
+                        let _ = app_handle.run_on_main_thread(move || {
+                            present_on_main_thread(pid, *decoded, client_arc);
+                        });
+                    }
+                }
+                MacEmbeddedEvent::ClipboardOffer(_) => {}
+                MacEmbeddedEvent::Disconnected(reason) => {
+                    if let Some(entry) = sessions_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&profile_id)
+                    {
+                        entry.last_error = Some(reason.clone());
+                    }
+                    Self::sync_host_directory(&app_handle, &sessions_ref);
+                    let _ = app_handle.emit(
+                        "anyremote://macos-disconnected",
+                        serde_json::json!({
+                            "profileId": profile_id,
+                            "reason": reason,
+                        }),
+                    );
+                }
+            })
+            .map_err(|e| format!("{e:#}"))?,
+        );
+        *client_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
 
         if connect_now {
             client.connect().map_err(|e| format!("{e:#}"))?;
@@ -132,7 +344,42 @@ impl MacRemotes {
                     last_error: None,
                 },
             );
+        Self::sync_host_directory(app, &self.sessions);
         Ok(())
+    }
+
+    pub(crate) fn open_window_by_ui_id(&self, ui_window_id: &str) -> Result<(), String> {
+        let (profile_id, raw_win) = ui_window_id
+            .split_once(":win:")
+            .ok_or_else(|| format!("invalid macOS remote window id: {ui_window_id}"))?;
+        let window_id: u64 = raw_win
+            .parse()
+            .map_err(|_| format!("invalid window id number: {raw_win}"))?;
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard
+            .get(profile_id)
+            .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+        session
+            .client
+            .open_window(window_id)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    pub(crate) fn open_display_by_ui_id(&self, ui_display_id: &str) -> Result<(), String> {
+        let (profile_id, raw_disp) = ui_display_id
+            .split_once(":disp:")
+            .ok_or_else(|| format!("invalid macOS remote display id: {ui_display_id}"))?;
+        let display_id: u64 = raw_disp
+            .parse()
+            .map_err(|_| format!("invalid display id number: {raw_disp}"))?;
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard
+            .get(profile_id)
+            .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+        session
+            .client
+            .open_display(display_id)
+            .map_err(|e| format!("{e:#}"))
     }
 
     pub(crate) fn status_list(&self) -> Vec<MacProfileStatus> {
@@ -156,10 +403,10 @@ impl MacRemotes {
     }
 
     pub(crate) fn shutdown(&self) {
+        shutdown_main_thread_viewer();
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         for (_, session) in guard.drain() {
             let _ = session.client.disconnect();
-            drop(session.client);
         }
     }
 }
@@ -188,6 +435,7 @@ pub(crate) fn save_remote_profile(
 
 #[tauri::command]
 pub(crate) fn remove_remote_profile(
+    app: AppHandle,
     remotes: tauri::State<'_, MacRemotes>,
     id: String,
 ) -> Result<(), String> {
@@ -200,6 +448,7 @@ pub(crate) fn remove_remote_profile(
     {
         let _ = session.client.disconnect();
     }
+    MacRemotes::sync_host_directory(&app, &remotes.sessions);
     Ok(())
 }
 

@@ -5,20 +5,27 @@
 #![cfg(target_os = "macos")]
 
 use crate::{
-    audio::MacAudioOutput,
+    appkit_view::MacViewEvent,
+    audio::{MacAudioOutput, MacOpusDecoder},
+    clipboard::MacClipboardBackend,
     graphics::{MacFrame, MacGraphicsPipeline},
-    keymap::ModifierPolicy,
+    keymap::{ModifierPolicy, macos_keycode_to_win32},
 };
 use anyhow::{Context, Result};
 use anyremote_client_core::{
     attachment_switch::SelectionTarget,
     core::{ClientCore, Effect, ViewAction},
-    platform::{AudioOutputBackend, GraphicsPipeline, VideoDecoder},
+    platform::{AudioOutputBackend, ClipboardBackend, GraphicsPipeline, VideoDecoder},
 };
+use anyremote_input::{RawKey, ScrollDelta};
 use anyremote_session::{
-    AppInfo, Attachment, Command, ControlRequest, DisplayInfo, Identity, InputRequest,
-    LauncherInfo, MediaPacket, ServerEvent, WindowInfo, audio::AudioPacket, connect,
-    media::VideoFrame, read_message, write_message,
+    AppInfo, Attachment, Command, ControlRequest, DisplayInfo, Identity, InputCommand,
+    InputRequest, LauncherInfo, MediaPacket, ServerEvent, WindowInfo,
+    audio::AudioPacket,
+    clipboard_sync::ClipboardOffer,
+    connect,
+    media::{VideoFrame, VideoHeader},
+    read_message, write_message,
 };
 use std::{
     fs,
@@ -91,11 +98,19 @@ impl MacEmbeddedDirectory {
     }
 }
 
+/// Decoded video frame paired with its wire `VideoHeader` for main-thread Metal presentation.
+#[derive(Debug)]
+pub struct MacDecodedFrame {
+    pub header: VideoHeader,
+    pub frame: MacFrame,
+}
+
 /// Events emitted by [`MacEmbeddedClient`] to its host shell (e.g. Tauri desktop backend).
 #[derive(Debug)]
 pub enum MacEmbeddedEvent {
     Directory(Box<MacEmbeddedDirectory>),
-    DecodedFrame(Box<MacFrame>),
+    DecodedFrame(Box<MacDecodedFrame>),
+    ClipboardOffer(ClipboardOffer),
     Disconnected(String),
 }
 
@@ -106,6 +121,8 @@ enum RuntimeIntent {
     OpenDisplay(u64),
     Launch { launcher_id: String },
     CloseApp { app_id: u64 },
+    ViewEvent(MacViewEvent),
+    PublishClipboard(ClipboardOffer),
     Shutdown,
 }
 
@@ -192,6 +209,17 @@ impl MacEmbeddedClient {
         self.send(RuntimeIntent::CloseApp { app_id })
     }
 
+    /// Forwards a native AppKit view event (keyboard, pointer, precision scroll, IME)
+    /// into the client state machine and QUIC input channel.
+    pub fn send_view_event(&self, event: MacViewEvent) -> Result<()> {
+        self.send(RuntimeIntent::ViewEvent(event))
+    }
+
+    /// Publishes an inbound remote clipboard offer to the macOS `NSPasteboard` backend.
+    pub fn publish_clipboard_offer(&self, offer: ClipboardOffer) -> Result<()> {
+        self.send(RuntimeIntent::PublishClipboard(offer))
+    }
+
     pub fn snapshot(&self) -> MacEmbeddedDirectory {
         self.directory
             .lock()
@@ -247,7 +275,10 @@ fn spawn_decode_worker(
                 if let Ok(Some(decoded)) =
                     decoder.decode(&frame.header, &frame.h264, alpha, deadline)
                 {
-                    on_event(MacEmbeddedEvent::DecodedFrame(Box::new(decoded)));
+                    on_event(MacEmbeddedEvent::DecodedFrame(Box::new(MacDecodedFrame {
+                        header: frame.header,
+                        frame: decoded,
+                    })));
                 }
             }
         })
@@ -270,6 +301,9 @@ async fn run_client_loop(
     let _decode_worker = spawn_decode_worker(video_rx, on_event.clone());
     let (audio_tx, mut audio_rx) = mpsc::channel::<AudioPacket>(32);
     let mut audio_out = MacAudioOutput::new().ok();
+    let mut opus_dec = MacOpusDecoder::new().ok();
+    let mut clipboard = MacClipboardBackend::new();
+    let mut latest_mapping_id: u64 = 0;
 
     let (server_ev_tx, mut server_ev_rx) = mpsc::channel::<ServerEvent>(128);
     let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<String>(4);
@@ -289,7 +323,7 @@ async fn run_client_loop(
         tokio::select! {
             Some(packet) = audio_rx.recv() => {
                 if let Some(audio) = audio_out.as_mut() {
-                    play_audio_packet(audio, &packet);
+                    play_audio_packet(audio, opus_dec.as_mut(), &packet);
                 }
             }
             maybe_intent = intents.recv() => {
@@ -432,6 +466,20 @@ async fn run_client_loop(
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
                         publish(&core);
                     }
+                    RuntimeIntent::ViewEvent(view_event) => {
+                        handle_view_event(
+                            &mut core,
+                            config.modifier_policy,
+                            &mut latest_mapping_id,
+                            &mut next_req_id,
+                            view_event,
+                        );
+                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                    }
+                    RuntimeIntent::PublishClipboard(offer) => {
+                        let _ = clipboard.publish_remote_offer(offer.clone());
+                        on_event(MacEmbeddedEvent::ClipboardOffer(offer));
+                    }
                 }
             }
             Some(event) = server_ev_rx.recv() => {
@@ -460,14 +508,139 @@ async fn run_client_loop(
     }
 }
 
-/// Helper feeding decoded PCM frames directly into `MacAudioOutput`.
-pub fn play_audio_packet(audio: &mut MacAudioOutput, packet: &AudioPacket) {
-    if let AudioPacket::Pcm(frame) = packet {
-        let mut samples = Vec::with_capacity(frame.pcm.len() / 2);
-        for chunk in frame.pcm.chunks_exact(2) {
-            samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+fn handle_view_event(
+    core: &mut ClientCore,
+    policy: ModifierPolicy,
+    latest_mapping_id: &mut u64,
+    next_req_id: &mut u64,
+    event: MacViewEvent,
+) {
+    let now = Instant::now();
+    let mapping_id = (*latest_mapping_id).max(1);
+    match event {
+        MacViewEvent::Key {
+            keycode,
+            down,
+            repeat,
+            ..
+        } => {
+            let Some(key) = macos_keycode_to_win32(keycode, policy) else {
+                return;
+            };
+            let raw = RawKey {
+                key,
+                down,
+                repeat: down && repeat,
+                repeat_count: 1,
+                system: false,
+            };
+            let id = *next_req_id;
+            *next_req_id += 1;
+            let forwarding = core.remote_allowed();
+            if core.input.observe(id, raw, forwarding).is_ok() {
+                let _ = core.flush_keys(now);
+            }
         }
-        let _ = audio.write_pcm(&samples);
+        MacViewEvent::PointerButton {
+            button,
+            down,
+            surface_px,
+            ..
+        } => {
+            let id = *next_req_id;
+            *next_req_id += 1;
+            let cmd = InputCommand::Button {
+                epoch: core.input.epoch(),
+                mapping_id,
+                point: surface_px,
+                button: button.into(),
+                down,
+            };
+            let _ = core.send_input(vec![id], cmd, now);
+        }
+        MacViewEvent::PointerMove { surface_px, .. } => {
+            let id = *next_req_id;
+            *next_req_id += 1;
+            let cmd = InputCommand::PointerMove {
+                epoch: core.input.epoch(),
+                mapping_id,
+                point: surface_px,
+            };
+            let _ = core.send_input(vec![id], cmd, now);
+        }
+        MacViewEvent::Scroll {
+            delta, surface_px, ..
+        } => {
+            let (dx, dy) = match delta {
+                ScrollDelta::Lines { x, y } => (
+                    (x * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                    (y * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                ),
+                ScrollDelta::Pixels { x, y } => (
+                    (x * 4.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                    (y * 4.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                ),
+            };
+            let id = *next_req_id;
+            *next_req_id += 1;
+            let cmd = InputCommand::Wheel {
+                epoch: core.input.epoch(),
+                mapping_id,
+                point: surface_px,
+                delta: dy,
+                horizontal: false,
+            };
+            if dy != 0 {
+                let _ = core.send_input(vec![id], cmd, now);
+            }
+            if dx != 0 {
+                let id_h = *next_req_id;
+                *next_req_id += 1;
+                let cmd_h = InputCommand::Wheel {
+                    epoch: core.input.epoch(),
+                    mapping_id,
+                    point: surface_px,
+                    delta: dx,
+                    horizontal: true,
+                };
+                let _ = core.send_input(vec![id_h], cmd_h, now);
+            }
+        }
+        MacViewEvent::FocusChanged { focused: false, .. } => {
+            let id = *next_req_id;
+            *next_req_id += 1;
+            let _ = core.reset_input(id, now);
+        }
+        MacViewEvent::ImePreedit { .. }
+        | MacViewEvent::ImeCommit { .. }
+        | MacViewEvent::ImeCancel { .. }
+        | MacViewEvent::Resize { .. }
+        | MacViewEvent::FocusChanged { focused: true, .. }
+        | MacViewEvent::CloseRequested { .. } => {}
+    }
+}
+
+/// Helper feeding decoded PCM or Opus packets directly into `MacAudioOutput`.
+pub fn play_audio_packet(
+    audio: &mut MacAudioOutput,
+    opus_dec: Option<&mut MacOpusDecoder>,
+    packet: &AudioPacket,
+) {
+    match packet {
+        AudioPacket::Pcm(frame) => {
+            let mut samples = Vec::with_capacity(frame.pcm.len() / 2);
+            for chunk in frame.pcm.chunks_exact(2) {
+                samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            let _ = audio.write_pcm(&samples);
+        }
+        AudioPacket::Opus { payload, .. } => {
+            if let Some(dec) = opus_dec
+                && let Ok(pcm) = dec.decode_packet(payload)
+            {
+                let _ = audio.write_pcm(pcm);
+            }
+        }
     }
 }
 

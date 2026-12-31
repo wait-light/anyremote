@@ -74,14 +74,16 @@ impl GraphicsContext for MacGraphicsContext {
     type SurfaceId = MacSurfaceId;
 }
 
-/// macOS H.264 / HEVC decoder adapter backed by VideoToolbox (`VtH264Decoder`)
-/// with single-frame synchronous backpressure.
+/// macOS H.264 / HEVC decoder adapter backed by VideoToolbox (`VtH264Decoder`
+/// and `VtHevcDecoder`) with single-frame synchronous backpressure.
 pub struct MacVideoDecoder {
     ctx: MacGraphicsContext,
     codec: VideoCodec,
     active_generation: Option<u64>,
     #[cfg(target_os = "macos")]
     vt_h264: crate::videotoolbox::VtH264Decoder,
+    #[cfg(target_os = "macos")]
+    vt_hevc: crate::videotoolbox::VtHevcDecoder,
 }
 
 impl MacVideoDecoder {
@@ -92,6 +94,8 @@ impl MacVideoDecoder {
             active_generation: None,
             #[cfg(target_os = "macos")]
             vt_h264: crate::videotoolbox::VtH264Decoder::new(),
+            #[cfg(target_os = "macos")]
+            vt_hevc: crate::videotoolbox::VtHevcDecoder::new(),
         }
     }
 
@@ -115,7 +119,10 @@ impl VideoDecoder<MacGraphicsContext> for MacVideoDecoder {
             self.codec = header.codec;
             self.active_generation = None;
             #[cfg(target_os = "macos")]
-            self.vt_h264.reset();
+            {
+                self.vt_h264.reset();
+                self.vt_hevc.reset();
+            }
         }
         if self.active_generation != Some(header.generation) {
             if !header.keyframe {
@@ -124,15 +131,23 @@ impl VideoDecoder<MacGraphicsContext> for MacVideoDecoder {
             self.active_generation = Some(header.generation);
         }
         #[cfg(target_os = "macos")]
-        let pixel_buffer = if self.codec == VideoCodec::H264 {
-            let parsed = crate::nal::parse_h264_annex_b(bitstream);
-            if parsed.sps.is_some() && parsed.pps.is_some() {
-                self.vt_h264.decode_annex_b(bitstream)?
-            } else {
-                None
+        let pixel_buffer = match self.codec {
+            VideoCodec::H264 => {
+                let parsed = crate::nal::parse_h264_annex_b(bitstream);
+                if parsed.sps.is_some() && parsed.pps.is_some() {
+                    self.vt_h264.decode_annex_b(bitstream)?
+                } else {
+                    None
+                }
             }
-        } else {
-            None
+            VideoCodec::Hevc => {
+                let parsed = crate::nal::parse_hevc_annex_b(bitstream);
+                if parsed.vps.is_some() && parsed.sps.is_some() && parsed.pps.is_some() {
+                    self.vt_hevc.decode_annex_b(bitstream)?
+                } else {
+                    None
+                }
+            }
         };
         let alpha_plane = alpha
             .filter(|plane| !plane.is_empty())
@@ -152,7 +167,10 @@ impl VideoDecoder<MacGraphicsContext> for MacVideoDecoder {
     fn reset(&mut self) {
         self.active_generation = None;
         #[cfg(target_os = "macos")]
-        self.vt_h264.reset();
+        {
+            self.vt_h264.reset();
+            self.vt_hevc.reset();
+        }
     }
 }
 

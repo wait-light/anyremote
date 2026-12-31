@@ -52,9 +52,9 @@ const BACKGROUND_ARG: &str = "--background";
 fn main() {
     client_log::init();
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let directory = model::Directory::empty_remote();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let directory = model::Directory::demo()?;
         let host = host::Host::new(directory);
         let builder = tauri::Builder::default();

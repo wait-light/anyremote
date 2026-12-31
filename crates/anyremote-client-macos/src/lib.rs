@@ -27,7 +27,7 @@ pub use appkit::AppKitWindow;
 #[cfg(target_os = "macos")]
 pub use appkit_view::{MacEventQueue, MacViewEvent};
 #[cfg(target_os = "macos")]
-pub use audio::{MacAudioInput, MacAudioOutput};
+pub use audio::{MacAudioInput, MacAudioOutput, MacOpusDecoder};
 #[cfg(target_os = "macos")]
 pub use clipboard::MacClipboardBackend;
 pub use geometry::{
@@ -46,10 +46,11 @@ pub use keymap::{
 pub use metal::{MetalLayerSurface, MetalRenderer};
 #[cfg(target_os = "macos")]
 pub use runtime::{
-    MacClientConfig, MacEmbeddedClient, MacEmbeddedDirectory, MacEmbeddedEvent, play_audio_packet,
+    MacClientConfig, MacDecodedFrame, MacEmbeddedClient, MacEmbeddedDirectory, MacEmbeddedEvent,
+    play_audio_packet,
 };
 #[cfg(target_os = "macos")]
-pub use videotoolbox::{CvPixelBuffer, VtH264Decoder};
+pub use videotoolbox::{CvPixelBuffer, VtH264Decoder, VtHevcDecoder};
 pub use window::{MacEventLoopWaker, MacSurfaceId, MacWindowHost};
 
 use anyremote_session::{PeerCapabilities, PeerOs};
