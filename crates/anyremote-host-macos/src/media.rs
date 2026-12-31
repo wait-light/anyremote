@@ -101,6 +101,9 @@ mod vt_encoder {
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
         static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+        static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+        static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+        static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
         fn CVPixelBufferCreate(
             allocator: CFAllocatorRef,
             width: usize,
@@ -179,6 +182,9 @@ mod vt_encoder {
         static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
         static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
         static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+        static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
+        static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
+        static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
         static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
         fn VTCompressionSessionCreate(
@@ -436,6 +442,21 @@ mod vt_encoder {
                 set_i32(kVTCompressionPropertyKey_AverageBitRate, target_bps);
                 set_i32(kVTCompressionPropertyKey_ExpectedFrameRate, expected_fps);
                 set_i32(kVTCompressionPropertyKey_MaxKeyFrameInterval, max_gop);
+                let _ = VTSessionSetProperty(
+                    session.as_ptr().cast(),
+                    kVTCompressionPropertyKey_ColorPrimaries,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                );
+                let _ = VTSessionSetProperty(
+                    session.as_ptr().cast(),
+                    kVTCompressionPropertyKey_TransferFunction,
+                    kCVImageBufferTransferFunction_ITU_R_709_2,
+                );
+                let _ = VTSessionSetProperty(
+                    session.as_ptr().cast(),
+                    kVTCompressionPropertyKey_YCbCrMatrix,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                );
             }
 
             Ok(Self {

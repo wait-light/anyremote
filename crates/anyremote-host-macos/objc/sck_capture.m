@@ -151,6 +151,10 @@ void *anyremote_sck_start(
             cfg.width = width > 16 ? width : 16;
             cfg.height = height > 16 ? height : 16;
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            // Convert macOS Display P3 to sRGB and encode YCbCr with Rec.709 so
+            // Windows D3D11 / Media Foundation NV12->RGB rendering matches macOS colors.
+            cfg.colorSpaceName = kCGColorSpaceSRGB;
+            cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
             cfg.showsCursor = YES;
             cfg.queueDepth = 3;
             uint32_t fps = max_fps > 0 ? max_fps : 60;
