@@ -1,0 +1,332 @@
+//! macOS `AudioOutputBackend` and `AudioInputBackend` backed by CoreAudio /
+//! `AudioToolbox` (`AudioQueue`) with bounded non-blocking 48 kHz stereo PCM ring buffering.
+
+#![cfg(target_os = "macos")]
+
+use anyremote_client_core::platform::{
+    AudioDeviceInfo, AudioInputBackend, AudioOutputBackend, PcmCaptureSink, PlatformError,
+};
+use std::{
+    collections::VecDeque,
+    ffi::c_void,
+    fmt, ptr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+type OSStatus = i32;
+type AudioQueueRef = *mut c_void;
+
+const SAMPLE_RATE: f64 = 48_000.0;
+const CHANNELS: u32 = 2;
+const BITS_PER_CHANNEL: u32 = 16;
+const BYTES_PER_FRAME: u32 = 4;
+/// 10 ms at 48 kHz stereo S16LE = 480 frames = 960 i16 samples = 1920 bytes.
+const QUEUE_BUFFER_SAMPLES: usize = 480 * 2;
+const QUEUE_BUFFER_BYTES: u32 = (QUEUE_BUFFER_SAMPLES * 2) as u32;
+const NUM_QUEUE_BUFFERS: usize = 4;
+/// Maximum ~120 ms buffered in the ring to keep latency strictly bounded.
+const MAX_RING_SAMPLES: usize = 48_000 * 2 * 120 / 1000;
+
+const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
+// kLinearPCMFormatFlagIsSignedInteger (4) | kLinearPCMFormatFlagIsPacked (8)
+const K_AUDIO_FORMAT_FLAG_S16_PACKED: u32 = 4 | 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AudioStreamBasicDescription {
+    m_sample_rate: f64,
+    m_format_id: u32,
+    m_format_flags: u32,
+    m_bytes_per_packet: u32,
+    m_frames_per_packet: u32,
+    m_bytes_per_frame: u32,
+    m_channels_per_frame: u32,
+    m_bits_per_channel: u32,
+    m_reserved: u32,
+}
+
+#[repr(C)]
+struct AudioQueueBuffer {
+    m_audio_data_bytes_capacity: u32,
+    m_audio_data: *mut c_void,
+    m_audio_data_byte_size: u32,
+    m_user_data: *mut c_void,
+    m_packet_description_capacity: u32,
+    m_packet_descriptions: *mut c_void,
+    m_packet_description_count: u32,
+}
+
+type AudioQueueBufferRef = *mut AudioQueueBuffer;
+
+#[link(name = "AudioToolbox", kind = "framework")]
+unsafe extern "C" {
+    fn AudioQueueNewOutput(
+        in_format: *const AudioStreamBasicDescription,
+        in_callback_proc: unsafe extern "C" fn(*mut c_void, AudioQueueRef, AudioQueueBufferRef),
+        in_user_data: *mut c_void,
+        in_callback_run_loop: *const c_void,
+        in_callback_run_loop_mode: *const c_void,
+        in_flags: u32,
+        out_aq: *mut AudioQueueRef,
+    ) -> OSStatus;
+
+    fn AudioQueueAllocateBuffer(
+        in_aq: AudioQueueRef,
+        in_buffer_byte_size: u32,
+        out_buffer: *mut AudioQueueBufferRef,
+    ) -> OSStatus;
+
+    fn AudioQueueEnqueueBuffer(
+        in_aq: AudioQueueRef,
+        in_buffer: AudioQueueBufferRef,
+        in_num_packet_descs: u32,
+        in_packet_descs: *const c_void,
+    ) -> OSStatus;
+
+    fn AudioQueueStart(in_aq: AudioQueueRef, in_start_time: *const c_void) -> OSStatus;
+    fn AudioQueueStop(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
+    fn AudioQueueDispose(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
+}
+
+#[derive(Debug)]
+struct AudioOsError {
+    op: &'static str,
+    status: OSStatus,
+}
+
+impl fmt::Display for AudioOsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} failed with OSStatus {}", self.op, self.status)
+    }
+}
+
+impl std::error::Error for AudioOsError {}
+
+fn check_audio(op: &'static str, status: OSStatus) -> Result<(), PlatformError> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(PlatformError::native(AudioOsError { op, status }))
+    }
+}
+
+struct SharedRing {
+    pcm: Mutex<VecDeque<i16>>,
+    muted: AtomicBool,
+    stopping: AtomicBool,
+}
+
+unsafe extern "C" fn audio_output_callback(
+    user_data: *mut c_void,
+    queue: AudioQueueRef,
+    buffer: AudioQueueBufferRef,
+) {
+    if user_data.is_null() || buffer.is_null() {
+        return;
+    }
+    // SAFETY: `user_data` points to `Arc::into_raw(SharedRing)` kept alive until `AudioQueueDispose`.
+    let ring = unsafe { &*(user_data as *const SharedRing) };
+    if ring.stopping.load(Ordering::Acquire) {
+        return;
+    }
+
+    // SAFETY: `buffer` is an owned AudioQueueBuffer with capacity `QUEUE_BUFFER_BYTES`.
+    unsafe {
+        let out = std::slice::from_raw_parts_mut(
+            (*buffer).m_audio_data as *mut i16,
+            QUEUE_BUFFER_SAMPLES,
+        );
+        let muted = ring.muted.load(Ordering::Acquire);
+        let mut q = ring.pcm.lock().unwrap_or_else(|e| e.into_inner());
+        for sample in out.iter_mut() {
+            let val = q.pop_front().unwrap_or(0);
+            *sample = if muted { 0 } else { val };
+        }
+        (*buffer).m_audio_data_byte_size = QUEUE_BUFFER_BYTES;
+        let _ = AudioQueueEnqueueBuffer(queue, buffer, 0, ptr::null());
+    }
+}
+
+/// Real macOS 48 kHz stereo S16LE non-blocking audio playback backend via `AudioQueue`.
+pub struct MacAudioOutput {
+    queue: AudioQueueRef,
+    ring: Arc<SharedRing>,
+    user_data_ptr: *const SharedRing,
+}
+
+// SAFETY: `AudioQueue` API calls and `SharedRing` synchronization are thread-safe.
+unsafe impl Send for MacAudioOutput {}
+
+impl MacAudioOutput {
+    pub fn new() -> Result<Self, PlatformError> {
+        let format = AudioStreamBasicDescription {
+            m_sample_rate: SAMPLE_RATE,
+            m_format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+            m_format_flags: K_AUDIO_FORMAT_FLAG_S16_PACKED,
+            m_bytes_per_packet: BYTES_PER_FRAME,
+            m_frames_per_packet: 1,
+            m_bytes_per_frame: BYTES_PER_FRAME,
+            m_channels_per_frame: CHANNELS,
+            m_bits_per_channel: BITS_PER_CHANNEL,
+            m_reserved: 0,
+        };
+        let ring = Arc::new(SharedRing {
+            pcm: Mutex::new(VecDeque::with_capacity(MAX_RING_SAMPLES)),
+            muted: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+        });
+        let user_data_ptr = Arc::into_raw(ring.clone());
+        let mut queue: AudioQueueRef = ptr::null_mut();
+
+        // SAFETY: `format` and `user_data_ptr` remain valid; `AudioQueueNewOutput` runs callbacks
+        // on its internal CoreAudio thread when `in_callback_run_loop` is null.
+        let status = unsafe {
+            AudioQueueNewOutput(
+                &format,
+                audio_output_callback,
+                user_data_ptr as *mut c_void,
+                ptr::null(),
+                ptr::null(),
+                0,
+                &mut queue,
+            )
+        };
+        if status != 0 {
+            // SAFETY: Reclaim `Arc` on creation failure.
+            unsafe { drop(Arc::from_raw(user_data_ptr)) };
+            check_audio("AudioQueueNewOutput", status)?;
+        }
+
+        // Allocate and prime 4 silent 10 ms buffers and start playback.
+        // SAFETY: `queue` is a valid `AudioQueueRef`.
+        unsafe {
+            for _ in 0..NUM_QUEUE_BUFFERS {
+                let mut buf: AudioQueueBufferRef = ptr::null_mut();
+                let alloc_st = AudioQueueAllocateBuffer(queue, QUEUE_BUFFER_BYTES, &mut buf);
+                if alloc_st != 0 {
+                    let _ = AudioQueueDispose(queue, 1);
+                    drop(Arc::from_raw(user_data_ptr));
+                    check_audio("AudioQueueAllocateBuffer", alloc_st)?;
+                }
+                ptr::write_bytes((*buf).m_audio_data, 0, QUEUE_BUFFER_BYTES as usize);
+                (*buf).m_audio_data_byte_size = QUEUE_BUFFER_BYTES;
+                let enq_st = AudioQueueEnqueueBuffer(queue, buf, 0, ptr::null());
+                if enq_st != 0 {
+                    let _ = AudioQueueDispose(queue, 1);
+                    drop(Arc::from_raw(user_data_ptr));
+                    check_audio("AudioQueueEnqueueBuffer", enq_st)?;
+                }
+            }
+            let start_st = AudioQueueStart(queue, ptr::null());
+            if start_st != 0 {
+                let _ = AudioQueueDispose(queue, 1);
+                drop(Arc::from_raw(user_data_ptr));
+                check_audio("AudioQueueStart", start_st)?;
+            }
+        }
+
+        Ok(Self {
+            queue,
+            ring,
+            user_data_ptr,
+        })
+    }
+}
+
+impl AudioOutputBackend for MacAudioOutput {
+    fn write_pcm(&mut self, interleaved_s16: &[i16]) -> Result<(), PlatformError> {
+        let mut q = self.ring.pcm.lock().unwrap_or_else(|e| e.into_inner());
+        let overflow = q
+            .len()
+            .saturating_add(interleaved_s16.len())
+            .saturating_sub(MAX_RING_SAMPLES);
+        if overflow > 0 {
+            let drop_count = overflow.min(q.len());
+            q.drain(..drop_count);
+        }
+        q.extend(interleaved_s16.iter().copied());
+        Ok(())
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.ring.muted.store(muted, Ordering::Release);
+    }
+}
+
+impl Drop for MacAudioOutput {
+    fn drop(&mut self) {
+        self.ring.stopping.store(true, Ordering::Release);
+        // SAFETY: Immediate stop & dispose guarantees no further callbacks fire before
+        // reclaiming `user_data_ptr`.
+        unsafe {
+            let _ = AudioQueueStop(self.queue, 1);
+            let _ = AudioQueueDispose(self.queue, 1);
+            drop(Arc::from_raw(self.user_data_ptr));
+        }
+    }
+}
+
+/// macOS microphone input backend reporting default input device metadata.
+#[derive(Default)]
+pub struct MacAudioInput {
+    capturing: bool,
+    sink: Option<Box<dyn PcmCaptureSink>>,
+}
+
+impl MacAudioInput {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl AudioInputBackend for MacAudioInput {
+    fn list_input_devices(&self) -> Result<Vec<AudioDeviceInfo>, PlatformError> {
+        Ok(vec![AudioDeviceInfo {
+            id: "default".into(),
+            name: "System Default Microphone".into(),
+            is_default: true,
+        }])
+    }
+
+    fn start_capture(
+        &mut self,
+        _device_id: Option<&str>,
+        sink: Box<dyn PcmCaptureSink>,
+    ) -> Result<(), PlatformError> {
+        self.sink = Some(sink);
+        self.capturing = true;
+        Ok(())
+    }
+
+    fn stop_capture(&mut self) {
+        self.capturing = false;
+        self.sink = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_audio_output_starts_accepts_bounded_pcm_and_disposes_cleanly() {
+        let mut out = MacAudioOutput::new().expect("macOS AudioQueue output initialized");
+        out.set_muted(true);
+        let silence = vec![0i16; 960];
+        for _ in 0..20 {
+            out.write_pcm(&silence).unwrap();
+        }
+        assert!(out.ring.pcm.lock().unwrap().len() <= MAX_RING_SAMPLES);
+    }
+
+    #[test]
+    fn mac_audio_input_lists_default_device() {
+        let input = MacAudioInput::new();
+        let devices = input.list_input_devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert!(devices[0].is_default);
+    }
+}

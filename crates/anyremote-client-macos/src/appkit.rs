@@ -6,8 +6,10 @@
 #![cfg(target_os = "macos")]
 
 use crate::{
+    appkit_view::{MacEventQueue, create_metal_view, detach_view_state},
     geometry::{AppKitRectPt, appkit_screen_pt_to_virtual_px, virtual_px_to_appkit_screen_pt},
     metal::{MetalLayerSurface, MetalRenderer},
+    window::MacSurfaceId,
 };
 use anyremote_client_core::platform::{
     DisplayScale, PlatformError, SurfaceKind, SurfacePatch, SurfaceSpec, VirtualRectPx,
@@ -294,6 +296,7 @@ fn window_level_for(spec: &SurfaceSpec) -> NSInteger {
 /// windows are strictly main-thread affine.
 pub struct AppKitWindow {
     window: NonNull<c_void>,
+    metal_view: NonNull<c_void>,
     layer: MetalLayerSurface,
     alpha_composed: bool,
     no_activate: bool,
@@ -301,8 +304,14 @@ pub struct AppKitWindow {
 }
 
 impl AppKitWindow {
-    /// Creates a real AppKit `NSWindow` backed by a `CAMetalLayer` bound to `renderer`.
-    pub fn new(renderer: MetalRenderer, spec: &SurfaceSpec) -> Result<Self, PlatformError> {
+    /// Creates a real AppKit `NSWindow` backed by an `AnyRemoteMetalView` and
+    /// `CAMetalLayer` bound to `renderer`, pushing input/IME events into `queue`.
+    pub fn new(
+        renderer: MetalRenderer,
+        surface: MacSurfaceId,
+        spec: &SurfaceSpec,
+        queue: MacEventQueue,
+    ) -> Result<Self, PlatformError> {
         ensure_ns_application();
         let _pool = AutoreleasePool::push();
 
@@ -369,17 +378,23 @@ impl AppKitWindow {
         let layer = MetalLayerSurface::new(renderer, draw_w, draw_h, !spec.alpha_composed)?;
         layer.set_contents_scale(scale);
 
-        // SAFETY: Attach `CAMetalLayer` as the `contentView`'s backing layer.
-        unsafe {
-            let content_view = msg_0(window.as_ptr(), sel(c"contentView"));
-            if !content_view.is_null() {
-                msg_void_1_bool(content_view, sel(c"setWantsLayer:"), true);
-                msg_void_1_id(content_view, sel(c"setLayer:"), layer.raw_layer_ptr());
-            }
-        }
+        // SAFETY: Create our `AnyRemoteMetalView` subclass, attach `CAMetalLayer`, and set as `contentView`.
+        let metal_view = unsafe {
+            let raw_view =
+                create_metal_view(ns_rect.size.width, ns_rect.size.height, surface, queue);
+            let view = NonNull::new(raw_view)
+                .ok_or_else(|| appkit_err("AnyRemoteMetalView allocation failed"))?;
+            msg_void_1_bool(view.as_ptr(), sel(c"setWantsLayer:"), true);
+            msg_void_1_id(view.as_ptr(), sel(c"setLayer:"), layer.raw_layer_ptr());
+            msg_void_1_id(window.as_ptr(), sel(c"setContentView:"), view.as_ptr());
+            msg_void_1_bool(window.as_ptr(), sel(c"setAcceptsMouseMovedEvents:"), true);
+            msg_void_1_id(window.as_ptr(), sel(c"makeFirstResponder:"), view.as_ptr());
+            view
+        };
 
         let this = Self {
             window,
+            metal_view,
             layer,
             alpha_composed: spec.alpha_composed,
             no_activate: spec.no_activate,
@@ -528,10 +543,12 @@ impl AppKitWindow {
 impl Drop for AppKitWindow {
     fn drop(&mut self) {
         let _pool = AutoreleasePool::push();
-        // SAFETY: `setReleasedWhenClosed:NO` was set at init, so we safely close then release once.
+        // SAFETY: Detach Rust `ViewState` before releasing the view and closing the window.
         unsafe {
+            detach_view_state(self.metal_view.as_ptr());
             msg_void_1_id(self.window.as_ptr(), sel(c"orderOut:"), ptr::null_mut());
             msg_void_0(self.window.as_ptr(), sel(c"close"));
+            objc_release(self.metal_view.as_ptr());
             objc_release(self.window.as_ptr());
         }
     }

@@ -92,6 +92,8 @@ pub struct MacWindowHost {
     focused: Option<MacSurfaceId>,
     #[cfg(target_os = "macos")]
     renderer: Option<crate::metal::MetalRenderer>,
+    #[cfg(target_os = "macos")]
+    events: crate::appkit_view::MacEventQueue,
 }
 
 impl MacWindowHost {
@@ -104,6 +106,8 @@ impl MacWindowHost {
             focused: None,
             #[cfg(target_os = "macos")]
             renderer: None,
+            #[cfg(target_os = "macos")]
+            events: crate::appkit_view::MacEventQueue::default(),
         }
     }
 
@@ -118,7 +122,14 @@ impl MacWindowHost {
             surfaces: HashMap::new(),
             focused: None,
             renderer: Some(renderer),
+            events: crate::appkit_view::MacEventQueue::default(),
         }
+    }
+
+    /// Returns the shared native input/IME event queue fed by all `AnyRemoteMetalView` surfaces.
+    #[cfg(target_os = "macos")]
+    pub fn event_queue(&self) -> crate::appkit_view::MacEventQueue {
+        self.events.clone()
     }
 
     /// Returns a cloned handle to the surface's `CAMetalLayer` swapchain when
@@ -151,7 +162,8 @@ impl MappedWindowHost<MacSurfaceId> for MacWindowHost {
         })?;
         #[cfg(target_os = "macos")]
         let native = if let Some(renderer) = &self.renderer {
-            let win = crate::appkit::AppKitWindow::new(renderer.clone(), spec)?;
+            let win =
+                crate::appkit::AppKitWindow::new(renderer.clone(), id, spec, self.events.clone())?;
             win.set_visible(true);
             Some(win)
         } else {

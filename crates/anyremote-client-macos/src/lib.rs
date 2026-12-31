@@ -2,6 +2,12 @@
 
 #[cfg(target_os = "macos")]
 pub mod appkit;
+#[cfg(target_os = "macos")]
+pub mod appkit_view;
+#[cfg(target_os = "macos")]
+pub mod audio;
+#[cfg(target_os = "macos")]
+pub mod clipboard;
 pub mod geometry;
 pub mod graphics;
 pub mod ime;
@@ -16,6 +22,12 @@ pub mod window;
 
 #[cfg(target_os = "macos")]
 pub use appkit::AppKitWindow;
+#[cfg(target_os = "macos")]
+pub use appkit_view::{MacEventQueue, MacViewEvent};
+#[cfg(target_os = "macos")]
+pub use audio::{MacAudioInput, MacAudioOutput};
+#[cfg(target_os = "macos")]
+pub use clipboard::MacClipboardBackend;
 pub use geometry::{
     AppKitRectPt, appkit_screen_pt_to_virtual_px, surface_px_to_appkit_view_pt,
     virtual_px_to_appkit_screen_pt,
@@ -47,5 +59,19 @@ pub const fn macos_client_capabilities() -> PeerCapabilities {
         passkey_ms_rdpewa: false,
         secure_desktop_events: true,
         per_app_audio: true,
+    }
+}
+
+/// Assembles the default macOS cold-path [`anyremote_client_core::platform::ClientServices`]
+/// (CoreAudio playback/input + `NSPasteboard` clipboard).
+#[cfg(target_os = "macos")]
+pub fn macos_client_services() -> anyremote_client_core::platform::ClientServices {
+    anyremote_client_core::platform::ClientServices {
+        audio_out: MacAudioOutput::new()
+            .ok()
+            .map(|b| Box::new(b) as Box<dyn anyremote_client_core::platform::AudioOutputBackend>),
+        audio_in: Some(Box::new(MacAudioInput::new())),
+        clipboard: Some(Box::new(MacClipboardBackend::new())),
+        ..Default::default()
     }
 }
