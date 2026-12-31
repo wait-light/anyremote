@@ -260,12 +260,12 @@ impl MacHostServer {
             notifications: false,
             media_controls: false,
             window_occlusion: false,
-            video_config: false,
+            video_config: true,
             tray_audio: false,
             pointer_input: false,
             client_telemetry: false,
             client_identity: false,
-            video_codecs: vec![VideoCodec::H264],
+            video_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
             host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             host_build: Some("macos-host".to_owned()),
         };
@@ -324,11 +324,24 @@ impl MacHostServer {
 
         let mut next_attachment_id = 1u64;
         let mut next_audio_generation = 1u64;
+        let mut active_codec = VideoCodec::H264;
         let mut active_stream: Option<ActiveStream> = None;
         let mut active_audio: Option<ActiveAudioStream> = None;
 
         while let Ok(req) = read_message::<_, ControlRequest>(&mut ctrl_recv).await {
             match req.command {
+                Command::ConfigureVideo { codec, .. } => {
+                    active_codec = codec;
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::VideoConfigured {
+                            request_id: req.id,
+                            codec,
+                            persistent_stream: false,
+                        },
+                    )
+                    .await;
+                }
                 Command::ListDisplays => {
                     let displays: Vec<_> = self
                         .observer
@@ -401,7 +414,7 @@ impl MacHostServer {
                         topology_revision: disp.revision,
                         bounds: disp.bounds,
                         dpi: disp.dpi,
-                        codec: VideoCodec::H264,
+                        codec: active_codec,
                         tier: VideoTier::Active,
                     };
                     let _ = write_message(
@@ -455,7 +468,7 @@ impl MacHostServer {
                         attachment: att_id,
                         root_window_id: window_id,
                         member_window_ids: vec![window_id],
-                        codec: VideoCodec::H264,
+                        codec: active_codec,
                         tier: VideoTier::Active,
                     };
                     let _ = write_message(
@@ -785,7 +798,27 @@ mod tests {
         assert!(!displays.is_empty());
         let display_id = displays[0].display_id;
 
-        // Attach to the live macOS display and verify a real VideoToolbox H.264 IDR arrives over QUIC.
+        // Negotiate HEVC downlink video and verify a real VideoToolbox HEVC IRAP arrives over QUIC.
+        let cfg_video = ControlRequest {
+            id: RequestId::new(10).unwrap(),
+            command: Command::ConfigureVideo {
+                codec: VideoCodec::Hevc,
+                persistent_stream: false,
+            },
+        };
+        write_message(&mut link.control.send, &cfg_video)
+            .await
+            .unwrap();
+        let configured: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+        assert!(matches!(
+            configured,
+            ServerEvent::VideoConfigured {
+                codec: VideoCodec::Hevc,
+                ..
+            }
+        ));
+
+        // Attach to the live macOS display and verify a real VideoToolbox HEVC IRAP arrives over QUIC.
         let attach_req = ControlRequest {
             id: RequestId::new(1).unwrap(),
             command: Command::AttachDesktop { display_id },
@@ -807,8 +840,10 @@ mod tests {
             panic!("expected video frame");
         };
         assert_eq!(frame.header.attachment, attachment.id);
+        assert_eq!(frame.header.codec, VideoCodec::Hevc);
         assert!(frame.header.keyframe);
         assert!(!frame.h264.is_empty());
+        frame.validate().expect("HEVC frame passes wire validation");
 
         // Detach cleanly.
         let detach_req = ControlRequest {

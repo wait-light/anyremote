@@ -1,6 +1,6 @@
-//! Real macOS low-latency VideoToolbox H.264 hardware encoder implementing
-//! `anyremote-host-core::HostMediaPipeline` with zero-B-frame real-time encoding
-//! and `StaticRefinement` pacing.
+//! Real macOS low-latency VideoToolbox H.264 / HEVC hardware encoder implementing
+//! `anyremote-host-core::HostMediaPipeline` with zero-B-frame real-time encoding,
+//! `ScreenCaptureKit` zero-copy IOSurface capture, and `StaticRefinement` pacing.
 
 use anyremote_host_core::{
     CaptureTargetDescriptor, EncodedFramePacket, HostError, HostMediaPipeline, StaticRefinement,
@@ -31,6 +31,7 @@ mod vt_encoder {
     type VTCompressionSessionRef = *mut c_void;
 
     const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
+    const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = u32::from_be_bytes(*b"hvc1");
     const K_CV_PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
     // kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (8192) => BGRA8888
     const K_CG_BITMAP_INFO_BGRA: u32 = 2 | 8192;
@@ -141,6 +142,14 @@ mod vt_encoder {
             parameter_set_count_out: *mut usize,
             nal_unit_header_length_out: *mut i32,
         ) -> OSStatus;
+        fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            video_desc: CMVideoFormatDescriptionRef,
+            parameter_set_index: usize,
+            parameter_set_pointer_out: *mut *const u8,
+            parameter_set_size_out: *mut usize,
+            parameter_set_count_out: *mut usize,
+            nal_unit_header_length_out: *mut i32,
+        ) -> OSStatus;
         fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
         fn CMBlockBufferGetDataPointer(
             the_buffer: CMBlockBufferRef,
@@ -203,6 +212,7 @@ mod vt_encoder {
     type EncodedSample = Option<(Vec<u8>, bool)>;
 
     struct EncodedSlot {
+        codec: VideoCodec,
         last: Mutex<Result<EncodedSample, OSStatus>>,
     }
 
@@ -216,7 +226,7 @@ mod vt_encoder {
         if refcon.is_null() {
             return;
         }
-        // SAFETY: `refcon` points to the heap-pinned `Box<EncodedSlot>` owned by `VtH264Encoder`.
+        // SAFETY: `refcon` points to the heap-pinned `Box<EncodedSlot>` owned by `VtHardwareEncoder`.
         let slot = unsafe { &*(refcon as *const EncodedSlot) };
         let mut guard = slot.last.lock().unwrap_or_else(|e| e.into_inner());
         if status != 0 {
@@ -229,26 +239,50 @@ mod vt_encoder {
 
         let mut annex_b = Vec::new();
         let mut is_keyframe = false;
-        // SAFETY: Extract SPS/PPS and convert AVCC NAL units into Annex-B.
+        // SAFETY: Extract H.264 SPS/PPS or HEVC VPS/SPS/PPS and convert AVCC/HVCC NAL units into Annex-B.
         unsafe {
             let fmt = CMSampleBufferGetFormatDescription(sample_buffer);
-            let mut sps_pps = Vec::new();
-            for idx in 0..2 {
-                let mut p: *const u8 = ptr::null();
-                let mut sz: usize = 0;
-                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    fmt,
-                    idx,
-                    &mut p,
-                    &mut sz,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                ) == 0
-                    && !p.is_null()
-                    && sz > 0
-                {
-                    sps_pps.extend_from_slice(&[0, 0, 0, 1]);
-                    sps_pps.extend_from_slice(std::slice::from_raw_parts(p, sz));
+            let mut param_sets = Vec::new();
+            match slot.codec {
+                VideoCodec::H264 => {
+                    for idx in 0..2 {
+                        let mut p: *const u8 = ptr::null();
+                        let mut sz: usize = 0;
+                        if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                            fmt,
+                            idx,
+                            &mut p,
+                            &mut sz,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        ) == 0
+                            && !p.is_null()
+                            && sz > 0
+                        {
+                            param_sets.extend_from_slice(&[0, 0, 0, 1]);
+                            param_sets.extend_from_slice(std::slice::from_raw_parts(p, sz));
+                        }
+                    }
+                }
+                VideoCodec::Hevc => {
+                    for idx in 0..3 {
+                        let mut p: *const u8 = ptr::null();
+                        let mut sz: usize = 0;
+                        if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                            fmt,
+                            idx,
+                            &mut p,
+                            &mut sz,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        ) == 0
+                            && !p.is_null()
+                            && sz > 0
+                        {
+                            param_sets.extend_from_slice(&[0, 0, 0, 1]);
+                            param_sets.extend_from_slice(std::slice::from_raw_parts(p, sz));
+                        }
+                    }
                 }
             }
 
@@ -273,10 +307,20 @@ mod vt_encoder {
                         off += 4;
                         if off + nal_len <= bytes.len() {
                             let nal = &bytes[off..off + nal_len];
-                            if let Some(&first) = nal.first()
-                                && (first & 0x1F) == 5
-                            {
-                                is_keyframe = true;
+                            if let Some(&first) = nal.first() {
+                                match slot.codec {
+                                    VideoCodec::H264 => {
+                                        if (first & 0x1F) == 5 {
+                                            is_keyframe = true;
+                                        }
+                                    }
+                                    VideoCodec::Hevc => {
+                                        let nal_type = (first >> 1) & 0x3F;
+                                        if (16..=21).contains(&nal_type) {
+                                            is_keyframe = true;
+                                        }
+                                    }
+                                }
                             }
                             slices.extend_from_slice(&[0, 0, 0, 1]);
                             slices.extend_from_slice(nal);
@@ -286,7 +330,7 @@ mod vt_encoder {
                         }
                     }
                     if is_keyframe {
-                        annex_b.extend_from_slice(&sps_pps);
+                        annex_b.extend_from_slice(&param_sets);
                     }
                     annex_b.extend_from_slice(&slices);
                 }
@@ -297,7 +341,7 @@ mod vt_encoder {
         }
     }
 
-    pub(super) struct VtH264Encoder {
+    pub(super) struct VtHardwareEncoder {
         width: u32,
         height: u32,
         session: NonNull<c_void>,
@@ -306,13 +350,18 @@ mod vt_encoder {
     }
 
     // SAFETY: Exclusively owned by a single encoding pipeline thread (`&mut self`).
-    unsafe impl Send for VtH264Encoder {}
+    unsafe impl Send for VtHardwareEncoder {}
 
-    impl VtH264Encoder {
-        pub(super) fn new(width: u32, height: u32) -> Result<Self, HostError> {
+    impl VtHardwareEncoder {
+        pub(super) fn new(width: u32, height: u32, codec: VideoCodec) -> Result<Self, HostError> {
             let mut slot = Box::new(EncodedSlot {
+                codec,
                 last: Mutex::new(Ok(None)),
             });
+            let codec_type = match codec {
+                VideoCodec::H264 => K_CM_VIDEO_CODEC_TYPE_H264,
+                VideoCodec::Hevc => K_CM_VIDEO_CODEC_TYPE_HEVC,
+            };
             let mut raw_session: VTCompressionSessionRef = ptr::null_mut();
             // SAFETY: `slot` is heap-pinned by `Box` and outlives `raw_session`.
             let status = unsafe {
@@ -320,7 +369,7 @@ mod vt_encoder {
                     ptr::null(),
                     width.max(16) as i32,
                     height.max(16) as i32,
-                    K_CM_VIDEO_CODEC_TYPE_H264,
+                    codec_type,
                     ptr::null(),
                     ptr::null(),
                     ptr::null(),
@@ -549,7 +598,7 @@ mod vt_encoder {
         }
     }
 
-    impl Drop for VtH264Encoder {
+    impl Drop for VtHardwareEncoder {
         fn drop(&mut self) {
             // SAFETY: Invalidate before releasing owned `VTCompressionSessionRef`.
             unsafe {
@@ -561,7 +610,7 @@ mod vt_encoder {
 }
 
 /// Real macOS [`HostMediaPipeline`] powered by `ScreenCaptureKit` zero-copy
-/// IOSurface (`420v`) capture + VideoToolbox hardware H.264 encoding and
+/// IOSurface (`420v`) capture + VideoToolbox hardware H.264 / HEVC encoding and
 /// `anyremote-host-core::StaticRefinement`.
 #[derive(Default)]
 pub struct MacHostMediaPipeline {
@@ -570,7 +619,7 @@ pub struct MacHostMediaPipeline {
     sequence: u64,
     refinement: StaticRefinement,
     #[cfg(target_os = "macos")]
-    encoder: Option<vt_encoder::VtH264Encoder>,
+    encoder: Option<vt_encoder::VtHardwareEncoder>,
     #[cfg(target_os = "macos")]
     sck_stream: Option<crate::sck::SckCaptureStream>,
 }
@@ -602,17 +651,18 @@ impl HostMediaPipeline for MacHostMediaPipeline {
     type CapturedFrame = u64;
 
     fn configure_target(&mut self, target: &CaptureTargetDescriptor) -> Result<(), HostError> {
-        let (width, height) = match target {
-            CaptureTargetDescriptor::Display { bounds, .. } => (
+        let (width, height, codec) = match target {
+            CaptureTargetDescriptor::Display { bounds, codec, .. } => (
                 bounds[2].saturating_sub(bounds[0]).max(16) as u32,
                 bounds[3].saturating_sub(bounds[1]).max(16) as u32,
+                *codec,
             ),
-            CaptureTargetDescriptor::WindowFamily { .. } => (1280, 720),
+            CaptureTargetDescriptor::WindowFamily { codec, .. } => (1280, 720, *codec),
         };
         #[cfg(target_os = "macos")]
         {
             self.sck_stream = None;
-            self.encoder = Some(vt_encoder::VtH264Encoder::new(width, height)?);
+            self.encoder = Some(vt_encoder::VtHardwareEncoder::new(width, height, codec)?);
             let sck_target = match target {
                 CaptureTargetDescriptor::Display { display_id, .. } => {
                     crate::sck::SckTarget::Display(*display_id as u32)
@@ -626,7 +676,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (width, height);
+            let _ = (width, height, codec);
         }
         self.target = Some(target.clone());
         self.generation += 1;
@@ -643,15 +693,15 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         let Some(target) = &self.target else {
             return Err(HostError::SourceClosed);
         };
-        let (attachment, capture_display_id, size, mapping, tier) = match target {
+        let (attachment, capture_display_id, size, mapping, codec, tier) = match target {
             CaptureTargetDescriptor::Display {
                 attachment,
                 display_id,
                 topology_revision,
                 bounds,
                 dpi,
+                codec,
                 tier,
-                ..
             } => (
                 *attachment,
                 *display_id as u32,
@@ -665,10 +715,14 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                     bounds: *bounds,
                     dpi: *dpi,
                 },
+                *codec,
                 *tier,
             ),
             CaptureTargetDescriptor::WindowFamily {
-                attachment, tier, ..
+                attachment,
+                codec,
+                tier,
+                ..
             } => (
                 *attachment,
                 0u32,
@@ -679,6 +733,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                     bounds: [0, 0, 1280, 720],
                     dpi: 192,
                 },
+                *codec,
                 *tier,
             ),
         };
@@ -742,7 +797,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                 stream_id: attachment,
                 generation: self.generation,
                 sequence: self.sequence,
-                codec: VideoCodec::H264,
+                codec,
                 frame_rate: [60, 1],
                 timestamp_100ns: fallback_ts,
                 capture_timestamp_100ns: capture_ts_100ns.unwrap_or(fallback_ts),
@@ -760,11 +815,44 @@ impl HostMediaPipeline for MacHostMediaPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyremote_host_core::testing::assert_host_media_pipeline_contract;
+    use anyremote_host_core::{VideoTier, testing::assert_host_media_pipeline_contract};
+    use anyremote_session::media::VideoFrame;
 
     #[test]
     fn mac_host_media_pipeline_passes_shared_conformance_contract_on_real_videotoolbox() {
         let mut pipeline = MacHostMediaPipeline::new();
         assert_host_media_pipeline_contract(&mut pipeline);
+    }
+
+    #[test]
+    fn mac_host_media_pipeline_encodes_valid_hevc_vps_sps_pps_irap_on_real_videotoolbox() {
+        let mut pipeline = MacHostMediaPipeline::new();
+        pipeline
+            .configure_target(&CaptureTargetDescriptor::Display {
+                attachment: 1,
+                display_id: 1,
+                topology_revision: 1,
+                bounds: [0, 0, 640, 360],
+                dpi: 192,
+                codec: VideoCodec::Hevc,
+                tier: VideoTier::Active,
+            })
+            .expect("configure HEVC target");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let pkt = pipeline
+            .encode_next_frame(true, deadline)
+            .expect("encode HEVC IRAP")
+            .expect("HEVC packet present");
+        assert_eq!(pkt.header.codec, VideoCodec::Hevc);
+        assert!(pkt.header.keyframe);
+        let frame = VideoFrame {
+            header: pkt.header,
+            h264: pkt.bitstream.to_vec(),
+            alpha: pkt.alpha.map(|a| a.to_vec()),
+        };
+        frame
+            .validate()
+            .expect("HEVC IRAP frame must contain valid VPS+SPS+PPS+IRAP NAL units");
     }
 }
