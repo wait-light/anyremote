@@ -152,66 +152,36 @@ void *anyremote_sck_start(
             cfg.width = width > 16 ? width : 16;
             cfg.height = height > 16 ? height : 16;
             if (matchedWindow != nil) {
-                // Use the filter's own content rectangle rather than the window frame.
-                // The former is the exact range SCStream captures and is also the
-                // coordinate space in which sourceRect is expressed. Pin it so
-                // owned menus cannot temporarily expand the window capture.
-                CGRect contentRect = CGRectZero;
-                if (@available(macOS 14.0, *)) {
-                    contentRect = filter.contentRect;
+                // `SCStreamConfiguration.sourceRect` on a desktop-independent window
+                // filter is in window-local coordinates rooted at (0, 0), NOT screen-global
+                // coordinates (`filter.contentRect.origin` is the window's screen origin,
+                // e.g. y=38 below the menu bar). Always anchor `sourceRect` at (0, 0) and
+                // pin its size to `matchedWindow.frame.size` so owned menus cannot expand
+                // the capture bounds and no top/left offset is ever cropped off.
+                CGFloat srcW = matchedWindow.frame.size.width;
+                CGFloat srcH = matchedWindow.frame.size.height;
+                if (srcW <= 0.0 || srcH <= 0.0) {
+                    if (@available(macOS 14.0, *)) {
+                        srcW = filter.contentRect.size.width;
+                        srcH = filter.contentRect.size.height;
+                    }
                 }
-                if (contentRect.size.width <= 0.0 || contentRect.size.height <= 0.0) {
-                    contentRect = CGRectMake(
-                        0,
-                        0,
-                        matchedWindow.frame.size.width,
-                        matchedWindow.frame.size.height
+                if (srcW > 0.0 && srcH > 0.0) {
+                    const CGFloat outputWidth = (CGFloat)cfg.width;
+                    const CGFloat outputHeight = (CGFloat)cfg.height;
+                    const BOOL exactOneToOne =
+                        fabs(srcW - outputWidth) <= 1.0 &&
+                        fabs(srcH - outputHeight) <= 1.0;
+                    cfg.sourceRect = CGRectMake(
+                        0.0,
+                        0.0,
+                        exactOneToOne ? fmin(srcW, outputWidth) : srcW,
+                        exactOneToOne ? fmin(srcH, outputHeight) : srcH
                     );
-                }
-
-                // width/height are output pixels while sourceRect is expressed in
-                // logical points. This capture pipeline deliberately requests one
-                // output pixel per point. Crop the source to that exact size and
-                // place it one-to-one in the output buffer. On an odd-sized window
-                // (for example 1201pt) this drops one point at the right/bottom
-                // instead of resampling 1201pt into 1200px every frame.
-                //
-                // Keep the captureScale separate from the display's backing scale:
-                // SCK performs the necessary (here, exactly 2:1 on Retina) scaling
-                // between source pixels and this 1x output. A future native-Retina
-                // capture mode must raise captureScale together with cfg.width/height.
-                const CGFloat captureScale = 1.0;
-                const CGFloat outputWidth = (CGFloat)cfg.width / captureScale;
-                const CGFloat outputHeight = (CGFloat)cfg.height / captureScale;
-                const CGFloat sourceWidth = fmin(contentRect.size.width, outputWidth);
-                const CGFloat sourceHeight = fmin(contentRect.size.height, outputHeight);
-
-                if (sourceWidth > 0.0 && sourceHeight > 0.0) {
-                    if (sourceWidth >= outputWidth && sourceHeight >= outputHeight) {
-                        // The source covers the complete output exactly. destinationRect
-                        // is in pixels; scalesToFit=NO only suppresses upscaling, so the
-                        // 1:1 mapping here is what actually avoids fractional resampling.
-                        cfg.sourceRect = CGRectMake(
-                            contentRect.origin.x,
-                            contentRect.origin.y,
-                            sourceWidth,
-                            sourceHeight
-                        );
-                        cfg.destinationRect = CGRectMake(
-                            0,
-                            0,
-                            (CGFloat)cfg.width,
-                            (CGFloat)cfg.height
-                        );
-                        cfg.scalesToFit = NO;
-                        if (@available(macOS 14.0, *)) {
-                            cfg.preservesAspectRatio = NO;
-                        }
-                    } else {
-                        // Tiny windows can be smaller than the 16px encoder minimum.
-                        // They require upscaling; retain SCK's aspect-preserving fit
-                        // path instead of leaving the rest of the output transparent.
-                        cfg.sourceRect = contentRect;
+                    cfg.destinationRect = CGRectMake(0.0, 0.0, outputWidth, outputHeight);
+                    cfg.scalesToFit = !exactOneToOne;
+                    if (@available(macOS 14.0, *)) {
+                        cfg.preservesAspectRatio = NO;
                     }
                 }
             }
@@ -621,4 +591,97 @@ void anyremote_macos_activate_window(int32_t pid, int32_t origin_x, int32_t orig
             }
         }
     });
+}
+
+bool anyremote_macos_resize_window(
+    int32_t pid,
+    int32_t origin_x,
+    int32_t origin_y,
+    bool has_origin,
+    uint32_t width,
+    uint32_t height,
+    uint32_t *actual_width,
+    uint32_t *actual_height
+) {
+    if (pid <= 0 || width < 16 || height < 16) {
+        return false;
+    }
+    __block bool resized = false;
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            return false;
+        }
+        AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)pid);
+        if (appElem == NULL) {
+            return false;
+        }
+        CFTypeRef windowsVal = NULL;
+        if (AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &windowsVal) == kAXErrorSuccess
+            && windowsVal != NULL
+            && CFGetTypeID(windowsVal) == CFArrayGetTypeID()) {
+            CFArrayRef windows = (CFArrayRef)windowsVal;
+            CFIndex count = CFArrayGetCount(windows);
+            AXUIElementRef bestWin = NULL;
+            double bestDist = 1e18;
+            for (CFIndex i = 0; i < count; i++) {
+                AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
+                if (win == NULL) {
+                    continue;
+                }
+                if (!has_origin) {
+                    bestWin = win;
+                    break;
+                }
+                CFTypeRef posVal = NULL;
+                if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &posVal) == kAXErrorSuccess
+                    && posVal != NULL) {
+                    CGPoint pos = CGPointZero;
+                    if (AXValueGetValue((AXValueRef)posVal, kAXValueCGPointType, &pos)) {
+                        double dx = pos.x - (double)origin_x;
+                        double dy = pos.y - (double)origin_y;
+                        double dist = dx * dx + dy * dy;
+                        if (dist < bestDist) {
+                            bestDist = dist;
+                            bestWin = win;
+                        }
+                    }
+                    CFRelease(posVal);
+                } else if (bestWin == NULL) {
+                    bestWin = win;
+                }
+            }
+            if (bestWin != NULL) {
+                CGSize targetSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+                AXValueRef sizeVal = AXValueCreate(kAXValueCGSizeType, &targetSize);
+                if (sizeVal != NULL) {
+                    AXError err = AXUIElementSetAttributeValue(bestWin, kAXSizeAttribute, sizeVal);
+                    CFRelease(sizeVal);
+                    if (err == kAXErrorSuccess) {
+                        resized = true;
+                        uint32_t outW = width;
+                        uint32_t outH = height;
+                        CFTypeRef readVal = NULL;
+                        if (AXUIElementCopyAttributeValue(bestWin, kAXSizeAttribute, &readVal) == kAXErrorSuccess
+                            && readVal != NULL) {
+                            CGSize readSize = CGSizeZero;
+                            if (AXValueGetValue((AXValueRef)readVal, kAXValueCGSizeType, &readSize)
+                                && readSize.width >= 16.0
+                                && readSize.height >= 16.0) {
+                                outW = (((uint32_t)llround(readSize.width)) & ~1u);
+                                outH = (((uint32_t)llround(readSize.height)) & ~1u);
+                                if (outW < 16) outW = 16;
+                                if (outH < 16) outH = 16;
+                            }
+                            CFRelease(readVal);
+                        }
+                        if (actual_width != NULL) *actual_width = outW;
+                        if (actual_height != NULL) *actual_height = outH;
+                    }
+                }
+            }
+            CFRelease(windowsVal);
+        }
+        CFRelease(appElem);
+    }
+    return resized;
 }

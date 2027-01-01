@@ -298,6 +298,7 @@ fn layout_picture(hwnd: HWND) {
             let mapped_window = current().mapped_only.get()
                 && !current().desktop.get().is_fullscreen()
                 && !current().is_app_fullscreen()
+                && !IsZoomed(hwnd).as_bool()
                 && current()
                     .presented
                     .borrow()

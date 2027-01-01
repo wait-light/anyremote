@@ -667,6 +667,16 @@ mod vt_encoder {
     }
 }
 
+/// Optional client-requested output pixel dimensions for a mapped macOS window
+/// (e.g. when a high-DPI Windows client requests 1.5x/2.0x physical pixels for a
+/// 1x logical-point macOS window so the mapped surface fills 1:1 with zero black bars).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowOutputOverride {
+    pub output_size: [u32; 2],
+    pub logical_size: [u32; 2],
+    pub layout_revision: u64,
+}
+
 /// Real macOS [`HostMediaPipeline`] powered by `ScreenCaptureKit` zero-copy
 /// IOSurface (`420v`) capture + VideoToolbox hardware H.264 / HEVC encoding and
 /// `anyremote-host-core::StaticRefinement`.
@@ -675,6 +685,7 @@ pub struct MacHostMediaPipeline {
     target: Option<CaptureTargetDescriptor>,
     resolved_size: [u32; 2],
     resolved_bounds: [i32; 4],
+    output_override: Option<WindowOutputOverride>,
     generation: u64,
     sequence: u64,
     mapping_id: u64,
@@ -731,6 +742,11 @@ impl MacHostMediaPipeline {
         &self.refinement
     }
 
+    /// Sets or clears a DPI-matched output pixel size override for window capture.
+    pub fn set_window_output_override(&mut self, override_size: Option<WindowOutputOverride>) {
+        self.output_override = override_size;
+    }
+
     /// Returns `true` when live event-driven `ScreenCaptureKit` zero-copy
     /// `CVPixelBuffer` capture is actively feeding VideoToolbox.
     pub fn is_zero_copy_sck_active(&self) -> bool {
@@ -771,10 +787,18 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                     .filter(|b| b[2] > b[0] && b[3] > b[1])
                     .unwrap_or([0, 0, 1280, 720]);
                 // Keep width and height even for 420v (NV12) ScreenCaptureKit + H.264/HEVC VideoToolbox.
-                let w =
+                let logical_w =
                     (((raw_bounds[2].saturating_sub(raw_bounds[0]).max(16)) as u32) & !1).max(16);
-                let h =
+                let logical_h =
                     (((raw_bounds[3].saturating_sub(raw_bounds[1]).max(16)) as u32) & !1).max(16);
+                let (w, h) = if let Some(ov) = self.output_override {
+                    (
+                        ((ov.output_size[0].max(16)) & !1).max(16),
+                        ((ov.output_size[1].max(16)) & !1).max(16),
+                    )
+                } else {
+                    (logical_w, logical_h)
+                };
                 let aligned_bounds = [
                     raw_bounds[0],
                     raw_bounds[1],
@@ -808,7 +832,11 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         self.resolved_size = [width, height];
         self.window_alpha = match target {
             CaptureTargetDescriptor::WindowFamily { .. } => {
-                Some(build_rounded_corner_alpha(width, height, 16.0))
+                let scale = self
+                    .output_override
+                    .map(|ov| width as f32 / ov.logical_size[0].max(1) as f32)
+                    .unwrap_or(1.0);
+                Some(build_rounded_corner_alpha(width, height, 16.0 * scale))
             }
             CaptureTargetDescriptor::Display { .. } => None,
         };
@@ -841,18 +869,32 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                 .map(|w| w.info.geometry.window)
             && bounds[2] > bounds[0]
             && bounds[3] > bounds[1]
-            && bounds != self.resolved_bounds
         {
-            let new_w = (((bounds[2].saturating_sub(bounds[0]).max(16)) as u32) & !1).max(16);
-            let new_h = (((bounds[3].saturating_sub(bounds[1]).max(16)) as u32) & !1).max(16);
-            if [new_w, new_h] != self.resolved_size {
+            let new_logical_w =
+                (((bounds[2].saturating_sub(bounds[0]).max(16)) as u32) & !1).max(16);
+            let new_logical_h =
+                (((bounds[3].saturating_sub(bounds[1]).max(16)) as u32) & !1).max(16);
+            let expected_logical = self
+                .output_override
+                .map(|ov| ov.logical_size)
+                .unwrap_or(self.resolved_size);
+            if [new_logical_w, new_logical_h] != expected_logical {
+                if let Some(ov) = &mut self.output_override {
+                    let sx = ov.output_size[0] as f64 / ov.logical_size[0].max(1) as f64;
+                    let sy = ov.output_size[1] as f64 / ov.logical_size[1].max(1) as f64;
+                    ov.logical_size = [new_logical_w, new_logical_h];
+                    ov.output_size = [
+                        (((new_logical_w as f64 * sx).round() as u32).max(16) & !1).max(16),
+                        (((new_logical_h as f64 * sy).round() as u32).max(16) & !1).max(16),
+                    ];
+                }
                 self.configure_target(&target)?;
-            } else {
+            } else if [bounds[0], bounds[1]] != [self.resolved_bounds[0], self.resolved_bounds[1]] {
                 self.resolved_bounds = [
                     bounds[0],
                     bounds[1],
-                    bounds[0] + new_w as i32,
-                    bounds[1] + new_h as i32,
+                    bounds[0] + self.resolved_size[0] as i32,
+                    bounds[1] + self.resolved_size[1] as i32,
                 ];
             }
         }
@@ -889,10 +931,14 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                 tier,
                 ..
             } => {
+                let rev = self
+                    .output_override
+                    .map(|ov| ov.layout_revision.max(1))
+                    .unwrap_or_else(|| self.generation.max(1));
                 let geom = Geometry {
-                    position_revision: self.generation.max(1),
-                    layout_revision: self.generation.max(1),
-                    input_revision: self.generation.max(1),
+                    position_revision: rev,
+                    layout_revision: rev,
+                    input_revision: rev,
                     window: self.resolved_bounds,
                     client: self.resolved_bounds,
                     capture_origin: [self.resolved_bounds[0], self.resolved_bounds[1]],

@@ -8,7 +8,7 @@ use crate::{
     authority::MacSessionAuthority,
     clipboard::{ClipboardSyncState, MacHostClipboard},
     input::MacInputInjector,
-    media::MacHostMediaPipeline,
+    media::{MacHostMediaPipeline, WindowOutputOverride},
     observer::{MacDesktopObserver, MacWindowHandle},
     text::MacRemoteTextHost,
 };
@@ -85,6 +85,8 @@ impl Drop for ActiveClientGuard {
 struct ActiveStream {
     stop: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
+    force_reconfigure: Arc<AtomicBool>,
+    output_override: Arc<Mutex<Option<WindowOutputOverride>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -585,6 +587,7 @@ async fn serve_link_session(
     let mut active_audio: Option<ActiveAudioStream> = None;
     let mut attachment_pids: HashMap<u64, u32> = HashMap::new();
     let mut attachment_windows: HashMap<u64, WindowInfo> = HashMap::new();
+    let mut attachment_viewports: HashMap<u64, (WindowOutputOverride, u32)> = HashMap::new();
     let mut directory_tick = tokio::time::interval(Duration::from_secs(2));
     directory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -628,14 +631,32 @@ async fn serve_link_session(
                         cur_windows.iter().find(|w| w.window_id == old.window_id)
                     {
                         let mut updated = updated_ref.clone();
-                        let is_attached = attachment_windows
-                            .values()
-                            .any(|w| w.window_id == updated.window_id);
-                        if is_attached {
+                        let attached_entry = attachment_windows
+                            .iter()
+                            .find(|(_, w)| w.window_id == updated.window_id)
+                            .map(|(&att_id, _)| att_id);
+                        if let Some(att_id) = attached_entry {
                             // Preserve `foreground = true` for active mapped windows so
                             // title/geometry updates never flip `ClientCore::foreground()`
                             // to `false` and silently stall keyboard/mouse input.
                             updated.foreground = true;
+                            if let Some(&(ov, eff_dpi)) = attachment_viewports.get(&att_id) {
+                                let ox = updated.geometry.capture_origin[0];
+                                let oy = updated.geometry.capture_origin[1];
+                                let projected = [
+                                    ox,
+                                    oy,
+                                    ox + ov.output_size[0] as i32,
+                                    oy + ov.output_size[1] as i32,
+                                ];
+                                updated.dpi = eff_dpi;
+                                updated.monitor_dpi = eff_dpi;
+                                updated.geometry.position_revision = ov.layout_revision;
+                                updated.geometry.layout_revision = ov.layout_revision;
+                                updated.geometry.input_revision = ov.layout_revision;
+                                updated.geometry.window = projected;
+                                updated.geometry.client = projected;
+                            }
                         }
                         if updated.geometry.window != old.geometry.window {
                             let mut origins = attachment_origins
@@ -647,9 +668,13 @@ async fn serve_link_session(
                                     let pid = u32::try_from(updated.app_id)
                                         .ok()
                                         .filter(|&p| p != 0);
+                                    let existing_scale = origins
+                                        .get(att_id)
+                                        .map(|(_, s, _)| *s)
+                                        .unwrap_or(1.0);
                                     origins.insert(
                                         *att_id,
-                                        (updated.geometry.capture_origin, 1.0, pid),
+                                        (updated.geometry.capture_origin, existing_scale, pid),
                                     );
                                 }
                             }
@@ -995,23 +1020,108 @@ async fn serve_link_session(
                 .await;
             }
             Command::SetWindowViewport {
-                attachment, size, ..
+                attachment,
+                size,
+                dpi,
+                ..
             } => {
-                let actual_size = attachment_windows
-                    .get(&attachment)
-                    .map(|w| {
-                        let b = w.geometry.window;
-                        [
-                            (((b[2].saturating_sub(b[0]).max(16)) as u32) & !1).max(16),
-                            (((b[3].saturating_sub(b[1]).max(16)) as u32) & !1).max(16),
-                        ]
-                    })
-                    .unwrap_or_else(|| {
+                let effective_dpi = dpi.clamp(72, 384);
+                let dpi_scale = f64::from(effective_dpi) / 96.0;
+                let target_logical = [
+                    (((f64::from(size[0]) / dpi_scale).round() as u32).max(16) & !1).max(16),
+                    (((f64::from(size[1]) / dpi_scale).round() as u32).max(16) & !1).max(16),
+                ];
+                let mut output_size = [
+                    ((size[0].max(16)) & !1).max(16),
+                    ((size[1].max(16)) & !1).max(16),
+                ];
+                let mut mode = WindowViewportMode::Adapted;
+                if let Some(win) = attachment_windows.get_mut(&attachment) {
+                    let b = win.geometry.window;
+                    let cur_logical = attachment_viewports
+                        .get(&attachment)
+                        .map(|(ov, _)| ov.logical_size)
+                        .unwrap_or_else(|| {
+                            [
+                                (((b[2].saturating_sub(b[0]).max(16)) as u32) & !1).max(16),
+                                (((b[3].saturating_sub(b[1]).max(16)) as u32) & !1).max(16),
+                            ]
+                        });
+                    let mut actual_logical = cur_logical;
+                    if target_logical != cur_logical
+                        && let Some(&pid) = attachment_pids.get(&attachment)
+                        && let Some(resized) = MacInputInjector::resize_window(
+                            pid,
+                            Some(win.geometry.capture_origin),
+                            target_logical,
+                        )
+                    {
+                        actual_logical = resized;
+                    }
+                    // Render the video stream at exact 1:1 physical pixels for the client's DPI
+                    // so Windows `accept_native_size` matches `picture.crop.size` with zero black bars.
+                    output_size = if actual_logical == target_logical {
                         [
                             ((size[0].max(16)) & !1).max(16),
                             ((size[1].max(16)) & !1).max(16),
                         ]
-                    });
+                    } else {
+                        [
+                            (((f64::from(actual_logical[0]) * dpi_scale).round() as u32).max(16)
+                                & !1)
+                                .max(16),
+                            (((f64::from(actual_logical[1]) * dpi_scale).round() as u32).max(16)
+                                & !1)
+                                .max(16),
+                        ]
+                    };
+                    let next_rev = win.geometry.layout_revision.saturating_add(1).max(2);
+                    let output_rect = [
+                        win.geometry.capture_origin[0],
+                        win.geometry.capture_origin[1],
+                        win.geometry.capture_origin[0] + output_size[0] as i32,
+                        win.geometry.capture_origin[1] + output_size[1] as i32,
+                    ];
+                    win.dpi = effective_dpi;
+                    win.monitor_dpi = effective_dpi;
+                    win.foreground = true;
+                    win.geometry.position_revision = next_rev;
+                    win.geometry.layout_revision = next_rev;
+                    win.geometry.input_revision = next_rev;
+                    win.geometry.window = output_rect;
+                    win.geometry.client = output_rect;
+                    let ov = WindowOutputOverride {
+                        output_size,
+                        logical_size: actual_logical,
+                        layout_revision: next_rev,
+                    };
+                    attachment_viewports.insert(attachment, (ov, effective_dpi));
+                    let input_scale =
+                        f64::from(output_size[0]) / f64::from(actual_logical[0].max(1));
+                    let pid = attachment_pids.get(&attachment).copied();
+                    attachment_origins
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(attachment, (win.geometry.capture_origin, input_scale, pid));
+                    if let Some(stream) = active_streams.get(&attachment) {
+                        *stream
+                            .output_override
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(ov);
+                        stream.force_reconfigure.store(true, Ordering::Release);
+                    }
+                    let changed_win = win.clone();
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::WindowChanged {
+                            window: changed_win,
+                            root_translation: None,
+                        },
+                    )
+                    .await;
+                } else {
+                    mode = WindowViewportMode::Preserved;
+                }
                 if let Some(stream) = active_streams.get(&attachment) {
                     stream.force_keyframe.store(true, Ordering::Release);
                 }
@@ -1020,10 +1130,10 @@ async fn serve_link_session(
                     &ServerEvent::WindowViewport {
                         request_id: req.id,
                         attachment,
-                        size: actual_size,
-                        window_dpi: 96,
-                        monitor_dpi: 96,
-                        mode: WindowViewportMode::Preserved,
+                        size: output_size,
+                        window_dpi: effective_dpi,
+                        monitor_dpi: effective_dpi,
+                        mode,
                         min_mapping_id: 1,
                         workspace_origin: [0, 0],
                     },
@@ -1070,12 +1180,40 @@ async fn serve_link_session(
                 }
             }
             Command::Resize { attachment, size } => {
+                let target_size = [
+                    ((size[0].max(16)) & !1).max(16),
+                    ((size[1].max(16)) & !1).max(16),
+                ];
+                let mut actual_size = target_size;
+                if let Some(win) = attachment_windows.get_mut(&attachment)
+                    && let Some(&pid) = attachment_pids.get(&attachment)
+                    && let Some(resized) = MacInputInjector::resize_window(
+                        pid,
+                        Some(win.geometry.capture_origin),
+                        target_size,
+                    )
+                {
+                    actual_size = resized;
+                    let b = win.geometry.window;
+                    let new_rect = [
+                        b[0],
+                        b[1],
+                        b[0] + resized[0] as i32,
+                        b[1] + resized[1] as i32,
+                    ];
+                    win.geometry.window = new_rect;
+                    win.geometry.client = new_rect;
+                    if let Some(stream) = active_streams.get(&attachment) {
+                        stream.force_reconfigure.store(true, Ordering::Release);
+                        stream.force_keyframe.store(true, Ordering::Release);
+                    }
+                }
                 let _ = write_message(
                     &mut ctrl_send,
                     &ServerEvent::Resized {
                         request_id: req.id,
                         attachment,
-                        size,
+                        size: actual_size,
                     },
                 )
                 .await;
@@ -1136,6 +1274,7 @@ async fn serve_link_session(
                 }
                 attachment_pids.remove(&attachment);
                 attachment_windows.remove(&attachment);
+                attachment_viewports.remove(&attachment);
                 attachment_origins
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1401,8 +1540,12 @@ fn spawn_stream_task(
 ) -> ActiveStream {
     let stop = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
+    let force_reconfigure = Arc::new(AtomicBool::new(false));
+    let output_override: Arc<Mutex<Option<WindowOutputOverride>>> = Arc::new(Mutex::new(None));
     let stop_flag = stop.clone();
     let kf_flag = force_keyframe.clone();
+    let reconfig_flag = force_reconfigure.clone();
+    let override_handle = output_override.clone();
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoFrame>(2);
 
     // Run blocking ScreenCaptureKit Condvar waits + VideoToolbox hardware encoding
@@ -1417,6 +1560,11 @@ fn spawn_stream_task(
             let fallback_interval = Duration::from_millis(16);
             let mut consecutive_errors = 0u32;
             while !stop_flag.load(Ordering::Acquire) {
+                if reconfig_flag.swap(false, Ordering::AcqRel) {
+                    let next_ov = *override_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    pipeline.set_window_output_override(next_ov);
+                    let _ = pipeline.configure_target(&target);
+                }
                 let need_kf = kf_flag.swap(false, Ordering::AcqRel);
                 let deadline = Instant::now() + Duration::from_millis(250);
                 match pipeline.encode_next_frame(need_kf, deadline) {
@@ -1494,6 +1642,8 @@ fn spawn_stream_task(
     ActiveStream {
         stop,
         force_keyframe,
+        force_reconfigure,
+        output_override,
         task,
     }
 }
@@ -1613,8 +1763,8 @@ fn apply_input_command(
             let screen = to_screen(*point);
             if *down {
                 ensure_front_for_click(screen);
-                let _ = injector.move_pointer(screen, false);
             }
+            let _ = injector.move_pointer(screen, !*down && buttons.contains(Button::Left));
             injector.set_cursor_point(screen);
             let btn: Button = (*button).into();
             match buttons.set(btn, *down, injector) {
@@ -1774,8 +1924,12 @@ mod tests {
             )
             .await
             .unwrap();
+            let changed_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+            changed_ev.validate().expect("WindowChanged valid");
+            assert!(matches!(changed_ev, ServerEvent::WindowChanged { .. }));
             let vp_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
             vp_ev.validate().expect("WindowViewport valid");
+            assert!(matches!(vp_ev, ServerEvent::WindowViewport { .. }));
             write_message(
                 &mut link.control.send,
                 &ControlRequest {

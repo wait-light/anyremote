@@ -151,6 +151,16 @@ mod native {
             origin_y: i32,
             has_origin: bool,
         );
+        fn anyremote_macos_resize_window(
+            pid: i32,
+            origin_x: i32,
+            origin_y: i32,
+            has_origin: bool,
+            width: u32,
+            height: u32,
+            actual_width: *mut u32,
+            actual_height: *mut u32,
+        ) -> bool;
     }
 
     pub(super) fn activate_window(pid: u32, origin: Option<[i32; 2]>) {
@@ -164,6 +174,34 @@ mod native {
             // SAFETY: Calls Accessibility + AppKit window activation helper for a live PID.
             unsafe { anyremote_macos_activate_window(pid_i32, ox, oy, has) };
         }
+    }
+
+    pub(super) fn resize_window(
+        pid: u32,
+        origin: Option<[i32; 2]>,
+        size: [u32; 2],
+    ) -> Option<[u32; 2]> {
+        let pid_i32 = i32::try_from(pid).ok().filter(|&p| p > 0)?;
+        let (ox, oy, has) = match origin {
+            Some([x, y]) => (x, y, true),
+            None => (0, 0, false),
+        };
+        let mut actual_w = size[0];
+        let mut actual_h = size[1];
+        // SAFETY: Calls Accessibility `kAXSizeAttribute` resize helper for a live PID.
+        let ok = unsafe {
+            anyremote_macos_resize_window(
+                pid_i32,
+                ox,
+                oy,
+                has,
+                size[0],
+                size[1],
+                &mut actual_w,
+                &mut actual_h,
+            )
+        };
+        ok.then_some([actual_w.max(16), actual_h.max(16)])
     }
 
     pub(super) fn ensure_accessibility() -> Result<(), HostError> {
@@ -529,6 +567,20 @@ impl MacInputInjector {
         let _ = (pid, origin);
     }
 
+    /// Resizes a macOS application's target window via Accessibility (`kAXSizeAttribute`)
+    /// and returns the resulting even-aligned logical size if the app accepted the resize.
+    pub fn resize_window(pid: u32, origin: Option<[i32; 2]>, size: [u32; 2]) -> Option<[u32; 2]> {
+        #[cfg(target_os = "macos")]
+        {
+            native::resize_window(pid, origin, size)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (pid, origin, size);
+            None
+        }
+    }
+
     pub fn set_cursor_point(&mut self, point_pt: [f64; 2]) {
         self.cursor_pt = point_pt;
         self.cursor_initialized = true;
@@ -541,21 +593,17 @@ impl MacInputInjector {
     }
 
     pub fn move_pointer(&mut self, point_pt: [f64; 2], left_drag: bool) -> Result<(), HostError> {
-        let prev = self.cursor_pt;
         let moved = self.pointer_changed(point_pt);
         self.cursor_pt = point_pt;
         self.cursor_initialized = true;
-        if left_drag {
-            let dx = (point_pt[0] - prev[0]).round() as i32;
-            let dy = (point_pt[1] - prev[1]).round() as i32;
-            if self.hid_broker.try_move_relative(dx, dy) {
-                return Ok(());
-            }
-        } else if !moved {
+        if !left_drag && !moved {
             // Skip redundant `CGWarpMouseCursorPosition` + `MouseMoved` right before a
             // click when the cursor is already hovering at the target coordinates.
             return Ok(());
         }
+        // Always inject absolute `CGWarpMouseCursorPosition` + `CGEventLeftMouseDragged`
+        // during drags instead of relative HID deltas so macOS pointer acceleration never
+        // causes cursor drift while selecting text or dragging inside a window.
         let drag_event_number = left_drag
             .then(|| self.button_event_numbers[Button::Left as usize])
             .filter(|number| *number > 0);
