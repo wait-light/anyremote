@@ -55,6 +55,7 @@ pub struct MacHostServer {
     authority: MacSessionAuthority,
     observer: Arc<MacDesktopObserver>,
     active_clients: Arc<Mutex<Vec<ConnectedClientInfo>>>,
+    disconnect_clients: Arc<tokio::sync::Notify>,
     on_clients_changed: Option<ClientsChangedCallback>,
 }
 
@@ -137,6 +138,7 @@ impl MacHostServer {
             authority: MacSessionAuthority::new(),
             observer: Arc::new(MacDesktopObserver::new()),
             active_clients: Arc::new(Mutex::new(Vec::new())),
+            disconnect_clients: Arc::new(tokio::sync::Notify::new()),
             on_clients_changed: None,
         })
     }
@@ -162,6 +164,12 @@ impl MacHostServer {
         self.active_clients.clone()
     }
 
+    /// Returns a shared notifier that disconnects all currently connected
+    /// clients immediately without stopping or restarting the QUIC listener.
+    pub fn disconnect_clients_handle(&self) -> Arc<tokio::sync::Notify> {
+        self.disconnect_clients.clone()
+    }
+
     /// Registers an event-driven callback invoked whenever a client connects or disconnects.
     pub fn set_on_clients_changed(&mut self, cb: impl Fn() + Send + Sync + 'static) {
         self.on_clients_changed = Some(Arc::new(cb));
@@ -182,10 +190,23 @@ impl MacHostServer {
         let mut clients = tokio::task::JoinSet::new();
         let live_connections: Arc<Mutex<HashMap<u64, quinn::Connection>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let disconnect_clients = self.disconnect_clients.clone();
         let mut accepting = Box::pin(self.server.accept());
         while !stop.load(Ordering::Acquire) {
             tokio::select! {
                 _ = shutdown.notified() => break,
+                _ = disconnect_clients.notified() => {
+                    let open_connections: Vec<quinn::Connection> = live_connections
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain()
+                        .map(|(_, conn)| conn)
+                        .collect();
+                    for conn in open_connections {
+                        conn.close(0u32.into(), b"disconnected by host");
+                    }
+                    clients.abort_all();
+                }
                 accepted = &mut accepting => {
                     match accepted {
                         Ok(link) => {

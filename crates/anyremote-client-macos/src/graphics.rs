@@ -38,6 +38,14 @@ impl MacGraphicsContext {
         }
     }
 
+    /// Returns a process-wide shared [`MacGraphicsContext`] so VideoToolbox decode
+    /// workers and the main-thread Metal presenter share one `device_id`, Metal
+    /// device, and `CVMetalTextureCache`.
+    pub fn shared() -> Self {
+        static SHARED: std::sync::OnceLock<MacGraphicsContext> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Self::new).clone()
+    }
+
     pub const fn device_id(&self) -> u64 {
         self.device_id
     }

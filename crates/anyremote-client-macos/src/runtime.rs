@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use anyremote_client_core::{
     attachment_switch::SelectionTarget,
     core::{ClientCore, Effect, ViewAction},
+    input_bridge::{ClientInputBridge, ViewInputEvent},
     platform::{
         AudioInputBackend, AudioOutputBackend, ClipboardBackend, GraphicsPipeline, PcmCaptureSink,
         VideoDecoder,
@@ -22,8 +23,8 @@ use anyremote_client_core::{
 };
 use anyremote_input::{RawKey, ScrollDelta};
 use anyremote_session::{
-    AppInfo, Attachment, Command, ControlRequest, DisplayInfo, Identity, InputCommand,
-    InputRequest, LauncherInfo, MediaPacket, RequestId, ServerEvent, TextCommand, WindowInfo,
+    AppInfo, Attachment, Command, ControlRequest, DisplayInfo, Identity, InputRequest,
+    LauncherInfo, MediaPacket, RequestId, ServerEvent, WindowInfo,
     audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
     clipboard_sync::{self, ClipboardFormat, ClipboardOffer, FetchReply, OfferMessage, StreamOpen},
     connect,
@@ -38,7 +39,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -266,22 +267,19 @@ fn load_identity(path: &PathBuf) -> Result<Identity> {
 
 fn spawn_decode_worker(
     mut rx: mpsc::Receiver<VideoFrame>,
-    latest_mapping_id: Arc<AtomicU64>,
+    frame_header_tx: mpsc::Sender<VideoHeader>,
     on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("anyremote-macos-vt-decode".into())
         .spawn(move || {
             let pipeline = MacGraphicsPipeline;
-            let Ok(ctx) = pipeline.create_context() else {
-                return;
-            };
+            let ctx = crate::MacGraphicsContext::shared();
             let mut active_codec = VideoCodec::H264;
             let Ok(mut decoder) = pipeline.create_decoder(&ctx, active_codec) else {
                 return;
             };
             while let Some(frame) = rx.blocking_recv() {
-                latest_mapping_id.store(frame.header.mapping_id, Ordering::Release);
                 if frame.header.codec != active_codec {
                     if let Ok(next_dec) = pipeline.create_decoder(&ctx, frame.header.codec) {
                         decoder = next_dec;
@@ -292,13 +290,18 @@ fn spawn_decode_worker(
                 }
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let alpha = frame.alpha.as_deref();
-                if let Ok(Some(decoded)) =
-                    decoder.decode(&frame.header, &frame.h264, alpha, deadline)
-                {
-                    on_event(MacEmbeddedEvent::DecodedFrame(Box::new(MacDecodedFrame {
-                        header: frame.header,
-                        frame: decoded,
-                    })));
+                match decoder.decode(&frame.header, &frame.h264, alpha, deadline) {
+                    Ok(Some(decoded)) => {
+                        let _ = frame_header_tx.try_send(frame.header.clone());
+                        on_event(MacEmbeddedEvent::DecodedFrame(Box::new(MacDecodedFrame {
+                            header: frame.header,
+                            frame: decoded,
+                        })));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        eprintln!("[anyremote-client-macos] VideoToolbox decode error: {err:?}");
+                    }
                 }
             }
         })
@@ -312,73 +315,86 @@ fn spawn_client_server_stream_task(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let clipboard = Arc::new(Mutex::new(MacClipboardBackend::new()));
-        let offers_stream =
-            match clipboard_sync::Stream::open(&connection, &StreamOpen::Offers).await {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-        let (mut offer_send, mut offer_recv) = offers_stream.into_parts();
 
-        // Receive remote host offers, fetch preferred format on demand, and hydrate NSPasteboard.
-        let conn_rx = connection.clone();
-        let cb_rx = clipboard.clone();
-        let ev_rx = on_event.clone();
-        let rx_task = tokio::spawn(async move {
-            while let Ok(msg) = read_message::<_, OfferMessage>(&mut offer_recv).await {
-                if let OfferMessage::Offer(offer) = msg {
-                    let preferred = [
-                        ClipboardFormat::Text,
-                        ClipboardFormat::Image,
-                        ClipboardFormat::Html,
-                        ClipboardFormat::Rtf,
-                    ]
-                    .into_iter()
-                    .find(|fmt| offer.formats.contains(fmt));
-                    if let Some(format) = preferred {
-                        let open = StreamOpen::FetchFormat {
-                            generation: offer.generation,
-                            format,
-                        };
-                        if let Ok(mut fetch) = clipboard_sync::Stream::open(&conn_rx, &open).await
-                            && let Ok(FetchReply::Ok { size }) =
-                                read_message::<_, FetchReply>(fetch.recv_mut()).await
-                            && size > 0
-                            && size <= format.max_bytes()
-                        {
-                            let mut buf = vec![0u8; size as usize];
-                            if fetch.recv_mut().read_exact(&mut buf).await.is_ok() {
-                                fetch.complete();
-                                let _ = cb_rx
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .write_local_format(format, &buf);
+        // Run optional `ARC1` clipboard-sync setup independently so hosts that do
+        // not expose `ARC1` (e.g. Windows host) never block or abort the
+        // `ServerStream::accept` loop that receives `ARV2` persistent video streams.
+        let clip_conn = connection.clone();
+        let clip_backend = clipboard.clone();
+        let clip_on_event = on_event.clone();
+        let clipboard_task = tokio::spawn(async move {
+            let Ok(offers_stream) =
+                clipboard_sync::Stream::open(&clip_conn, &StreamOpen::Offers).await
+            else {
+                return;
+            };
+            let (mut offer_send, mut offer_recv) = offers_stream.into_parts();
+
+            let conn_rx = clip_conn.clone();
+            let cb_rx = clip_backend.clone();
+            let ev_rx = clip_on_event;
+            let rx_task = tokio::spawn(async move {
+                while let Ok(msg) = read_message::<_, OfferMessage>(&mut offer_recv).await {
+                    if let OfferMessage::Offer(offer) = msg {
+                        let preferred = [
+                            ClipboardFormat::Text,
+                            ClipboardFormat::Image,
+                            ClipboardFormat::Html,
+                            ClipboardFormat::Rtf,
+                        ]
+                        .into_iter()
+                        .find(|fmt| offer.formats.contains(fmt));
+                        if let Some(format) = preferred {
+                            let open = StreamOpen::FetchFormat {
+                                generation: offer.generation,
+                                format,
+                            };
+                            if let Ok(mut fetch) =
+                                clipboard_sync::Stream::open(&conn_rx, &open).await
+                                && let Ok(FetchReply::Ok { size }) =
+                                    read_message::<_, FetchReply>(fetch.recv_mut()).await
+                                && size > 0
+                                && size <= format.max_bytes()
+                            {
+                                let mut buf = vec![0u8; size as usize];
+                                if fetch.recv_mut().read_exact(&mut buf).await.is_ok() {
+                                    fetch.complete();
+                                    let _ = cb_rx
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .write_local_format(format, &buf);
+                                }
                             }
                         }
+                        let _ = cb_rx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .publish_remote_offer(offer.clone());
+                        ev_rx(MacEmbeddedEvent::ClipboardOffer(offer));
                     }
-                    let _ = cb_rx
+                }
+            });
+
+            let cb_tx = clip_backend;
+            let tx_task = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    interval.tick().await;
+                    let next_msg = cb_tx
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .publish_remote_offer(offer.clone());
-                    ev_rx(MacEmbeddedEvent::ClipboardOffer(offer));
+                        .poll_local_offer();
+                    if let Some(msg) = next_msg
+                        && write_message(&mut offer_send, &msg).await.is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        });
+            });
 
-        // Watch local client NSPasteboard `changeCount` and announce new offers to the host.
-        let cb_tx = clipboard.clone();
-        let tx_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(250));
-            loop {
-                interval.tick().await;
-                let next_msg = cb_tx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .poll_local_offer();
-                if let Some(msg) = next_msg
-                    && write_message(&mut offer_send, &msg).await.is_err()
-                {
-                    break;
-                }
+            tokio::select! {
+                _ = rx_task => {},
+                _ = tx_task => {},
             }
         });
 
@@ -441,8 +457,7 @@ fn spawn_client_server_stream_task(
                 _ => {}
             }
         }
-        rx_task.abort();
-        tx_task.abort();
+        clipboard_task.abort();
     })
 }
 
@@ -460,8 +475,9 @@ async fn run_client_loop(
     }
 
     let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(8);
-    let latest_mapping_id = Arc::new(AtomicU64::new(0));
-    let _decode_worker = spawn_decode_worker(video_rx, latest_mapping_id.clone(), on_event.clone());
+    let (frame_header_tx, mut frame_header_rx) = mpsc::channel::<VideoHeader>(32);
+    let _decode_worker = spawn_decode_worker(video_rx, frame_header_tx, on_event.clone());
+    let mut input_bridge = ClientInputBridge::new();
     let (audio_tx, mut audio_rx) = mpsc::channel::<AudioPacket>(32);
     let (mic_tx, _mic_rx_unused) = mpsc::channel::<AudioPacket>(16);
     let mut active_mic_tx: Option<mpsc::Sender<AudioPacket>> = None;
@@ -473,6 +489,7 @@ async fn run_client_loop(
     let _ = mic_tx;
 
     let (server_ev_tx, mut server_ev_rx) = mpsc::channel::<ServerEvent>(128);
+    let (connected_tx, mut connected_rx) = mpsc::channel::<()>(4);
     let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<String>(4);
 
     let mut active_ctrl_tx: Option<mpsc::Sender<ControlRequest>> = None;
@@ -490,6 +507,12 @@ async fn run_client_loop(
 
     while alive.load(Ordering::Acquire) {
         tokio::select! {
+            Some(header) = frame_header_rx.recv() => {
+                if let Err(err) = input_bridge.on_frame(&mut core, header, Instant::now()) {
+                    eprintln!("[anyremote-client-macos] input_bridge on_frame error: {err:#}");
+                }
+                drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+            }
             Some(packet) = audio_rx.recv() => {
                 if let Some(audio) = audio_out.as_mut() {
                     play_audio_packet(audio, opus_dec.as_mut(), &packet);
@@ -512,6 +535,7 @@ async fn run_client_loop(
                         };
                         let addr = config.address;
                         let ev_tx = server_ev_tx.clone();
+                        let conn_ok_tx = connected_tx.clone();
                         let disc_tx = disconnect_tx.clone();
                         let v_tx = video_tx.clone();
                         let a_tx = audio_tx.clone();
@@ -525,7 +549,6 @@ async fn run_client_loop(
                         let conn_req_id = next_req_id;
                         next_req_id += 1;
                         let _ = core.connect(conn_req_id);
-                        core.on_connected();
                         let _ = core.take_effects();
                         publish(&core);
                         active_conn_task = Some(tokio::spawn(async move {
@@ -536,6 +559,7 @@ async fn run_client_loop(
                                     return;
                                 }
                             };
+                            let _ = conn_ok_tx.send(()).await;
                             let mut media_recv = link.media_receiver();
                             let mut mic_sender = link.audio_sender();
                             let mut ctrl_send = link.control.send;
@@ -601,7 +625,7 @@ async fn run_client_loop(
                                 }
                             });
 
-                            let _ = tokio::select! {
+                            let reason = tokio::select! {
                                 _ = ctrl_reader => "control channel closed",
                                 _ = input_reader => "input channel closed",
                                 _ = ctrl_writer => "control writer closed",
@@ -610,7 +634,7 @@ async fn run_client_loop(
                             };
                             server_streams_task.abort();
                             mic_writer.abort();
-                            let _ = disc_tx.send("remote connection closed".into()).await;
+                            let _ = disc_tx.send(reason.into()).await;
                         }));
                     }
                     RuntimeIntent::Disconnect => {
@@ -621,6 +645,7 @@ async fn run_client_loop(
                         active_ctrl_tx = None;
                         active_input_tx = None;
                         active_mic_tx = None;
+                        input_bridge.reset();
                         let _ = core.on_disconnected("user disconnected");
                         publish(&core);
                     }
@@ -662,14 +687,15 @@ async fn run_client_loop(
                         publish(&core);
                     }
                     RuntimeIntent::ViewEvent(view_event) => {
-                        let mapping = latest_mapping_id.load(Ordering::Acquire);
-                        handle_view_event(
-                            &mut core,
-                            config.modifier_policy,
-                            mapping,
-                            &mut next_req_id,
-                            view_event,
-                        );
+                        if let Some(normalized) =
+                            translate_view_event(config.modifier_policy, view_event)
+                            && let Err(err) =
+                                input_bridge.on_event(&mut core, normalized, Instant::now())
+                        {
+                            eprintln!(
+                                "[anyremote-client-macos] input_bridge on_event error: {err:#}"
+                            );
+                        }
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
                     }
                     RuntimeIntent::PublishClipboard(offer) => {
@@ -738,7 +764,15 @@ async fn run_client_loop(
                     }
                 }
             }
+            Some(()) = connected_rx.recv() => {
+                core.on_connected();
+                drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                publish(&core);
+            }
             Some(event) = server_ev_rx.recv() => {
+                if !core.connected() {
+                    core.on_connected();
+                }
                 // Auto-start session-wide Opus10 audio on Welcome (HEVC codec
                 // negotiation is handled automatically by `ClientCore` via `local_hevc_decoder`).
                 if let ServerEvent::Welcome {
@@ -765,7 +799,14 @@ async fn run_client_loop(
                         });
                     }
                 }
-                let _ = core.server(event, Instant::now());
+                let ev_diag = event.diagnostic();
+                let now = Instant::now();
+                if let Err(err) = core.server(event, now) {
+                    eprintln!("[anyremote-client-macos] ClientCore rejected {ev_diag}: {err:#}");
+                }
+                if let Err(err) = input_bridge.poll_pointer_effects(&mut core, now) {
+                    eprintln!("[anyremote-client-macos] input_bridge poll error: {err:#}");
+                }
                 drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
                 publish(&core);
             }
@@ -777,6 +818,7 @@ async fn run_client_loop(
                 active_ctrl_tx = None;
                 active_input_tx = None;
                 active_mic_tx = None;
+                input_bridge.reset();
                 let _ = core.on_disconnected(&reason);
                 publish(&core);
                 on_event(MacEmbeddedEvent::Disconnected(reason));
@@ -793,15 +835,7 @@ async fn run_client_loop(
     }
 }
 
-fn handle_view_event(
-    core: &mut ClientCore,
-    policy: ModifierPolicy,
-    latest_mapping_id: u64,
-    next_req_id: &mut u64,
-    event: MacViewEvent,
-) {
-    let now = Instant::now();
-    let mapping_id = latest_mapping_id.max(1);
+fn translate_view_event(policy: ModifierPolicy, event: MacViewEvent) -> Option<ViewInputEvent> {
     match event {
         MacViewEvent::Key {
             keycode,
@@ -809,54 +843,44 @@ fn handle_view_event(
             repeat,
             ..
         } => {
-            let Some(key) = macos_keycode_to_win32(keycode, policy) else {
-                return;
-            };
-            let raw = RawKey {
-                key,
-                down,
-                repeat: down && repeat,
-                repeat_count: 1,
-                system: false,
-            };
-            let id = *next_req_id;
-            *next_req_id += 1;
-            let forwarding = core.remote_allowed();
-            if core.input.observe(id, raw, forwarding).is_ok() {
-                let _ = core.flush_keys(now);
-            }
+            let key = macos_keycode_to_win32(keycode, policy)?;
+            Some(ViewInputEvent::Key {
+                raw: RawKey {
+                    key,
+                    down,
+                    repeat: down && repeat,
+                    repeat_count: 1,
+                    system: false,
+                },
+            })
         }
         MacViewEvent::PointerButton {
             button,
             down,
             surface_px,
+            surface_size_px,
+            ..
+        } => Some(ViewInputEvent::PointerButton {
+            button,
+            down,
+            point: surface_px,
+            view_size: Some(surface_size_px),
+        }),
+        MacViewEvent::PointerMove {
+            surface_px,
+            surface_size_px,
+            ..
+        } => Some(ViewInputEvent::PointerMove {
+            point: surface_px,
+            view_size: Some(surface_size_px),
+        }),
+        MacViewEvent::Scroll {
+            delta,
+            surface_px,
+            surface_size_px,
             ..
         } => {
-            let id = *next_req_id;
-            *next_req_id += 1;
-            let cmd = InputCommand::Button {
-                epoch: core.input.epoch(),
-                mapping_id,
-                point: surface_px,
-                button: button.into(),
-                down,
-            };
-            let _ = core.send_input(vec![id], cmd, now);
-        }
-        MacViewEvent::PointerMove { surface_px, .. } => {
-            let id = *next_req_id;
-            *next_req_id += 1;
-            let cmd = InputCommand::PointerMove {
-                epoch: core.input.epoch(),
-                mapping_id,
-                point: surface_px,
-            };
-            let _ = core.send_input(vec![id], cmd, now);
-        }
-        MacViewEvent::Scroll {
-            delta, surface_px, ..
-        } => {
-            let (dx, dy) = match delta {
+            let (delta_x, delta_y) = match delta {
                 ScrollDelta::Lines { x, y } => (
                     (x * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
                     (y * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
@@ -866,59 +890,26 @@ fn handle_view_event(
                     (y * 4.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
                 ),
             };
-            let id = *next_req_id;
-            *next_req_id += 1;
-            let cmd = InputCommand::Wheel {
-                epoch: core.input.epoch(),
-                mapping_id,
+            Some(ViewInputEvent::Scroll {
                 point: surface_px,
-                delta: dy,
-                horizontal: false,
-            };
-            if dy != 0 {
-                let _ = core.send_input(vec![id], cmd, now);
-            }
-            if dx != 0 {
-                let id_h = *next_req_id;
-                *next_req_id += 1;
-                let cmd_h = InputCommand::Wheel {
-                    epoch: core.input.epoch(),
-                    mapping_id,
-                    point: surface_px,
-                    delta: dx,
-                    horizontal: true,
-                };
-                let _ = core.send_input(vec![id_h], cmd_h, now);
-            }
+                view_size: Some(surface_size_px),
+                delta_x,
+                delta_y,
+            })
         }
-        MacViewEvent::FocusChanged { focused: false, .. } => {
-            let id = *next_req_id;
-            *next_req_id += 1;
-            let _ = core.reset_input(id, now);
+        MacViewEvent::FocusChanged { focused, .. } => {
+            Some(ViewInputEvent::FocusChanged { focused })
         }
         MacViewEvent::ImeCommit { text_utf16, .. } => {
-            if !text_utf16.is_empty() {
-                let id = *next_req_id;
-                *next_req_id += 1;
-                let cmd = InputCommand::Text {
-                    epoch: core.input.epoch(),
-                    command: TextCommand::Apply {
-                        generation: 1,
-                        operation: anyremote_text::Operation::Insert {
-                            context: 1,
-                            transaction: id,
-                            text: text_utf16,
-                        },
-                    },
-                };
-                let _ = core.send_input(vec![id], cmd, now);
-            }
+            Some(ViewInputEvent::ImeCommit { text_utf16 })
         }
+        MacViewEvent::Resize { size_px, scale, .. } => Some(ViewInputEvent::Resize {
+            size: size_px,
+            dpi: (96.0 * scale.factor()).round() as u32,
+        }),
         MacViewEvent::ImePreedit { .. }
         | MacViewEvent::ImeCancel { .. }
-        | MacViewEvent::Resize { .. }
-        | MacViewEvent::FocusChanged { focused: true, .. }
-        | MacViewEvent::CloseRequested { .. } => {}
+        | MacViewEvent::CloseRequested { .. } => None,
     }
 }
 

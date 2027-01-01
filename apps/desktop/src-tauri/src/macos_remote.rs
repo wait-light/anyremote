@@ -11,9 +11,12 @@ use crate::{
     },
     profiles::{Profile, ProfileDraft, ProfileStore, RemoteAppearance},
 };
-use anyremote_client_core::platform::{
-    GraphicsPipeline, MappedWindowHost, PresentTarget, SurfaceKind, SurfaceRectPx, SurfaceSpec,
-    VideoPresenter, VirtualRectPx,
+use anyremote_client_core::{
+    directory_projection::{parse_display_ui_id, parse_window_ui_id, project_remote_directory},
+    platform::{
+        GraphicsPipeline, MappedWindowHost, PresentTarget, SurfaceKind, SurfaceRectPx, SurfaceSpec,
+        VideoPresenter, VirtualRectPx,
+    },
 };
 use anyremote_client_macos::{
     MacClientConfig, MacDecodedFrame, MacEmbeddedClient, MacEmbeddedDirectory, MacEmbeddedEvent,
@@ -77,6 +80,23 @@ struct MainThreadViewer {
     host: MacWindowHost,
     presenter: MacVideoPresenter,
     surfaces: HashMap<(String, u64), MacSurfaceId>,
+    surface_clients: Arc<Mutex<HashMap<MacSurfaceId, Arc<MacEmbeddedClient>>>>,
+}
+
+fn view_event_surface(ev: &anyremote_client_macos::MacViewEvent) -> MacSurfaceId {
+    use anyremote_client_macos::MacViewEvent;
+    match *ev {
+        MacViewEvent::Key { surface, .. }
+        | MacViewEvent::PointerButton { surface, .. }
+        | MacViewEvent::PointerMove { surface, .. }
+        | MacViewEvent::Scroll { surface, .. }
+        | MacViewEvent::ImePreedit { surface, .. }
+        | MacViewEvent::ImeCommit { surface, .. }
+        | MacViewEvent::ImeCancel { surface, .. }
+        | MacViewEvent::Resize { surface, .. }
+        | MacViewEvent::FocusChanged { surface, .. }
+        | MacViewEvent::CloseRequested { surface, .. } => surface,
+    }
 }
 
 thread_local! {
@@ -92,19 +112,40 @@ fn present_on_main_thread(
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
             let pipeline = MacGraphicsPipeline;
-            let Ok(ctx) = pipeline.create_context() else {
-                return;
-            };
+            let ctx = anyremote_client_macos::MacGraphicsContext::shared();
             let Some(renderer) = ctx.metal_renderer().cloned() else {
+                diagnostic!("macOS present_on_main_thread missing metal_renderer");
                 return;
             };
-            let Ok(presenter) = pipeline.create_presenter(&ctx) else {
-                return;
+            let presenter = match pipeline.create_presenter(&ctx) {
+                Ok(p) => p,
+                Err(err) => {
+                    diagnostic!("macOS present_on_main_thread create_presenter failed: {err:?}");
+                    return;
+                }
             };
+            let surface_clients: Arc<Mutex<HashMap<MacSurfaceId, Arc<MacEmbeddedClient>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let host = MacWindowHost::with_native_appkit(renderer);
+            let routes = surface_clients.clone();
+            // Event-driven input forwarding: dispatch every AppKit NSEvent immediately
+            // to the owning `MacEmbeddedClient` without waiting for the next video frame.
+            host.event_queue().set_listener(move |ev| {
+                let surface = view_event_surface(&ev);
+                if let Some(target) = routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&surface)
+                    .cloned()
+                {
+                    let _ = target.send_view_event(ev);
+                }
+            });
             *slot = Some(MainThreadViewer {
-                host: MacWindowHost::with_native_appkit(renderer),
+                host,
                 presenter,
                 surfaces: HashMap::new(),
+                surface_clients,
             });
         }
         let Some(viewer) = slot.as_mut() else {
@@ -124,13 +165,33 @@ fn present_on_main_thread(
                 initial_bounds: Some(VirtualRectPx::new(120, 120, 120 + w as i32, 120 + h as i32)),
                 frame_caps: None,
             };
-            let Ok(id) = viewer.host.create_surface(&spec) else {
-                return;
+            let id = match viewer.host.create_surface(&spec) {
+                Ok(id) => id,
+                Err(err) => {
+                    diagnostic!("macOS present_on_main_thread create_surface failed: {err:?}");
+                    return;
+                }
             };
-            if let Some(layer) = viewer.host.surface_metal_layer(id) {
+            let has_layer = if let Some(layer) = viewer.host.surface_metal_layer(id) {
                 viewer.presenter.attach_metal_layer(id, layer);
-            }
+                true
+            } else {
+                false
+            };
+            diagnostic!(
+                "macOS created surface {:?} size={}x{} alpha={} has_layer={}",
+                id,
+                w,
+                h,
+                decoded.frame.has_alpha,
+                has_layer
+            );
             viewer.surfaces.insert(key, id);
+            viewer
+                .surface_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, client.clone());
             id
         };
 
@@ -140,15 +201,11 @@ fn present_on_main_thread(
             crop: SurfaceRectPx::new(0, 0, w as i32, h as i32),
             alpha_composed: decoded.frame.has_alpha,
         }];
-        let _ = viewer
+        if let Err(err) = viewer
             .presenter
-            .present_batch(&decoded.header, &decoded.frame, &targets);
-
-        // Drain native AppKit keyboard/pointer/scroll/IME events and forward them to QUIC.
-        let mut events = Vec::new();
-        viewer.host.event_queue().drain(&mut events);
-        for ev in events {
-            let _ = client.send_view_event(ev);
+            .present_batch(&decoded.header, &decoded.frame, &targets)
+        {
+            diagnostic!("macOS present_batch failed: {err:?}");
         }
     });
 }
@@ -164,6 +221,11 @@ fn close_profile_surfaces(profile_id: &str) {
                 .collect();
             for key in stale {
                 if let Some(id) = viewer.surfaces.remove(&key) {
+                    viewer
+                        .surface_clients
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
                     viewer.presenter.destroy_surface(id);
                     viewer.host.destroy_surface(id);
                 }
@@ -175,6 +237,11 @@ fn close_profile_surfaces(profile_id: &str) {
 fn shutdown_main_thread_viewer() {
     MAIN_VIEWER.with(|cell| {
         if let Some(mut viewer) = cell.borrow_mut().take() {
+            viewer
+                .surface_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             for (_, id) in viewer.surfaces.drain() {
                 viewer.presenter.destroy_surface(id);
                 viewer.host.destroy_surface(id);
@@ -267,87 +334,53 @@ impl MacRemotes {
                 compatibility: None,
             });
 
-            let mut backend_apps: HashMap<u64, Application> = HashMap::new();
-            for app_info in &snap.apps {
-                backend_apps.insert(
-                    app_info.app_id,
-                    Application {
-                        id: format!("{backend_id}:app:{}", app_info.app_id),
-                        backend_id: backend_id.clone(),
-                        name: app_info.label.clone(),
-                        kind: "app".into(),
-                        icon_url: None,
-                        capabilities: Capabilities {
-                            media: false,
-                            progress: false,
-                        },
+            let projected = project_remote_directory(
+                &backend_id,
+                &snap.apps,
+                &snap.windows,
+                &snap.displays,
+                snap.mapped_window,
+                snap.mapped_display,
+            );
+            for app_item in projected.applications {
+                applications.push(Application {
+                    id: app_item.id,
+                    backend_id: app_item.backend_id,
+                    name: app_item.name,
+                    kind: app_item.kind.to_owned(),
+                    icon_url: None,
+                    capabilities: Capabilities {
+                        media: false,
+                        progress: false,
                     },
-                );
-            }
-
-            for win in snap.windows.iter().filter(|info| {
-                info.role == anyremote_session::WindowRole::Independent
-                    && !info.transient_popup
-                    && !info.floating_overlay
-                    && (info.visible || info.minimized)
-            }) {
-                // Windows hosts may return windows whose `app_id` is not present in
-                // `ListApps`. Synthesize a matching `Application` entry so the UI's
-                // `windowEntries()` never drops those windows as orphans.
-                let app = backend_apps.entry(win.app_id).or_insert_with(|| {
-                    let name = win
-                        .app_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("进程 {}", win.process_id));
-                    Application {
-                        id: format!("{backend_id}:app:{}", win.app_id),
-                        backend_id: backend_id.clone(),
-                        name,
-                        kind: "generic".into(),
-                        icon_url: None,
-                        capabilities: Capabilities {
-                            media: false,
-                            progress: false,
-                        },
-                    }
                 });
-                let win_ui_id = format!("{backend_id}:win:{}", win.window_id);
-                if snap.mapped_window == Some(win.window_id) {
+            }
+            for win_item in projected.windows {
+                if win_item.mapped {
                     mappings.push(Mapping {
-                        window_id: win_ui_id.clone(),
+                        window_id: win_item.id.clone(),
                     });
                 }
                 windows.push(RemoteWindow {
-                    id: win_ui_id,
-                    application_id: app.id.clone(),
-                    title: if win.title.trim().is_empty() {
-                        app.name.clone()
-                    } else {
-                        win.title.clone()
-                    },
-                    subtitle: win.app_name.clone().unwrap_or_default(),
+                    id: win_item.id,
+                    application_id: win_item.application_id,
+                    title: win_item.title,
+                    subtitle: win_item.subtitle,
                     opening: false,
                     progress: None,
                     thumbnail: None,
                     aspect_size: None,
                 });
             }
-            applications.extend(backend_apps.into_values());
-
-            for disp in &snap.displays {
-                let w = disp.bounds[2].saturating_sub(disp.bounds[0]).max(0) as u32;
-                let h = disp.bounds[3].saturating_sub(disp.bounds[1]).max(0) as u32;
+            for disp_item in projected.displays {
                 displays.push(RemoteDisplay {
-                    id: format!("{backend_id}:disp:{}", disp.display_id),
-                    backend_id: backend_id.clone(),
-                    name: disp.name.clone(),
-                    width: w,
-                    height: h,
-                    primary: disp.primary,
-                    mapped: snap.mapped_display == Some(disp.display_id),
+                    id: disp_item.id,
+                    backend_id: disp_item.backend_id,
+                    name: disp_item.name,
+                    width: disp_item.width,
+                    height: disp_item.height,
+                    primary: disp_item.primary,
+                    mapped: disp_item.mapped,
                 });
             }
         }
@@ -388,6 +421,16 @@ impl MacRemotes {
         let client = Arc::new(
             MacEmbeddedClient::spawn(config, move |event| match event {
                 MacEmbeddedEvent::Directory(dir) => {
+                    diagnostic!(
+                        "macOS remote {} directory: connected={} remote_allowed={} apps={} windows={} displays={} launchers={}",
+                        profile_id,
+                        dir.connected,
+                        dir.remote_allowed,
+                        dir.apps.len(),
+                        dir.windows.len(),
+                        dir.displays.len(),
+                        dir.launchers.len(),
+                    );
                     Self::sync_host_directory(&app_handle, &sessions_ref);
                     let _ = app_handle.emit(
                         "anyremote://macos-directory",
@@ -414,6 +457,11 @@ impl MacRemotes {
                 }
                 MacEmbeddedEvent::ClipboardOffer(_) => {}
                 MacEmbeddedEvent::Disconnected(reason) => {
+                    diagnostic!("macOS remote {} disconnected: {}", profile_id, reason);
+                    let pid_close = profile_id.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        close_profile_surfaces(&pid_close);
+                    });
                     if let Some(entry) = sessions_ref
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -454,12 +502,9 @@ impl MacRemotes {
     }
 
     pub(crate) fn open_window_by_ui_id(&self, ui_window_id: &str) -> Result<(), String> {
-        let (profile_id, raw_win) = ui_window_id
-            .split_once(":win:")
+        diagnostic!("macOS open_window_by_ui_id: {}", ui_window_id);
+        let (profile_id, window_id) = parse_window_ui_id(ui_window_id)
             .ok_or_else(|| format!("invalid macOS remote window id: {ui_window_id}"))?;
-        let window_id: u64 = raw_win
-            .parse()
-            .map_err(|_| format!("invalid window id number: {raw_win}"))?;
         let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = guard
             .get(profile_id)
@@ -471,12 +516,9 @@ impl MacRemotes {
     }
 
     pub(crate) fn open_display_by_ui_id(&self, ui_display_id: &str) -> Result<(), String> {
-        let (profile_id, raw_disp) = ui_display_id
-            .split_once(":disp:")
+        diagnostic!("macOS open_display_by_ui_id: {}", ui_display_id);
+        let (profile_id, display_id) = parse_display_ui_id(ui_display_id)
             .ok_or_else(|| format!("invalid macOS remote display id: {ui_display_id}"))?;
-        let display_id: u64 = raw_disp
-            .parse()
-            .map_err(|_| format!("invalid display id number: {raw_disp}"))?;
         let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = guard
             .get(profile_id)
@@ -611,6 +653,10 @@ pub(crate) fn remove_remote_profile(
     {
         let _ = session.client.disconnect();
     }
+    let pid_close = id.clone();
+    let _ = app.run_on_main_thread(move || {
+        close_profile_surfaces(&pid_close);
+    });
     MacRemotes::sync_host_directory(&app, &remotes.sessions);
     Ok(())
 }
@@ -631,11 +677,16 @@ pub(crate) fn connect_remote_profile(
 
 #[tauri::command]
 pub(crate) fn disconnect_remote_profile(
+    app: AppHandle,
     view: WebviewWindow,
     remotes: tauri::State<'_, MacRemotes>,
     id: String,
 ) -> Result<(), String> {
     authorize(&view, None)?;
+    let pid_close = id.clone();
+    let _ = app.run_on_main_thread(move || {
+        close_profile_surfaces(&pid_close);
+    });
     let guard = remotes.sessions.lock().unwrap_or_else(|e| e.into_inner());
     let session = guard
         .get(&id)

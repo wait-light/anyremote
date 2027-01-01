@@ -167,6 +167,7 @@ fn macos_embedded_client_connects_to_mac_host_server_and_decodes_real_hevc_over_
         .send_view_event(MacViewEvent::PointerMove {
             surface: MacSurfaceId::new(1),
             surface_px: [64, 64],
+            surface_size_px: [0, 0],
         })
         .expect("send pointer move");
     client

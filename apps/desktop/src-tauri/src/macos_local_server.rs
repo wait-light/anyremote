@@ -210,6 +210,7 @@ pub struct LocalServerSnapshot {
 struct RunningHost {
     stop: Arc<AtomicBool>,
     shutdown: Arc<tokio::sync::Notify>,
+    disconnect_clients: Arc<tokio::sync::Notify>,
     active_clients: Arc<Mutex<Vec<ConnectedClientInfo>>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -313,7 +314,13 @@ impl MacLocalServer {
         let app_handle = app.cloned();
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<
-            Result<Arc<Mutex<Vec<ConnectedClientInfo>>>, String>,
+            Result<
+                (
+                    Arc<Mutex<Vec<ConnectedClientInfo>>>,
+                    Arc<tokio::sync::Notify>,
+                ),
+                String,
+            >,
         >(1);
         let handle = thread::Builder::new()
             .name("anyremote-macos-host".into())
@@ -342,7 +349,8 @@ impl MacLocalServer {
                         });
                     }
                     let clients_handle = host.active_clients_handle();
-                    let _ = ready_tx.send(Ok(clients_handle));
+                    let disconnect_handle = host.disconnect_clients_handle();
+                    let _ = ready_tx.send(Ok((clients_handle, disconnect_handle)));
                     host.serve_until_shutdown(stop_flag, shutdown_notify, conn_counter)
                         .await;
                 });
@@ -350,11 +358,12 @@ impl MacLocalServer {
             .map_err(|e| format!("spawn macOS host thread: {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(active_clients)) => {
+            Ok(Ok((active_clients, disconnect_clients))) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningHost {
                     stop,
                     shutdown,
+                    disconnect_clients,
                     active_clients,
                     handle: Some(handle),
                 });
@@ -603,10 +612,16 @@ impl MacLocalServer {
         &self,
         app: &AppHandle,
     ) -> Result<LocalServerSnapshot, String> {
-        let cfg = self.load_config();
-        self.stop_host();
-        if cfg.enabled {
-            let _ = self.start_host(Some(app), &cfg);
+        {
+            let guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(running) = guard.as_ref() {
+                running
+                    .active_clients
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                running.disconnect_clients.notify_waiters();
+            }
         }
         self.emit_changed(app);
         self.snapshot()
@@ -1170,6 +1185,7 @@ mod tests {
         let running = RunningHost {
             stop: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(tokio::sync::Notify::new()),
+            disconnect_clients: Arc::new(tokio::sync::Notify::new()),
             active_clients: Arc::new(Mutex::new(Vec::new())),
             handle: Some(worker),
         };

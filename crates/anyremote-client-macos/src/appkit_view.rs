@@ -65,16 +65,19 @@ pub enum MacViewEvent {
         button: Button,
         down: bool,
         surface_px: [i32; 2],
+        surface_size_px: [u32; 2],
     },
     PointerMove {
         surface: MacSurfaceId,
         surface_px: [i32; 2],
+        surface_size_px: [u32; 2],
     },
     Scroll {
         surface: MacSurfaceId,
         delta: ScrollDelta,
         phase: GesturePhase,
         surface_px: [i32; 2],
+        surface_size_px: [u32; 2],
     },
     ImePreedit {
         surface: MacSurfaceId,
@@ -102,16 +105,43 @@ pub enum MacViewEvent {
     },
 }
 
-/// Shared bounded event queue drained by the client main loop.
+type ViewEventListener = Arc<dyn Fn(MacViewEvent) + Send + Sync>;
+
+/// Shared bounded event queue drained by the client main loop or delivered
+/// immediately through an installed event-driven listener.
 #[derive(Clone, Default)]
 pub struct MacEventQueue {
     inner: Arc<Mutex<VecDeque<MacViewEvent>>>,
+    listener: Arc<Mutex<Option<ViewEventListener>>>,
 }
 
 impl MacEventQueue {
     const MAX_QUEUED: usize = 4096;
 
+    /// Installs an event-driven listener invoked immediately on every [`Self::push`].
+    /// Any events already queued are flushed into the listener right away.
+    pub fn set_listener(&self, listener: impl Fn(MacViewEvent) + Send + Sync + 'static) {
+        let cb: ViewEventListener = Arc::new(listener);
+        *self.listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb.clone());
+        let pending: Vec<MacViewEvent> = {
+            let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        };
+        for ev in pending {
+            cb(ev);
+        }
+    }
+
     pub fn push(&self, event: MacViewEvent) {
+        if let Some(cb) = self
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            cb(event);
+            return;
+        }
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= Self::MAX_QUEUED {
             q.pop_front();
@@ -200,7 +230,7 @@ pub fn nsevent_phase_to_gesture_phase(phase: usize, momentum_phase: usize) -> Ge
     }
 }
 
-unsafe fn event_surface_px(view: Id, event: Id) -> [i32; 2] {
+unsafe fn event_surface_px(view: Id, event: Id) -> ([i32; 2], [u32; 2]) {
     // SAFETY: Queries `[event locationInWindow]`, `[view convertPoint:fromView:nil]`,
     // `[view bounds]`, and `[[view window] backingScaleFactor]`.
     unsafe {
@@ -247,7 +277,11 @@ unsafe fn event_surface_px(view: Id, event: Id) -> [i32; 2] {
         // Flip AppKit bottom-left Y to AnyRemote top-left physical pixels.
         let x_px = (view_pt.x * scale).round() as i32;
         let y_px = ((bounds.size.height - view_pt.y) * scale).round() as i32;
-        [x_px, y_px]
+        let size_px = [
+            (bounds.size.width * scale).round().max(1.0) as u32,
+            (bounds.size.height * scale).round().max(1.0) as u32,
+        ];
+        ([x_px, y_px], size_px)
     }
 }
 
@@ -293,6 +327,32 @@ unsafe fn nsstring_to_utf16(obj: Id) -> Vec<u16> {
 // --- Objective-C method implementations for `AnyRemoteMetalView` ---
 
 unsafe extern "C" fn imp_accepts_first_responder(_this: Id, _cmd: Sel) -> u8 {
+    1
+}
+
+unsafe extern "C" fn imp_become_first_responder(this: Id, _cmd: Sel) -> u8 {
+    // SAFETY: `this` is `AnyRemoteMetalView`.
+    unsafe {
+        if let Some(state) = view_state_mut(this) {
+            state.queue.push(MacViewEvent::FocusChanged {
+                surface: state.surface,
+                focused: true,
+            });
+        }
+    }
+    1
+}
+
+unsafe extern "C" fn imp_resign_first_responder(this: Id, _cmd: Sel) -> u8 {
+    // SAFETY: `this` is `AnyRemoteMetalView`.
+    unsafe {
+        if let Some(state) = view_state_mut(this) {
+            state.queue.push(MacViewEvent::FocusChanged {
+                surface: state.surface,
+                focused: false,
+            });
+        }
+    }
     1
 }
 
@@ -363,12 +423,13 @@ unsafe fn push_button(this: Id, event: Id, button: Button, down: bool) {
         let Some(state) = view_state_mut(this) else {
             return;
         };
-        let surface_px = event_surface_px(this, event);
+        let (surface_px, surface_size_px) = event_surface_px(this, event);
         state.queue.push(MacViewEvent::PointerButton {
             surface: state.surface,
             button,
             down,
             surface_px,
+            surface_size_px,
         });
     }
 }
@@ -393,16 +454,27 @@ unsafe extern "C" fn imp_right_mouse_up(this: Id, _cmd: Sel, event: Id) {
     unsafe { push_button(this, event, Button::Right, false) };
 }
 
+unsafe extern "C" fn imp_other_mouse_down(this: Id, _cmd: Sel, event: Id) {
+    // SAFETY: Middle mouse button down on `AnyRemoteMetalView`.
+    unsafe { push_button(this, event, Button::Middle, true) };
+}
+
+unsafe extern "C" fn imp_other_mouse_up(this: Id, _cmd: Sel, event: Id) {
+    // SAFETY: Middle mouse button up on `AnyRemoteMetalView`.
+    unsafe { push_button(this, event, Button::Middle, false) };
+}
+
 unsafe extern "C" fn imp_mouse_moved(this: Id, _cmd: Sel, event: Id) {
     // SAFETY: Pointer motion on `AnyRemoteMetalView`.
     unsafe {
         let Some(state) = view_state_mut(this) else {
             return;
         };
-        let surface_px = event_surface_px(this, event);
+        let (surface_px, surface_size_px) = event_surface_px(this, event);
         state.queue.push(MacViewEvent::PointerMove {
             surface: state.surface,
             surface_px,
+            surface_size_px,
         });
     }
 }
@@ -430,12 +502,13 @@ unsafe extern "C" fn imp_scroll_wheel(this: Id, _cmd: Sel, event: Id) {
             phase_fn(event, sel(c"phase")),
             phase_fn(event, sel(c"momentumPhase")),
         );
-        let surface_px = event_surface_px(this, event);
+        let (surface_px, surface_size_px) = event_surface_px(this, event);
         state.queue.push(MacViewEvent::Scroll {
             surface: state.surface,
             delta,
             phase,
             surface_px,
+            surface_size_px,
         });
     }
 }
@@ -553,6 +626,18 @@ pub fn anyremote_metal_view_class() -> Class {
             );
             class_addMethod(
                 cls,
+                sel(c"becomeFirstResponder"),
+                imp_become_first_responder as *const c_void,
+                c"B@:".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"resignFirstResponder"),
+                imp_resign_first_responder as *const c_void,
+                c"B@:".as_ptr(),
+            );
+            class_addMethod(
+                cls,
                 sel(c"keyDown:"),
                 imp_key_down as *const c_void,
                 c"v@:@".as_ptr(),
@@ -595,6 +680,18 @@ pub fn anyremote_metal_view_class() -> Class {
             );
             class_addMethod(
                 cls,
+                sel(c"otherMouseDown:"),
+                imp_other_mouse_down as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"otherMouseUp:"),
+                imp_other_mouse_up as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
                 sel(c"mouseMoved:"),
                 imp_mouse_moved as *const c_void,
                 c"v@:@".as_ptr(),
@@ -608,6 +705,12 @@ pub fn anyremote_metal_view_class() -> Class {
             class_addMethod(
                 cls,
                 sel(c"rightMouseDragged:"),
+                imp_mouse_moved as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"otherMouseDragged:"),
                 imp_mouse_moved as *const c_void,
                 c"v@:@".as_ptr(),
             );
@@ -742,5 +845,43 @@ mod tests {
         let c2 = anyremote_metal_view_class();
         assert!(!c1.is_null());
         assert_eq!(c1, c2);
+    }
+
+    #[test]
+    fn event_queue_listener_flushes_pending_and_delivers_immediately() {
+        let queue = MacEventQueue::default();
+        queue.push(MacViewEvent::FocusChanged {
+            surface: MacSurfaceId::new(7),
+            focused: true,
+        });
+        assert_eq!(queue.len(), 1);
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = received.clone();
+        queue.set_listener(move |ev| {
+            received_clone.lock().unwrap().push(ev);
+        });
+        assert!(queue.is_empty());
+
+        queue.push(MacViewEvent::PointerMove {
+            surface: MacSurfaceId::new(7),
+            surface_px: [10, 20],
+            surface_size_px: [800, 600],
+        });
+
+        let events = received.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            MacViewEvent::FocusChanged { focused: true, .. }
+        ));
+        assert!(matches!(
+            events[1],
+            MacViewEvent::PointerMove {
+                surface_px: [10, 20],
+                surface_size_px: [800, 600],
+                ..
+            }
+        ));
     }
 }
