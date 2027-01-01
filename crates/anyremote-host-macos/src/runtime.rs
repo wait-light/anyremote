@@ -85,6 +85,7 @@ impl Drop for ActiveClientGuard {
 struct ActiveStream {
     stop: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
+    force_frame: Arc<AtomicBool>,
     force_reconfigure: Arc<AtomicBool>,
     output_override: Arc<Mutex<Option<WindowOutputOverride>>>,
     task: tokio::task::JoinHandle<()>,
@@ -927,7 +928,7 @@ async fn serve_link_session(
                 attachment_keyframes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(att_id, stream.force_keyframe.clone());
+                    .insert(att_id, stream.force_frame.clone());
                 active_streams.insert(att_id, stream);
             }
             Command::Attach { window_id } => {
@@ -1005,7 +1006,7 @@ async fn serve_link_session(
                 attachment_keyframes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(att_id, stream.force_keyframe.clone());
+                    .insert(att_id, stream.force_frame.clone());
                 active_streams.insert(att_id, stream);
             }
             Command::ReadWindowAsset { window_id, kind } => {
@@ -1145,11 +1146,10 @@ async fn serve_link_session(
                     if let Some(&pid) = attachment_pids.get(&attachment) {
                         MacInputInjector::activate_window(pid, Some(win.geometry.capture_origin));
                     }
-                    // Trigger a fresh frame with `mapping_id > barrier.mapping` so
-                    // `ClientCore::input` immediately completes `Handshake::Mapping -> Ready`
-                    // even when the macOS window is completely static.
+                    // Trigger a lightweight P-frame (`mapping_id + 1`) so `ClientCore::input`
+                    // immediately completes `Handshake::Mapping -> Ready` without IDR flicker.
                     if let Some(stream) = active_streams.get(&attachment) {
-                        stream.force_keyframe.store(true, Ordering::Release);
+                        stream.force_frame.store(true, Ordering::Release);
                     }
                     // `ServerEvent::validate()` requires `window.foreground` to match
                     // `ActivationOutcome::Foreground`.
@@ -1540,10 +1540,12 @@ fn spawn_stream_task(
 ) -> ActiveStream {
     let stop = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
+    let force_frame = Arc::new(AtomicBool::new(false));
     let force_reconfigure = Arc::new(AtomicBool::new(false));
     let output_override: Arc<Mutex<Option<WindowOutputOverride>>> = Arc::new(Mutex::new(None));
     let stop_flag = stop.clone();
     let kf_flag = force_keyframe.clone();
+    let frame_flag = force_frame.clone();
     let reconfig_flag = force_reconfigure.clone();
     let override_handle = output_override.clone();
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoFrame>(2);
@@ -1566,8 +1568,9 @@ fn spawn_stream_task(
                     let _ = pipeline.configure_target(&target);
                 }
                 let need_kf = kf_flag.swap(false, Ordering::AcqRel);
+                let need_frame = frame_flag.swap(false, Ordering::AcqRel);
                 let deadline = Instant::now() + Duration::from_millis(250);
-                match pipeline.encode_next_frame(need_kf, deadline) {
+                match pipeline.encode_next_frame_with_options(need_kf, need_frame, deadline) {
                     Ok(Some(packet)) => {
                         consecutive_errors = 0;
                         let frame = VideoFrame {
@@ -1642,6 +1645,7 @@ fn spawn_stream_task(
     ActiveStream {
         stop,
         force_keyframe,
+        force_frame,
         force_reconfigure,
         output_override,
         task,

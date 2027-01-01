@@ -151,6 +151,18 @@ void *anyremote_sck_start(
             SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
             cfg.width = width > 16 ? width : 16;
             cfg.height = height > 16 ? height : 16;
+            if (matchedWindow == nil) {
+                if (@available(macOS 14.0, *)) {
+                    // On exact 1:1 Retina display capture, disable SCK resampling so
+                    // GPU pixels blit straight into the 420v buffer without 1px subpixel shimmer.
+                    const CGFloat expectedW = filter.contentRect.size.width * (CGFloat)filter.pointPixelScale;
+                    const CGFloat expectedH = filter.contentRect.size.height * (CGFloat)filter.pointPixelScale;
+                    if (fabs(expectedW - (CGFloat)cfg.width) <= 1.0 &&
+                        fabs(expectedH - (CGFloat)cfg.height) <= 1.0) {
+                        cfg.scalesToFit = NO;
+                    }
+                }
+            }
             if (matchedWindow != nil) {
                 // `SCStreamConfiguration.sourceRect` on a desktop-independent window
                 // filter is in window-local coordinates rooted at (0, 0), NOT screen-global

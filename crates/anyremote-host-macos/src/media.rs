@@ -408,14 +408,15 @@ mod vt_encoder {
                 .ok_or_else(|| HostError::Native("null VTCompressionSession".into()))?;
 
             // Configure low-latency real-time encoding without B-frame reordering,
-            // bounded target bitrate scaled by resolution/codec, and 3-second max GOP.
+            // generous desktop-text bitrate budget, and long GOP (60s) so static
+            // UI text never suffers periodic 3-second IDR quantization shimmer.
             let pixels = u64::from(width.max(16)) * u64::from(height.max(16));
             let target_bps: i32 = match codec {
-                VideoCodec::Hevc => ((pixels * 5) / 2).clamp(2_000_000, 20_000_000) as i32,
-                VideoCodec::H264 => (pixels * 4).clamp(3_000_000, 28_000_000) as i32,
+                VideoCodec::Hevc => (pixels * 6).clamp(4_000_000, 32_000_000) as i32,
+                VideoCodec::H264 => (pixels * 8).clamp(6_000_000, 45_000_000) as i32,
             };
             let expected_fps: i32 = 60;
-            let max_gop: i32 = 180;
+            let max_gop: i32 = 3600;
             // SAFETY: `session` is a live `VTCompressionSessionRef`; CFNumbers are released after use.
             unsafe {
                 let _ = VTSessionSetProperty(
@@ -686,6 +687,7 @@ pub struct MacHostMediaPipeline {
     resolved_size: [u32; 2],
     resolved_bounds: [i32; 4],
     output_override: Option<WindowOutputOverride>,
+    pending_force_frame: bool,
     generation: u64,
     sequence: u64,
     mapping_id: u64,
@@ -745,6 +747,21 @@ impl MacHostMediaPipeline {
     /// Sets or clears a DPI-matched output pixel size override for window capture.
     pub fn set_window_output_override(&mut self, override_size: Option<WindowOutputOverride>) {
         self.output_override = override_size;
+    }
+
+    /// Encodes the next available frame, allowing callers to request either a
+    /// full IDR keyframe (`force_keyframe`) or a lightweight P-frame barrier
+    /// advance (`force_frame`) without triggering IDR quantization shimmer.
+    pub fn encode_next_frame_with_options(
+        &mut self,
+        force_keyframe: bool,
+        force_frame: bool,
+        deadline: Instant,
+    ) -> Result<Option<EncodedFramePacket>, HostError> {
+        self.pending_force_frame = force_frame;
+        let result = self.encode_next_frame(force_keyframe, deadline);
+        self.pending_force_frame = false;
+        result
     }
 
     /// Returns `true` when live event-driven `ScreenCaptureKit` zero-copy
@@ -966,13 +983,14 @@ impl HostMediaPipeline for MacHostMediaPipeline {
         };
 
         let need_idr = force_keyframe || self.sequence == 0;
+        let need_any_frame = need_idr || self.pending_force_frame;
         #[cfg(target_os = "macos")]
         let (encoded, keyframe, capture_ts_100ns) = {
             let Some(encoder) = self.encoder.as_mut() else {
                 return Err(HostError::SourceClosed);
             };
             if let Some(sck) = self.sck_stream.as_ref().filter(|s| !s.is_stopped()) {
-                let wait_until = if need_idr {
+                let wait_until = if need_any_frame {
                     deadline.min(Instant::now() + std::time::Duration::from_millis(120))
                 } else {
                     deadline
@@ -982,20 +1000,19 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                     // SAFETY: `pb` is a valid retained `CVPixelBufferRef` from `SCStream`.
                     let encoded_opt =
                         unsafe { encoder.encode_pixel_buffer(pb.as_ptr(), need_idr)? };
-                    // Retain the latest live IOSurface frame so future keyframe requests
-                    // (e.g. when the client moves/resizes the mapped window while the macOS
-                    // window is static) re-encode real pixels instead of a blank fallback frame.
+                    // Retain the latest live IOSurface frame so future barrier/keyframe requests
+                    // (e.g. when the client clicks or moves a static window) re-encode real pixels.
                     self.last_sck_frame = Some(pb);
                     let Some((bytes, kf)) = encoded_opt else {
                         return Ok(None);
                     };
                     (bytes, kf, Some(pts))
-                } else if need_idr {
+                } else if need_any_frame {
                     if let Some(last_pb) = self.last_sck_frame.as_ref() {
                         // SAFETY: `last_pb` is a valid retained `CVPixelBufferRef` matching the
                         // current encoder dimensions.
                         let Some((bytes, kf)) =
-                            (unsafe { encoder.encode_pixel_buffer(last_pb.as_ptr(), true)? })
+                            (unsafe { encoder.encode_pixel_buffer(last_pb.as_ptr(), need_idr)? })
                         else {
                             return Ok(None);
                         };
