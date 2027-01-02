@@ -1,0 +1,17 @@
+[package]
+name = "anyremote-audio-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared cross-platform audio DSP, Opus10 CBR codec, ARO2 reorder, silence gate, and WSOLA jitter pacing"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+anyremote-session = { path = "../anyremote-session" }
+opus = "0.4.0"
+
+[lints]
+workspace = true

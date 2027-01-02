@@ -102,7 +102,7 @@ pub(super) fn apply_input_command(
             }
             let screen = to_screen(*point);
             ensure_front_for_click(screen);
-            let _ = injector.move_pointer(screen, false);
+            let _ = injector.move_pointer(screen, None);
             injector.set_cursor_point(screen);
             let btn: Button = (*button).into();
             match buttons.set(btn, true, injector) {
@@ -123,7 +123,10 @@ pub(super) fn apply_input_command(
             if *down {
                 ensure_front_for_click(screen);
             }
-            let _ = injector.move_pointer(screen, !*down && buttons.contains(Button::Left));
+            let drag_btn = (!*down)
+                .then(|| Button::ALL.into_iter().find(|&b| buttons.contains(b)))
+                .flatten();
+            let _ = injector.move_pointer(screen, drag_btn);
             injector.set_cursor_point(screen);
             let btn: Button = (*button).into();
             match buttons.set(btn, *down, injector) {
@@ -132,8 +135,8 @@ pub(super) fn apply_input_command(
             }
         }
         InputCommand::PointerMove { point, .. } | InputCommand::Hover { point, .. } => {
-            let left_drag = buttons.contains(Button::Left);
-            match injector.move_pointer(to_screen(*point), left_drag) {
+            let drag_btn = Button::ALL.into_iter().find(|&b| buttons.contains(b));
+            match injector.move_pointer(to_screen(*point), drag_btn) {
                 Ok(()) => (None, InputOutcome::Accepted),
                 Err(err) => (None, reject_input(err)),
             }
@@ -150,7 +153,8 @@ pub(super) fn apply_input_command(
             horizontal,
             ..
         } => {
-            let _ = injector.move_pointer(to_screen(*point), buttons.contains(Button::Left));
+            let drag_btn = Button::ALL.into_iter().find(|&b| buttons.contains(b));
+            let _ = injector.move_pointer(to_screen(*point), drag_btn);
             match injector.scroll(i32::from(*delta), *horizontal) {
                 Ok(()) => (None, InputOutcome::Accepted),
                 Err(err) => (None, reject_input(err)),

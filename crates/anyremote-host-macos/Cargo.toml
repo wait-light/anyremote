@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+anyremote-audio-pipeline = { path = "../anyremote-audio-pipeline" }
 anyremote-host-core = { path = "../anyremote-host-core" }
 anyremote-input = { path = "../anyremote-input" }
 anyremote-session = { path = "../anyremote-session" }

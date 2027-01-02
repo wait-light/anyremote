@@ -2,47 +2,22 @@
 //! and the live host registry so a concurrent connect cannot use an old address.
 use crate::{
     host::{Host, authorize},
-    profiles::{Profile, ProfileDraft, ProfileStore, RemoteAppearance},
+    profiles::{
+        InspectedCredential, PairProfileDraft, Profile, ProfileDraft, ProfileStore,
+        apply_bundle_defaults, choose_paired_profile_name, format_pairing_error,
+        inspect_credential_file, parse_pairing_target, resolve_remote_display_id,
+        resolve_remote_window_id,
+    },
     remote::RemoteConfig,
 };
-use anyremote_session::{ImportedCredential, pair_online, parse_pairing_uri};
-use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf, sync::Mutex};
+use anyremote_session::pair_online;
+use std::{path::PathBuf, sync::Mutex};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use uuid::Uuid;
 
 pub(crate) struct Profiles {
     store: ProfileStore,
     changes: Mutex<()>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PairProfileDraft {
-    #[serde(default)]
-    pub name: String,
-    pub pairing_input: String,
-    #[serde(default)]
-    pub pairing_code: String,
-    #[serde(default = "default_auto_connect")]
-    pub auto_connect: bool,
-    #[serde(default = "default_auto_connect")]
-    pub allow_microphone: bool,
-    #[serde(default)]
-    pub appearance: Option<RemoteAppearance>,
-}
-
-fn default_auto_connect() -> bool {
-    true
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InspectedCredential {
-    pub path: PathBuf,
-    pub is_bundle: bool,
-    pub suggested_name: Option<String>,
-    pub suggested_address: Option<String>,
 }
 
 fn config(profile: &Profile) -> RemoteConfig {
@@ -192,17 +167,9 @@ pub(crate) async fn save_remote_profile(
 ) -> Result<Profile, String> {
     authorize(&view, None)?;
     let _change = profiles.changing()?;
-    if let Ok(ImportedCredential::Bundle(bundle)) = ImportedCredential::load(&draft.identity_path) {
-        if draft.name.trim().is_empty() {
-            draft.name = bundle.name;
-        }
-        if draft.address.trim().is_empty()
-            && let Some(first_addr) = bundle.addresses.first()
-        {
-            draft.address = first_addr.clone();
-        }
-        draft.identity_path = profiles.store_managed_identity(&bundle.identity)?;
-    }
+    apply_bundle_defaults(&mut draft, |identity| {
+        profiles.store_managed_identity(identity)
+    })?;
     let profile = profiles.store.save(id.as_deref(), draft, |profile| {
         host.check_remote_update(&config(profile))
     })?;
@@ -218,69 +185,30 @@ pub(crate) async fn pair_remote_profile(
     draft: PairProfileDraft,
 ) -> Result<Profile, String> {
     authorize(&view, None)?;
-    let input = draft.pairing_input.trim();
-    let (address, expected_fp, code, uri_name) = if input
-        .to_ascii_lowercase()
-        .starts_with("anyremote://pair?")
-    {
-        let parsed = parse_pairing_uri(input).map_err(|e| e.to_string())?;
-        (
-            parsed.address,
-            parsed.server_fingerprint,
-            parsed.code,
-            parsed.name,
-        )
-    } else {
-        let address: SocketAddr = input
-            .parse()
-            .ok()
-            .filter(|addr: &SocketAddr| addr.port() != 0)
-            .ok_or("请输入有效的连接地址（例如 192.168.1.10:24946）或粘贴 anyremote://pair?... 配对链接。")?;
-        let code = if !draft.pairing_code.trim().is_empty() {
-            draft.pairing_code.trim().to_owned()
-        } else {
-            return Err("请输入被控端显示的 12 位一次性配对码。".into());
-        };
-        (address, None, code, None)
-    };
+    let target = parse_pairing_target(&draft)?;
 
     let paired = pair_online(
-        address,
-        &code,
-        expected_fp.as_deref(),
+        target.address,
+        &target.code,
+        target.expected_fingerprint.as_deref(),
         &local_client_device_name(),
     )
     .await
-    .map_err(|error| {
-        let detail = format!("{error:#}");
-        let lower = detail.to_ascii_lowercase();
-        if lower.contains("protocol version mismatch")
-            || lower.contains("no application protocol")
-            || lower.contains("peer doesn't support any known protocol")
-            || lower.contains("error 120")
-        {
-            "与宿主机配对协议版本不兼容，请将客户端与宿主机升级到一致版本后重试。".to_owned()
-        } else {
-            detail
-        }
-    })?;
+    .map_err(format_pairing_error)?;
 
     let _change = profiles.changing()?;
     let identity_path = profiles.store_managed_identity(&paired.identity)?;
-    let chosen_name = if !draft.name.trim().is_empty() {
-        draft.name.trim().to_owned()
-    } else if let Some(name) = uri_name.filter(|s| !s.trim().is_empty()) {
-        name
-    } else if !paired.server_name.trim().is_empty() {
-        paired.server_name
-    } else {
-        address.to_string()
-    };
+    let chosen_name = choose_paired_profile_name(
+        &draft.name,
+        target.uri_name,
+        paired.server_name,
+        target.address,
+    );
     let profile = profiles.store.save(
         None,
         ProfileDraft {
             name: chosen_name,
-            address: address.to_string(),
+            address: target.address.to_string(),
             identity_path,
             auto_connect: draft.auto_connect,
             allow_microphone: draft.allow_microphone,
@@ -298,21 +226,7 @@ pub(crate) async fn inspect_remote_identity(
     path: PathBuf,
 ) -> Result<InspectedCredential, String> {
     authorize(&view, None)?;
-    match ImportedCredential::load(&path) {
-        Ok(ImportedCredential::Bundle(bundle)) => Ok(InspectedCredential {
-            path,
-            is_bundle: true,
-            suggested_name: Some(bundle.name),
-            suggested_address: bundle.addresses.into_iter().next(),
-        }),
-        Ok(ImportedCredential::Identity(_)) => Ok(InspectedCredential {
-            path,
-            is_bundle: false,
-            suggested_name: None,
-            suggested_address: None,
-        }),
-        Err(error) => Err(format!("无法读取该文件：{error}")),
-    }
+    inspect_credential_file(path)
 }
 
 #[tauri::command]
@@ -370,33 +284,12 @@ pub(crate) async fn switch_remote_view_mode(
     let snapshot = host.snapshot()?;
     match mode.as_str() {
         "desktop" => {
-            let display_id = if let Some(raw) = target_id {
-                format!("{id}:disp:{raw}")
-            } else {
-                snapshot
-                    .displays
-                    .iter()
-                    .filter(|d| d.backend_id == id)
-                    .find(|d| d.primary)
-                    .or_else(|| snapshot.displays.iter().find(|d| d.backend_id == id))
-                    .map(|d| d.id.clone())
-                    .ok_or_else(|| "当前远端没有可用的显示器。".to_owned())?
-            };
+            let display_id = resolve_remote_display_id(&snapshot, &id, target_id)?;
             crate::host::select_remote_display(view, host, display_id, true).await?;
             Ok(())
         }
         "window" => {
-            let window_id = if let Some(raw) = target_id {
-                format!("{id}:win:{raw}")
-            } else {
-                let prefix = format!("{id}:");
-                snapshot
-                    .windows
-                    .iter()
-                    .find(|w| w.id.starts_with(&prefix))
-                    .map(|w| w.id.clone())
-                    .ok_or_else(|| "当前远端没有可见窗口。".to_owned())?
-            };
+            let window_id = resolve_remote_window_id(&snapshot, &id, target_id)?;
             let app = view.app_handle().clone();
             crate::host::open_mapped_window(app, view, host, window_id).await?;
             Ok(())

@@ -23,6 +23,7 @@ pub(super) struct ActiveStream {
     pub(super) force_keyframe: Arc<AtomicBool>,
     pub(super) force_frame: Arc<AtomicBool>,
     pub(super) force_reconfigure: Arc<AtomicBool>,
+    pub(super) codec_override: Arc<Mutex<Option<anyremote_session::media::VideoCodec>>>,
     pub(super) output_override: Arc<Mutex<Option<WindowOutputOverride>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -117,16 +118,20 @@ pub(super) fn spawn_stream_task(
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let force_frame = Arc::new(AtomicBool::new(false));
     let force_reconfigure = Arc::new(AtomicBool::new(false));
+    let codec_override: Arc<Mutex<Option<anyremote_session::media::VideoCodec>>> =
+        Arc::new(Mutex::new(None));
     let output_override: Arc<Mutex<Option<WindowOutputOverride>>> = Arc::new(Mutex::new(None));
     let stop_flag = stop.clone();
     let kf_flag = force_keyframe.clone();
     let frame_flag = force_frame.clone();
     let reconfig_flag = force_reconfigure.clone();
+    let codec_handle = codec_override.clone();
     let override_handle = output_override.clone();
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoFrame>(2);
 
     // Run blocking ScreenCaptureKit Condvar waits + VideoToolbox hardware encoding
     // on a dedicated OS thread so QUIC async I/O is never stalled.
+    let mut target = target;
     let _encoder_thread = std::thread::Builder::new()
         .name(format!("anyremote-macos-enc-{attachment_id}"))
         .spawn(move || {
@@ -138,6 +143,16 @@ pub(super) fn spawn_stream_task(
             let mut consecutive_errors = 0u32;
             while !stop_flag.load(Ordering::Acquire) {
                 if reconfig_flag.swap(false, Ordering::AcqRel) {
+                    if let Some(new_codec) =
+                        codec_handle.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        match &mut target {
+                            CaptureTargetDescriptor::Display { codec, .. }
+                            | CaptureTargetDescriptor::WindowFamily { codec, .. } => {
+                                *codec = new_codec;
+                            }
+                        }
+                    }
                     let next_ov = *override_handle.lock().unwrap_or_else(|e| e.into_inner());
                     pipeline.set_window_output_override(next_ov);
                     let _ = pipeline.configure_target(&target);
@@ -186,14 +201,28 @@ pub(super) fn spawn_stream_task(
                     .await
         {
             let (mut writer, mut acks) = stream.split();
+            let max_in_flight = anyremote_session::media::MAX_ACTIVE_VIDEO_IN_FLIGHT as usize;
+            let credits = Arc::new(tokio::sync::Semaphore::new(max_in_flight));
+            let ack_credits = credits.clone();
             let ack_task = tokio::spawn(async move {
-                while matches!(acks.recv_ack().await, Ok(Some(_))) {}
+                while matches!(acks.recv_ack().await, Ok(Some(_))) {
+                    if ack_credits.available_permits() < max_in_flight {
+                        ack_credits.add_permits(1);
+                    }
+                }
                 acks.finish();
             });
             while !send_stop.load(Ordering::Acquire) {
                 let Some(frame) = frame_rx.recv().await else {
                     break;
                 };
+                // Enforce bounded ARV2 in-flight window so congested links never
+                // build hundreds of milliseconds of QUIC send-buffer latency.
+                let permit =
+                    tokio::time::timeout(Duration::from_millis(500), credits.acquire()).await;
+                if let Ok(Ok(p)) = permit {
+                    p.forget();
+                }
                 let deadline = Instant::now() + Duration::from_secs(2);
                 if writer.write_frame(frame, deadline).await.is_err() {
                     send_stop.store(true, Ordering::Release);
@@ -222,6 +251,7 @@ pub(super) fn spawn_stream_task(
         force_keyframe,
         force_frame,
         force_reconfigure,
+        codec_override,
         output_override,
         task,
     }

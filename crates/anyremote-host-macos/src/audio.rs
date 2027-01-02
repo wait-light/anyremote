@@ -1,11 +1,11 @@
 //! macOS `AudioCaptureBackend` powered by `ScreenCaptureKit` (`SCStreamOutputTypeAudio`,
 //! 48 kHz stereo PCM16) and a 10 ms Opus encoder producing `anyremote-session` audio packets.
 
+use anyremote_audio_pipeline::{AudioReorder, AudioStreamDecoder, Opus10Packetizer};
 use anyremote_host_core::{AudioCaptureBackend, HostError, HostPcmSink};
 use anyremote_session::audio::{
-    AudioPacket, AudioProfile, OPUS_BYTES, OPUS_FRAMES, PcmFrame, PcmHeader,
+    AudioPacket, AudioProfile, OPUS_FRAMES, SESSION_MICROPHONE_ATTACHMENT,
 };
-use std::collections::VecDeque;
 
 #[cfg(target_os = "macos")]
 mod sck_audio {
@@ -191,40 +191,18 @@ impl AudioCaptureBackend for MacAudioCaptureBackend {
     }
 }
 
-/// Packetizer + 10 ms Opus / PCM16 encoder turning arbitrary 48 kHz stereo PCM16
-/// callback chunks into validated `anyremote-session::audio::AudioPacket`s.
+/// Packetizer + 10 ms Opus10 CBR / PCM16 encoder turning arbitrary 48 kHz stereo
+/// PCM16 callback chunks into strictly validated `anyremote-session::audio::AudioPacket`s
+/// with silence suppression (`SilenceGate`) via `anyremote-audio-pipeline`.
 pub struct MacAudioPacketizer {
-    attachment: u64,
-    generation: u64,
-    profile: AudioProfile,
-    sequence: u64,
-    device_position: u64,
-    pending: VecDeque<i16>,
-    opus: Option<opus::Encoder>,
+    inner: Opus10Packetizer,
 }
 
 impl MacAudioPacketizer {
     pub fn new(attachment: u64, generation: u64, profile: AudioProfile) -> Result<Self, HostError> {
-        let opus = match profile {
-            AudioProfile::Opus10 => {
-                let mut enc =
-                    opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio)
-                        .map_err(|e| HostError::Native(format!("opus encoder init: {e}").into()))?;
-                enc.set_bitrate(opus::Bitrate::Bits(192_000))
-                    .map_err(|e| HostError::Native(format!("opus bitrate: {e}").into()))?;
-                Some(enc)
-            }
-            AudioProfile::Pcm => None,
-        };
-        Ok(Self {
-            attachment,
-            generation,
-            profile,
-            sequence: 0,
-            device_position: 0,
-            pending: VecDeque::with_capacity(OPUS_FRAMES as usize * 4),
-            opus,
-        })
+        let inner = Opus10Packetizer::new(attachment, generation, profile)
+            .map_err(|e| HostError::Native(format!("audio packetizer init: {e:#}").into()))?;
+        Ok(Self { inner })
     }
 
     /// Pushes interleaved 48 kHz stereo PCM16 samples and emits zero or more
@@ -233,64 +211,11 @@ impl MacAudioPacketizer {
         &mut self,
         interleaved_s16: &[i16],
         qpc_100ns: u64,
-        _silent: bool,
+        silent: bool,
     ) -> Result<Vec<AudioPacket>, HostError> {
-        self.pending.extend(interleaved_s16.iter().copied());
-        let chunk_samples = OPUS_FRAMES as usize * 2;
-        let mut out = Vec::new();
-        let mut frame_buf = [0i16; OPUS_FRAMES as usize * 2];
-
-        while self.pending.len() >= chunk_samples {
-            let mut all_zero = true;
-            for dst in &mut frame_buf {
-                let s = self.pending.pop_front().unwrap_or(0);
-                if s != 0 {
-                    all_zero = false;
-                }
-                *dst = s;
-            }
-            self.sequence += 1;
-            let header = PcmHeader {
-                attachment: self.attachment,
-                generation: self.generation,
-                sequence: self.sequence,
-                frames: OPUS_FRAMES,
-                device_position: self.device_position,
-                qpc_100ns,
-                timestamp_valid: qpc_100ns > 0,
-                discontinuity: self.sequence == 1,
-                silent: all_zero,
-            };
-            self.device_position = self.device_position.saturating_add(u64::from(OPUS_FRAMES));
-
-            match self.profile {
-                AudioProfile::Opus10 => {
-                    let Some(enc) = self.opus.as_mut() else {
-                        return Err(HostError::Native("missing opus encoder".into()));
-                    };
-                    let mut encoded = vec![0u8; OPUS_BYTES * 2];
-                    let n = enc
-                        .encode(&frame_buf, &mut encoded)
-                        .map_err(|e| HostError::Native(format!("opus encode: {e}").into()))?;
-                    encoded.truncate(n);
-                    out.push(AudioPacket::Opus {
-                        header,
-                        payload: encoded,
-                    });
-                }
-                AudioProfile::Pcm => {
-                    let mut pcm_bytes = Vec::with_capacity(chunk_samples * 2);
-                    for s in frame_buf {
-                        pcm_bytes.extend_from_slice(&s.to_le_bytes());
-                    }
-                    out.push(AudioPacket::Pcm(PcmFrame {
-                        header,
-                        pcm: pcm_bytes,
-                    }));
-                }
-            }
-        }
-        Ok(out)
+        self.inner
+            .push_pcm_48k_stereo(interleaved_s16, qpc_100ns, silent)
+            .map_err(|e| HostError::Native(format!("audio packetize: {e:#}").into()))
     }
 }
 
@@ -327,7 +252,11 @@ mod tests {
                     assert_eq!(header.sequence, (idx + 1) as u64);
                     assert_eq!(header.frames, OPUS_FRAMES);
                     assert!(!header.silent);
-                    assert!(!payload.is_empty());
+                    assert_eq!(
+                        payload.len(),
+                        anyremote_session::audio::OPUS_BYTES,
+                        "macOS host Opus10 payload must be strict 240B CBR"
+                    );
                 }
                 AudioPacket::Pcm(_) => panic!("expected Opus packet"),
             }
@@ -361,6 +290,68 @@ mod tests {
         assert!(!is_virtual_audio_device_name("MacBook Pro Speakers"));
         let _ = detect_virtual_mic_device();
     }
+
+    #[test]
+    fn virtual_mic_pipeline_rejects_stale_generation_before_reorder_and_deduplicates_aro2() {
+        let mut stale_enc =
+            Opus10Packetizer::new(SESSION_MICROPHONE_ATTACHMENT, 1, AudioProfile::Opus10).unwrap();
+        let mut fresh_enc =
+            Opus10Packetizer::new(SESSION_MICROPHONE_ATTACHMENT, 2, AudioProfile::Opus10).unwrap();
+        let tone: Vec<i16> = (0..OPUS_FRAMES as usize)
+            .flat_map(|i| {
+                let s =
+                    ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
+                [s, s]
+            })
+            .collect();
+
+        // Advance stale generation 1 to a high sequence number (50).
+        let mut stale_pkt = None;
+        for step in 1..=50u64 {
+            let pkts = stale_enc
+                .push_pcm_48k_stereo(&tone, step * 100_000, false)
+                .unwrap();
+            stale_pkt = pkts.into_iter().last();
+        }
+        let stale_pkt = stale_pkt.expect("stale gen 1 packet");
+        assert_eq!(stale_pkt.header().generation, 1);
+        assert_eq!(stale_pkt.header().sequence, 50);
+
+        let mut pipeline = VirtualMicPipeline::new(2, AudioProfile::Opus10).unwrap();
+        // Late stale gen=1 seq=50 must NOT poison gen=2's reorder window.
+        assert!(pipeline.push_packet(&stale_pkt).unwrap().is_empty());
+
+        let gen2_p1 = fresh_enc
+            .push_pcm_48k_stereo(&tone, 100_000, false)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let gen2_p2 = fresh_enc
+            .push_pcm_48k_stereo(&tone, 200_000, false)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let gen2_p3 = fresh_enc
+            .push_pcm_48k_stereo(&tone, 300_000, false)
+            .unwrap()
+            .pop()
+            .unwrap();
+        // First gen=2 packet succeeds despite earlier stale gen=1 seq=50.
+        assert_eq!(pipeline.push_packet(&gen2_p1).unwrap().len(), 1);
+        // Deliver out-of-order + duplicate ARO2 copy: seq=3, then seq=2, then duplicates.
+        assert!(pipeline.push_packet(&gen2_p3).unwrap().is_empty());
+        let decoded = pipeline.push_packet(&gen2_p2).unwrap();
+        assert_eq!(decoded.len(), 2, "seq=2 unlocks both seq=2 and seq=3");
+        assert!(
+            pipeline.push_packet(&gen2_p2).unwrap().is_empty(),
+            "duplicate ARO2 seq=2 packet must be dropped"
+        );
+        assert!(
+            pipeline.push_packet(&gen2_p3).unwrap().is_empty(),
+            "duplicate ARO2 seq=3 packet must be dropped"
+        );
+        assert_eq!(pipeline.decoder.sequence(), 3);
+    }
 }
 
 /// Returns `true` if a CoreAudio device name looks like a virtual audio loopback driver.
@@ -387,10 +378,56 @@ pub fn detect_virtual_mic_device() -> Option<(String, String)> {
     }
 }
 
+/// Pure reorder + Opus/PCM decode pipeline used by [`MacVirtualMicSink`].
+/// Separated from CoreAudio device I/O so generation-gating and `ARO2`
+/// deduplication are deterministically unit-testable without BlackHole installed.
+struct VirtualMicPipeline {
+    reorder: AudioReorder,
+    decoder: AudioStreamDecoder,
+}
+
+impl VirtualMicPipeline {
+    fn new(generation: u64, profile: AudioProfile) -> Result<Self, HostError> {
+        let decoder =
+            AudioStreamDecoder::new(SESSION_MICROPHONE_ATTACHMENT, generation.max(1), profile)
+                .map_err(|e| {
+                    HostError::Native(format!("virtual mic decoder init: {e:#}").into())
+                })?;
+        let reorder = AudioReorder::for_profile(profile);
+        Ok(Self { reorder, decoder })
+    }
+
+    fn push_packet(&mut self, packet: &AudioPacket) -> Result<Vec<Vec<i16>>, HostError> {
+        let header = packet.header();
+        // Reject mismatched attachment/generation BEFORE `AudioReorder::push` so a
+        // late high-sequence packet from a retired generation cannot advance
+        // `next_expected` and silently drop the new generation's packets.
+        if (header.attachment, header.generation)
+            != (self.decoder.attachment(), self.decoder.generation())
+        {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for pkt in self.reorder.push(packet.clone()) {
+            match self.decoder.decode(pkt) {
+                Ok(Some(pcm)) => out.push(pcm),
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(HostError::Native(
+                        format!("virtual mic decode: {err:#}").into(),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Renders remote client microphone uplink audio (`Opus` or `Pcm`) into an
-/// installed macOS virtual audio device so macOS apps can select it as a mic.
+/// installed macOS virtual audio device so macOS apps can select it as a mic,
+/// with `ARO2` deduplication/reordering and Opus PLC decoding.
 pub struct MacVirtualMicSink {
-    opus_dec: opus::Decoder,
+    pipeline: VirtualMicPipeline,
     #[cfg(target_os = "macos")]
     queue: virtual_mic::VirtualMicAudioQueue,
     device_name: String,
@@ -398,18 +435,23 @@ pub struct MacVirtualMicSink {
 
 impl MacVirtualMicSink {
     /// Opens a virtual microphone audio sink bound to the first detected virtual
-    /// audio loopback device (e.g. `BlackHole 2ch`).
+    /// audio loopback device (e.g. `BlackHole 2ch`) using default `Opus10` / gen 1.
     pub fn open_detected() -> Result<Self, HostError> {
+        Self::open_detected_for(1, AudioProfile::Opus10)
+    }
+
+    /// Opens a virtual microphone audio sink scoped to a specific negotiated
+    /// `(generation, profile)`.
+    pub fn open_detected_for(generation: u64, profile: AudioProfile) -> Result<Self, HostError> {
         let (device_name, device_uid) = detect_virtual_mic_device()
             .ok_or(HostError::Unsupported("macos_virtual_microphone_driver"))?;
-        let opus_dec = opus::Decoder::new(48_000, opus::Channels::Stereo)
-            .map_err(|e| HostError::Native(format!("opus decoder init: {e}").into()))?;
+        let pipeline = VirtualMicPipeline::new(generation, profile)?;
         #[cfg(target_os = "macos")]
         let queue = virtual_mic::VirtualMicAudioQueue::open(&device_uid)?;
         #[cfg(not(target_os = "macos"))]
         let _ = device_uid;
         Ok(Self {
-            opus_dec,
+            pipeline,
             #[cfg(target_os = "macos")]
             queue,
             device_name,
@@ -420,27 +462,14 @@ impl MacVirtualMicSink {
         &self.device_name
     }
 
-    /// Decodes an incoming client microphone `AudioPacket` and pushes PCM16 to
+    /// Deduplicates, reorders, and decodes an incoming client microphone
+    /// `AudioPacket` (including `ARO2` redundant bursts) and pushes PCM16 to
     /// the virtual audio device.
     pub fn push_packet(&mut self, packet: &AudioPacket) -> Result<(), HostError> {
-        match packet {
-            AudioPacket::Pcm(frame) => {
-                let mut pcm = Vec::with_capacity(frame.pcm.len() / 2);
-                for chunk in frame.pcm.chunks_exact(2) {
-                    pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-                }
-                self.write_pcm(&pcm)
-            }
-            AudioPacket::Opus { payload, .. } => {
-                let mut pcm = vec![0i16; OPUS_FRAMES as usize * 2];
-                let decoded_frames = self
-                    .opus_dec
-                    .decode(payload, &mut pcm, false)
-                    .map_err(|e| HostError::Native(format!("opus decode mic: {e}").into()))?;
-                pcm.truncate(decoded_frames * 2);
-                self.write_pcm(&pcm)
-            }
+        for pcm in self.pipeline.push_packet(packet)? {
+            self.write_pcm(&pcm)?;
         }
+        Ok(())
     }
 
     fn write_pcm(&mut self, pcm: &[i16]) -> Result<(), HostError> {

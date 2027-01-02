@@ -1,54 +1,47 @@
 //! Adaptive jitter buffer, pitch-preserving WSOLA time-scale regulation, and
-//! zero-click underrun recovery for 48 kHz stereo S16LE CoreAudio playback.
-//!
-//! Keeps CoreAudio's `AudioQueue` hardware cushion modest (~30 ms in flight)
-//! while dynamically managing total end-to-end playback cushion
-//! (`audio_queue_padding + queue_frames`) between 85 ms (normal LAN/Wi-Fi,
-//! lip-sync friendly) and 185 ms (congested Wi-Fi bursts). Inside the wide
-//! hysteresis deadband PCM passes through bit-exact untouched; when cushion
-//! must expand or compress due to clock skew or network bursts, pitch-preserving
-//! Waveform Similarity Overlap-Add (WSOLA) splices at the stereo pitch period
-//! so musical pitch stays locked at exact `0 cents` with zero audible clicks.
+//! zero-click underrun recovery for 48 kHz stereo S16LE playback.
 
+use crate::silence::SILENCE_PEAK_THRESHOLD;
+use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
 
-pub(super) const FRAMES_PER_MS: u32 = 48;
+/// Bytes per 48 kHz stereo signed 16-bit PCM frame (`2 channels * 2 bytes`).
+pub const FRAME_BYTES: usize = 4;
+
+/// Stereo frames per millisecond at 48 kHz.
+pub const FRAMES_PER_MS: u32 = 48;
+
 /// 320 ms of stereo PCM gives the adaptive jitter buffer (85–185 ms target)
 /// ample headroom for Wi-Fi/Tailscale arrival bursts without hard-dropping audio.
-pub(super) const CAPACITY_FRAMES: usize = 48 * 320;
-/// Default steady-state total cushion (AudioQueue in-flight + queue). 85 ms
-/// stays well within lip-sync tolerance while absorbing routine Wi-Fi contention
+pub const CAPACITY_FRAMES: usize = 48 * 320;
+
+/// Default steady-state total cushion (hardware padding + queue). 85 ms stays
+/// well within lip-sync tolerance while absorbing routine Wi-Fi contention
 /// spikes without a first-spike underrun.
-pub(super) const MIN_TARGET_MS: u32 = 85;
+pub const MIN_TARGET_MS: u32 = 85;
+
 /// Adaptive ceiling under heavy Wi-Fi / Tailscale jitter bursts.
-pub(super) const MAX_TARGET_MS: u32 = 185;
+pub const MAX_TARGET_MS: u32 = 185;
+
 const TARGET_STEP_UP_MS: u32 = 30;
 const TARGET_STEP_DOWN_MS: u32 = 10;
-/// 30 seconds of clean rendered audio before stepping target back down.
 const DECAY_CLEAN_FRAMES: u64 = 48_000 * 30;
-/// 3 seconds cooldown between proactive low-water target bumps.
 const PROACTIVE_BUMP_COOLDOWN_FRAMES: u64 = 48_000 * 3;
-/// Low-water mark that triggers a proactive cushion increase before underrun.
 const LOW_WATER_MS: u32 = 30;
 
-/// Hysteresis band around `target_ms`: steady-state Wi-Fi arrival jitter stays
-/// bit-exact (`1.0x`) without triggering any time-scale modification.
 const EXPAND_BELOW_MS: u32 = 18;
 const COMPRESS_ABOVE_MS: u32 = 50;
 const COMPRESS_EXIT_ABOVE_MS: u32 = 15;
 const URGENT_COMPRESS_ABOVE_MS: u32 = 110;
 
-/// WSOLA pitch-period search and Hann crossfade parameters at 48 kHz.
-/// `OVERLAP_FRAMES = 216` (4.5 ms) and `MIN_LAG..=MAX_LAG = 216..=672`
-/// (4.5..14.0 ms, 71..222 Hz fundamental and integer harmonics of higher notes).
 const OVERLAP_FRAMES: usize = 216;
 const MIN_LAG_FRAMES: usize = OVERLAP_FRAMES;
 const MAX_LAG_FRAMES: usize = 672;
 const HISTORY_CAPACITY_FRAMES: usize = MAX_LAG_FRAMES + OVERLAP_FRAMES;
-const SILENCE_SPLICE_FRAMES: usize = 384; // 8 ms
+const SILENCE_SPLICE_FRAMES: usize = 384;
 const COARSE_STEP: usize = 4;
 const SPLICE_COOLDOWN_FRAMES: usize = FRAMES_PER_MS as usize * 25;
 const URGENT_SPLICE_COOLDOWN_FRAMES: usize = FRAMES_PER_MS as usize * 10;
@@ -57,25 +50,16 @@ const MAX_TRANSIENT_DEFERS: u8 = 3;
 const QUIET_SPLICE_PEAK: u16 = 24;
 
 /// 2 ms linear ramp on underrun fade-out / resume fade-in to eliminate clicks.
-pub(super) const FADE_FRAMES: u32 = FRAMES_PER_MS * 2;
-/// Matches host `SilenceGate::SILENCE_PEAK_THRESHOLD` (~-78 dBFS).
-const SILENCE_PEAK_THRESHOLD: u16 = 4;
-/// 100 ms of trailing silence distinguishes legitimate pause/stop from underrun.
+pub const FADE_FRAMES: u32 = FRAMES_PER_MS * 2;
 const SILENT_TAIL_FRAMES: u32 = FRAMES_PER_MS * 100;
-/// Initial pre-roll on cold start from idle/silence (40 ms, matching `ARO2`
-/// `N-3` burst-recovery window) so playback begins promptly while WSOLA expands
-/// cushion to `MIN_TARGET_MS` seamlessly during steady audio.
 const INITIAL_PREBUFFER_MS: u32 = 40;
-/// Fast resume cushion after an unavoidable extreme spike underrun.
 const REBUFFER_RESUME_MS: u32 = 35;
-/// Flush a short UI burst (e.g. a 20 ms notification sound) once no new audio
-/// has entered the prebuffer for 30 ms.
 const COLD_START_QUIET_FLUSH_MS: u64 = 30;
 const COLD_START_MAX_WAIT_MS: u64 = 80;
 
 /// Stereo-frame aligned bounded ring buffer (`[left, right]` pairs at 48 kHz).
 /// Enforces stereo frame alignment so overflow drops can never swap L/R channels.
-pub(super) struct PcmQueue {
+pub struct PcmQueue {
     frames: VecDeque<[i16; 2]>,
 }
 
@@ -90,7 +74,7 @@ impl Default for PcmQueue {
 impl PcmQueue {
     /// Pushes interleaved stereo S16LE samples. Trailing odd sample (if any) is
     /// ignored to preserve strict stereo L/R alignment.
-    pub(super) fn push_interleaved(&mut self, interleaved_s16: &[i16]) {
+    pub fn push_interleaved(&mut self, interleaved_s16: &[i16]) {
         let pair_count = interleaved_s16.len() / 2;
         if pair_count == 0 {
             return;
@@ -112,19 +96,23 @@ impl PcmQueue {
         }
     }
 
-    pub(super) fn frames(&self) -> usize {
+    /// Number of queued stereo frames.
+    pub fn frames(&self) -> usize {
         self.frames.len()
     }
 
-    pub(super) fn peek_frame(&self, index: usize) -> Option<[i16; 2]> {
+    /// Returns the stereo frame at `index` without removing it.
+    pub fn peek_frame(&self, index: usize) -> Option<[i16; 2]> {
         self.frames.get(index).copied()
     }
 
-    pub(super) fn pop_frame(&mut self) -> Option<[i16; 2]> {
+    /// Pops the oldest stereo frame.
+    pub fn pop_frame(&mut self) -> Option<[i16; 2]> {
         self.frames.pop_front()
     }
 
-    pub(super) fn peek_frames_into(&self, count: usize, dst: &mut Vec<[i16; 2]>) -> usize {
+    /// Copies up to `count` leading stereo frames into `dst`.
+    pub fn peek_frames_into(&self, count: usize, dst: &mut Vec<[i16; 2]>) -> usize {
         let available = self.frames.len().min(count);
         dst.reserve(available);
         for i in 0..available {
@@ -135,13 +123,15 @@ impl PcmQueue {
         available
     }
 
-    pub(super) fn discard_frames(&mut self, count: usize) -> usize {
+    /// Discards up to `count` oldest stereo frames.
+    pub fn discard_frames(&mut self, count: usize) -> usize {
         let drop_frames = self.frames.len().min(count);
         self.frames.drain(..drop_frames);
         drop_frames
     }
 
-    pub(super) fn pop_into_slice(&mut self, dst: &mut [[i16; 2]]) -> usize {
+    /// Pops up to `dst.len()` stereo frames directly into `dst`.
+    pub fn pop_into_slice(&mut self, dst: &mut [[i16; 2]]) -> usize {
         let count = dst.len().min(self.frames.len());
         let (head, tail) = self.frames.as_slices();
         let n = head.len().min(count);
@@ -153,7 +143,53 @@ impl PcmQueue {
         count
     }
 
-    pub(super) fn clear(&mut self) {
+    /// Pushes little-endian interleaved 48 kHz stereo PCM16 bytes, rejecting
+    /// empty or non-frame-aligned buffers.
+    pub fn push_le_bytes(&mut self, pcm: &[u8]) -> Result<()> {
+        ensure!(
+            !pcm.is_empty() && pcm.len().is_multiple_of(FRAME_BYTES),
+            "invalid stereo PCM packet"
+        );
+        let max_bytes = CAPACITY_FRAMES * FRAME_BYTES;
+        let pcm = &pcm[pcm.len().saturating_sub(max_bytes)..];
+        let incoming = pcm.len() / FRAME_BYTES;
+        let overflow = self
+            .frames
+            .len()
+            .saturating_add(incoming)
+            .saturating_sub(CAPACITY_FRAMES);
+        if overflow > 0 {
+            let drop_count = overflow.min(self.frames.len());
+            self.frames.drain(..drop_count);
+        }
+        for chunk in pcm.chunks_exact(FRAME_BYTES) {
+            self.frames.push_back([
+                i16::from_le_bytes([chunk[0], chunk[1]]),
+                i16::from_le_bytes([chunk[2], chunk[3]]),
+            ]);
+        }
+        Ok(())
+    }
+
+    /// Pops `dst.len() / FRAME_BYTES` stereo frames directly into `dst` as
+    /// little-endian PCM16 bytes.
+    pub fn pop_into_le_bytes(&mut self, dst: &mut [u8]) {
+        debug_assert!(
+            dst.len().is_multiple_of(FRAME_BYTES) && dst.len() / FRAME_BYTES <= self.frames.len()
+        );
+        for chunk in dst.chunks_exact_mut(FRAME_BYTES) {
+            let [l, r] = self.frames.pop_front().unwrap_or([0, 0]);
+            let lb = l.to_le_bytes();
+            let rb = r.to_le_bytes();
+            chunk[0] = lb[0];
+            chunk[1] = lb[1];
+            chunk[2] = rb[0];
+            chunk[3] = rb[1];
+        }
+    }
+
+    /// Empties all queued stereo frames.
+    pub fn clear(&mut self) {
         self.frames.clear();
     }
 }
@@ -165,7 +201,8 @@ enum RegulationMode {
     Compress,
 }
 
-pub(super) struct AdaptivePacer {
+/// Pitch-preserving WSOLA adaptive jitter buffer pacer for 48 kHz stereo PCM.
+pub struct AdaptivePacer {
     target_ms: u32,
     mode: RegulationMode,
     rebuffering: bool,
@@ -218,9 +255,9 @@ impl Default for AdaptivePacer {
 }
 
 impl AdaptivePacer {
-    /// Observe an incoming packet arrival timestamp so sudden Wi-Fi/Tailscale
+    /// Observes an incoming packet arrival timestamp so sudden Wi-Fi/Tailscale
     /// burst pauses proactively widen `target_ms` before underrun.
-    pub(super) fn observe_arrival(&mut self, now: Instant) {
+    pub fn observe_arrival(&mut self, now: Instant) {
         if let Some(prev) = self.last_arrival {
             let gap_ms = now.saturating_duration_since(prev).as_millis() as u32;
             self.observe_gap_ms(gap_ms);
@@ -228,7 +265,8 @@ impl AdaptivePacer {
         self.last_arrival = Some(now);
     }
 
-    pub(super) fn observe_gap_ms(&mut self, gap_ms: u32) {
+    /// Observes a measured inter-arrival gap in milliseconds.
+    pub fn observe_gap_ms(&mut self, gap_ms: u32) {
         if (35..=280).contains(&gap_ms) {
             let desired = gap_ms
                 .saturating_add(35)
@@ -241,29 +279,33 @@ impl AdaptivePacer {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn target_ms(&self) -> u32 {
+    /// Current adaptive cushion target in milliseconds.
+    pub const fn target_ms(&self) -> u32 {
         self.target_ms
     }
 
-    #[cfg(test)]
-    pub(super) fn underruns(&self) -> u64 {
+    /// Total active underruns recorded.
+    pub const fn underruns(&self) -> u64 {
         self.underruns
     }
 
-    pub(super) fn is_rebuffering(&self) -> bool {
+    /// Returns `true` while rebuffering after an active underrun.
+    pub const fn is_rebuffering(&self) -> bool {
         self.rebuffering
     }
 
-    pub(super) fn is_in_silent_tail(&self) -> bool {
+    /// Returns `true` once 100 ms of trailing silence has been rendered.
+    pub const fn is_in_silent_tail(&self) -> bool {
         self.silent_tail_frames >= SILENT_TAIL_FRAMES
     }
 
-    pub(super) fn pending_frames(&self) -> usize {
+    /// Number of staged WSOLA splice frames waiting to drain.
+    pub fn pending_frames(&self) -> usize {
         self.pending_splice.len()
     }
 
-    pub(super) fn prebuffer_frames(&self, max_queue_frames: usize) -> usize {
+    /// Number of frames required before leaving cold-start or rebuffering.
+    pub fn prebuffer_frames(&self, max_queue_frames: usize) -> usize {
         let ms = if self.rebuffering {
             REBUFFER_RESUME_MS
         } else {
@@ -274,7 +316,9 @@ impl AdaptivePacer {
         desired.min(cap.max(1)).max(1)
     }
 
-    pub(super) fn check_prebuffer(
+    /// Checks whether enough frames have accumulated (or a short UI burst
+    /// stopped growing) to start/resume playback.
+    pub fn check_prebuffer(
         &mut self,
         queued_frames: usize,
         max_queue_frames: usize,
@@ -320,9 +364,9 @@ impl AdaptivePacer {
     }
 
     /// Called when the playback queue drains while active audio was playing.
-    /// Returns `true` if this was an active underrun (and enters brief
-    /// rebuffering with fade-in), or `false` if the stream had faded to silence.
-    pub(super) fn on_empty_ring(&mut self) -> bool {
+    /// Returns `true` if this was an active underrun (entering brief
+    /// rebuffering with fade-in), or `false` if the stream faded to silence.
+    pub fn on_empty_ring(&mut self) -> bool {
         if self.rebuffering {
             return false;
         }
@@ -346,8 +390,13 @@ impl AdaptivePacer {
         true
     }
 
-    /// Reset transient state on stream stop, generation change, mute, or disconnect.
-    pub(super) fn reset(&mut self) {
+    /// Resets transient state when playback stops after prolonged idle silence.
+    pub fn on_idle_stop(&mut self) {
+        self.reset();
+    }
+
+    /// Resets transient state on stream stop, generation change, mute, or disconnect.
+    pub fn reset(&mut self) {
         self.target_ms = MIN_TARGET_MS;
         self.clean_frames = 0;
         self.rebuffering = false;
@@ -395,10 +444,33 @@ impl AdaptivePacer {
         self.mode
     }
 
-    /// Pull up to `out.len()` stereo frames from `queue` (and any staged WSOLA
+    /// Pulls up to `desired_frames` stereo frames from `queue` into `dst` as
+    /// little-endian PCM16 bytes, clearing `dst` before writing.
+    pub fn pull_into_le_bytes(
+        &mut self,
+        queue: &mut PcmQueue,
+        desired_frames: usize,
+        hardware_padding_frames: u32,
+        dst: &mut Vec<u8>,
+    ) -> usize {
+        dst.clear();
+        if desired_frames == 0 || (queue.frames() == 0 && self.pending_splice.is_empty()) {
+            return 0;
+        }
+        let mut scratch = vec![[0i16; 2]; desired_frames];
+        let produced = self.pull_into(queue, hardware_padding_frames, &mut scratch);
+        dst.reserve(produced * FRAME_BYTES);
+        for &[l, r] in &scratch[..produced] {
+            dst.extend_from_slice(&l.to_le_bytes());
+            dst.extend_from_slice(&r.to_le_bytes());
+        }
+        produced
+    }
+
+    /// Pulls up to `out.len()` stereo frames from `queue` (and any staged WSOLA
     /// splice buffer) into `out`, applying pitch-preserving WSOLA expansion or
     /// compression only when outside the hysteresis deadband.
-    pub(super) fn pull_into(
+    pub fn pull_into(
         &mut self,
         queue: &mut PcmQueue,
         hardware_padding_frames: u32,
@@ -703,9 +775,9 @@ impl AdaptivePacer {
     }
 }
 
-/// Apply a short linear fade-out on the tail of a partially filled active buffer
+/// Applies a short linear fade-out on the tail of a partially filled active buffer
 /// before zero-padding to eliminate step clicks on an extreme underrun.
-pub(super) fn apply_tail_fade_out(frames: &mut [[i16; 2]]) {
+pub fn apply_tail_fade_out(frames: &mut [[i16; 2]]) {
     let fade_len = frames.len().min(FADE_FRAMES as usize);
     if fade_len == 0 {
         return;

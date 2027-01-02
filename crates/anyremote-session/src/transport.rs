@@ -9,7 +9,8 @@ mod media_io;
 pub(crate) mod tls;
 pub use media_io::{
     AudioSender, MediaPacket, MediaReceiver, MediaSender, VideoStreamAckReader,
-    VideoStreamReceiver, VideoStreamSender, VideoStreamWriter,
+    VideoStreamAckWriter, VideoStreamFrameReader, VideoStreamReceiver, VideoStreamSender,
+    VideoStreamWriter,
 };
 pub use tls::{Identity, fingerprint, generate_identity_pair};
 

@@ -134,6 +134,42 @@ impl StaticRefinement {
     pub fn is_due(&self, now: Instant) -> bool {
         self.next_at.is_some_and(|deadline| now >= deadline)
     }
+
+    /// Consumes and returns `true` if a refinement pass is due and the wire is
+    /// idle on a visible tier.
+    pub fn take_due(&mut self, tier: VideoTier, delivery_idle: bool, now: Instant) -> bool {
+        if tier == VideoTier::Occluded || !delivery_idle {
+            return false;
+        }
+        if self.next_at.is_some_and(|at| now >= at) {
+            self.next_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Milliseconds to wait before the next refinement pass becomes due, or
+    /// `None` if occluded, busy, or unarmed.
+    pub fn wait_ms(&self, tier: VideoTier, delivery_idle: bool, now: Instant) -> Option<u32> {
+        if tier == VideoTier::Occluded || !delivery_idle {
+            return None;
+        }
+        self.next_at.map(|at| {
+            at.saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(u128::from(u32::MAX - 1)) as u32
+        })
+    }
+
+    /// Elapsed time since the last motion event in 100 ns units (clamped to 1 s)
+    /// for monotonically advancing refinement frame timestamps.
+    pub fn timestamp_advance_100ns(&self) -> i64 {
+        self.last_motion_at.map_or(0, |at| {
+            (at.elapsed().as_nanos() / 100).min(10_000_000) as i64
+        })
+    }
 }
 
 #[cfg(test)]

@@ -5,12 +5,14 @@
 
 use crate::{
     core::ClientCore,
+    ime::{Edit, Ime, Target as ImeTarget, desktop_window},
     input_state::{Pointer, PointerEffect},
 };
 use anyhow::Result;
 use anyremote_input::{Button, RawKey};
-use anyremote_session::{Command, InputCommand, TextCommand, media::VideoHeader};
-use std::{collections::HashMap, time::Instant};
+use anyremote_session::{Command, InputCommand, ServerEvent, media::VideoHeader};
+use anyremote_text::Preedit;
+use std::{collections::HashMap, fmt, time::Instant};
 
 /// Normalized platform-neutral view input event fed into [`ClientInputBridge`].
 #[derive(Clone, Debug, PartialEq)]
@@ -37,25 +39,41 @@ pub enum ViewInputEvent {
         delta_x: i16,
         delta_y: i16,
     },
+    ImePreedit {
+        text_utf16: Vec<u16>,
+        cursor: u32,
+    },
     ImeCommit {
         text_utf16: Vec<u16>,
     },
+    ImeCancel,
     Resize {
         size: [u32; 2],
         dpi: u32,
     },
 }
 
-/// Stateful bridge driving [`ClientCore`]'s input handshake on behalf of any
-/// platform window backend.
-#[derive(Debug)]
+/// Stateful bridge driving [`ClientCore`]'s input handshake and remote IME text
+/// lease on behalf of any platform window backend.
 pub struct ClientInputBridge {
     active_attachment: Option<u64>,
     headers: HashMap<u64, VideoHeader>,
     view_sizes: HashMap<u64, [u32; 2]>,
     last_viewport_sent: Option<(u64, [u32; 2], u32)>,
     focused: bool,
+    ime: Ime,
     next_id: u64,
+}
+
+impl fmt::Debug for ClientInputBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientInputBridge")
+            .field("active_attachment", &self.active_attachment)
+            .field("focused", &self.focused)
+            .field("ime_active_target", &self.ime.active_target())
+            .field("next_id", &self.next_id)
+            .finish()
+    }
 }
 
 impl Default for ClientInputBridge {
@@ -72,6 +90,7 @@ impl ClientInputBridge {
             view_sizes: HashMap::new(),
             last_viewport_sent: None,
             focused: false,
+            ime: Ime::default(),
             next_id: 2_000_000,
         }
     }
@@ -83,6 +102,110 @@ impl ClientInputBridge {
         self.view_sizes.clear();
         self.last_viewport_sent = None;
         self.focused = false;
+        self.ime = Ime::default();
+    }
+
+    /// Returns the next pending remote IME retry deadline, if any.
+    pub fn ime_deadline(&self) -> Option<Instant> {
+        self.ime.deadline()
+    }
+
+    /// Feeds incoming remote text protocol events (`TextResult`, `TextContext`,
+    /// `TextState`, `Error`) into the managed [`Ime`] lease state machine.
+    pub fn on_server_event(&mut self, event: &ServerEvent, now: Instant) {
+        self.ime.server_at(event, now);
+    }
+
+    /// Reconciles the managed remote text lease with `core`'s active attachment,
+    /// synchronized input epoch, focus state, and foreground window.
+    pub fn sync_ime(&mut self, core: &mut ClientCore, now: Instant) -> Result<()> {
+        self.sync_attachment(core);
+        let authority = core
+            .active_input_attachment()
+            .filter(|_| core.remote_allowed() && !core.switching.busy())
+            .map(|attachment| (attachment, core.input.epoch()));
+        let frame = self.active_header(core);
+        let candidate = authority.and_then(|(attachment, keyboard_epoch)| {
+            let header = frame.as_ref()?;
+            if !self.focused
+                || !core.input.focused()
+                || !core.input.synchronized()
+                || core.input.arming()
+                || header.attachment != attachment
+            {
+                return None;
+            }
+            let (window, desktop_revision) = if core.is_desktop() {
+                if !core.desktop_text {
+                    return None;
+                }
+                let w = desktop_window(header, &core.windows)?;
+                (w.window_id, Some(w.geometry.input_revision))
+            } else {
+                let surface = header
+                    .mapping
+                    .surfaces()
+                    .iter()
+                    .find(|s| s.foreground && s.enabled)?;
+                (surface.window_id, None)
+            };
+            Some(ImeTarget {
+                attachment,
+                keyboard_epoch,
+                window,
+                desktop_revision,
+            })
+        });
+        // While a mouse button is held down, avoid opening a brand-new lease
+        // mid-drag, but keep any matching active lease open so clicking inside
+        // an editor does not force a Close+Open round-trip on every click.
+        let desired = if core.input.has_pressed_buttons() {
+            candidate.filter(|c| {
+                self.ime
+                    .active_target()
+                    .is_some_and(|active| active.same_identity(*c))
+            })
+        } else {
+            candidate
+        };
+
+        while let Some(command) = self.ime.next_at(
+            desired,
+            authority,
+            frame.as_ref().map(|h| h.mapping_id),
+            now,
+        ) {
+            match core.text_request(0, command.clone(), now) {
+                Ok(wire) => self.ime.sent(wire, &command),
+                Err(_) => {
+                    self.ime.send_failed();
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `(attachment_id, ime_active, caret_rect_in_surface_px)` for the
+    /// currently active attachment so native platform views (`NSTextInputClient`,
+    /// IMM32) can enable local composition and anchor candidate windows.
+    pub fn ime_active_context(&self, core: &ClientCore) -> Option<(u64, bool, Option<[i32; 4]>)> {
+        let att_id = core.attachment.as_ref()?.id;
+        let active_target = self.ime.active_target();
+        let active = self.focused
+            && active_target.is_some_and(|t| t.attachment == att_id)
+            && self.ime.editor().is_some();
+        let caret = if active {
+            self.active_header(core).and_then(|header| {
+                let placement = self.ime.placement_in_image(&header, &core.windows)?;
+                let crop = crate::viewport::Crop::for_frame(&header, true);
+                let view_size = self.active_view_size(core);
+                map_rect_from_image_to_view(placement.caret, view_size, crop)
+            })
+        } else {
+            None
+        };
+        Some((att_id, active, caret))
     }
 
     /// Synchronizes cached per-attachment headers, view sizes, and focus state
@@ -184,7 +307,8 @@ impl ClientInputBridge {
         {
             let _ = self.ensure_focused_handshake(core, now);
         }
-        self.poll_pointer_effects(core, now)
+        self.poll_pointer_effects(core, now)?;
+        self.sync_ime(core, now)
     }
 
     /// Translates a native [`ViewInputEvent`] into the exact `ClientCore` handshake,
@@ -418,23 +542,50 @@ impl ClientInputBridge {
                 let id_h = self.alloc_id();
                 send_axis(core, id_h, delta_x, true);
             }
+            ViewInputEvent::ImePreedit { text_utf16, cursor } => {
+                if !core.remote_allowed() || core.attachment.is_none() {
+                    return Ok(());
+                }
+                let _ = self.sync_ime(core, now);
+                if let Some(editor) = self.ime.editor() {
+                    if text_utf16.is_empty() {
+                        self.ime.enqueue(editor, Edit::End);
+                    } else {
+                        let cursor = cursor.min(text_utf16.len() as u32);
+                        let preedit = Preedit {
+                            attributes: vec![0u8; text_utf16.len()],
+                            text: text_utf16,
+                            cursor,
+                        };
+                        if preedit.validate().is_ok() {
+                            self.ime.enqueue(editor, Edit::Update(preedit));
+                        }
+                    }
+                    let _ = self.sync_ime(core, now);
+                }
+            }
             ViewInputEvent::ImeCommit { text_utf16 } => {
                 if text_utf16.is_empty() || !core.remote_allowed() || core.attachment.is_none() {
                     return Ok(());
                 }
-                let id = self.alloc_id();
-                let cmd = InputCommand::Text {
-                    epoch: core.input.epoch(),
-                    command: TextCommand::Apply {
-                        generation: 1,
-                        operation: anyremote_text::Operation::Insert {
-                            context: 1,
-                            transaction: id,
-                            text: text_utf16,
-                        },
-                    },
-                };
-                let _ = core.send_input(vec![id], cmd, now);
+                if anyremote_text::validate_text(&text_utf16).is_err() {
+                    return Ok(());
+                }
+                let _ = self.sync_ime(core, now);
+                if let Some(editor) = self.ime.editor() {
+                    self.ime.enqueue(editor, Edit::Result(text_utf16));
+                    let _ = self.sync_ime(core, now);
+                }
+            }
+            ViewInputEvent::ImeCancel => {
+                if !core.remote_allowed() || core.attachment.is_none() {
+                    return Ok(());
+                }
+                let _ = self.sync_ime(core, now);
+                if let Some(editor) = self.ime.editor() {
+                    self.ime.enqueue(editor, Edit::End);
+                    let _ = self.sync_ime(core, now);
+                }
             }
             ViewInputEvent::Resize { size, dpi } => {
                 self.record_view_size(core, Some(size));
@@ -467,7 +618,8 @@ impl ClientInputBridge {
                 }
             }
         }
-        self.poll_pointer_effects(core, now)
+        self.poll_pointer_effects(core, now)?;
+        self.sync_ime(core, now)
     }
 
     fn ensure_focused_handshake(&mut self, core: &mut ClientCore, now: Instant) -> Result<()> {
@@ -485,12 +637,10 @@ impl ClientInputBridge {
     /// Polls `ClientCore::input` for ready queued pointer/activation effects and submits them.
     pub fn poll_pointer_effects(&mut self, core: &mut ClientCore, now: Instant) -> Result<()> {
         self.sync_attachment(core);
-        let Some(header) = self.active_header(core) else {
-            return Ok(());
-        };
+        let header = self.active_header(core);
         let effects = core
             .input
-            .poll(Some(&header), core.foreground(), &core.windows, now)?;
+            .poll(header.as_ref(), core.foreground(), &core.windows, now)?;
         for effect in effects {
             match effect {
                 PointerEffect::Key(raw) => {
@@ -505,16 +655,49 @@ impl ClientInputBridge {
                     let _ = core.send_planned_pointer(vec![id], planned, now);
                 }
                 PointerEffect::BeginClick { point, button } => {
-                    let id = self.alloc_id();
-                    let _ = core.begin_click(id, &header, point, button, now);
+                    if let Some(ref header) = header {
+                        let id = self.alloc_id();
+                        let _ = core.begin_click(id, header, point, button, now);
+                    }
                 }
                 PointerEffect::Release(_) => {
                     let _ = core.release(now);
                 }
             }
         }
-        Ok(())
+        self.sync_ime(core, now)
     }
+}
+
+/// Maps an image-space rectangle (`[left, top, right, bottom]` in remote capture
+/// pixels) into the local view's physical pixel coordinates, accounting for
+/// `crop` and centered aspect-ratio fitting inside `view_size`.
+pub fn map_rect_from_image_to_view(
+    rect: [i32; 4],
+    view_size: Option<[u32; 2]>,
+    crop: crate::viewport::Crop,
+) -> Option<[i32; 4]> {
+    if crop.size.contains(&0) {
+        return None;
+    }
+    let [ox, oy, fw, fh] = match view_size {
+        Some([vw, vh]) if vw > 0 && vh > 0 => crate::viewport::fit_rect(crop.size, [vw, vh]),
+        _ => [0, 0, crop.size[0], crop.size[1]],
+    };
+    if fw == 0 || fh == 0 {
+        return None;
+    }
+    let sx = fw as f64 / crop.size[0] as f64;
+    let sy = fh as f64 / crop.size[1] as f64;
+    let cx = crop.origin[0] as i32;
+    let cy = crop.origin[1] as i32;
+    let left = ox as i32 + ((rect[0].saturating_sub(cx)) as f64 * sx).round() as i32;
+    let top = oy as i32 + ((rect[1].saturating_sub(cy)) as f64 * sy).round() as i32;
+    let right = ox as i32 + ((rect[2].saturating_sub(cx)) as f64 * sx).round() as i32;
+    let bottom = oy as i32 + ((rect[3].saturating_sub(cy)) as f64 * sy).round() as i32;
+    let right = right.max(left.saturating_add(1));
+    let bottom = bottom.max(top.saturating_add(1));
+    Some([left, top, right, bottom])
 }
 
 /// Maps a view-local physical pixel coordinate into the remote video frame's
@@ -1308,5 +1491,458 @@ mod tests {
                         }
                     )
         )));
+    }
+
+    #[test]
+    fn poll_pointer_effects_expires_input_deadline_even_without_active_frame_header() {
+        let (mut core, att, now) = connected_core_with_attachment(false);
+        let mut bridge = ClientInputBridge::new();
+
+        // Feed one initial frame so focus+click arms an activation deadline,
+        // then clear `bridge.headers` to simulate a state where no active frame
+        // header is cached when the barrier expires.
+        let mut frame = make_header(att, false, 1, [800, 600]);
+        if let ViewMapping::Window { surfaces, .. } = &mut frame.mapping {
+            for s in surfaces {
+                s.foreground = false;
+            }
+        }
+        bridge.on_frame(&mut core, frame, now).unwrap();
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::FocusChanged { focused: true },
+                now,
+            )
+            .unwrap();
+        let _ = core.take_effects();
+        let deadline = core
+            .input
+            .deadline()
+            .expect("focused background window arms an activation deadline");
+
+        // Drop cached headers so `active_header(&core)` returns `None`.
+        bridge.headers.clear();
+        bridge
+            .poll_pointer_effects(&mut core, deadline + std::time::Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(
+            core.input.deadline(),
+            None,
+            "expired input deadline must clear even without an active frame header"
+        );
+    }
+
+    #[test]
+    fn ime_lease_opens_composes_commits_cancels_and_projects_caret() {
+        use anyremote_session::{TextCommand, TextGeometry};
+        use anyremote_text::{Context, Operation, Reply};
+
+        let (mut core, att, now) = connected_core_with_attachment(false);
+        let mut bridge = ClientInputBridge::new();
+
+        // Feed foreground window frame, focus, and complete activation + keyboard reset.
+        let mut frame = make_header(att, false, 2, [800, 600]);
+        if let ViewMapping::Window { surfaces, .. } = &mut frame.mapping {
+            for s in surfaces {
+                s.foreground = true;
+            }
+        }
+        bridge.on_frame(&mut core, frame.clone(), now).unwrap();
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::FocusChanged { focused: true },
+                now,
+            )
+            .unwrap();
+        let act_req = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Control(req) if matches!(req.command, Command::Activate { .. }) => {
+                    Some(req.id)
+                }
+                _ => None,
+            })
+            .expect("focus emits Activate");
+        let mut fg_win = crate::test_support::window(false, 1);
+        fg_win.foreground = true;
+        fg_win.geometry.window = [0, 0, 800, 600];
+        fg_win.geometry.client = [0, 0, 800, 600];
+        core.server(
+            ServerEvent::Activation {
+                request_id: act_req,
+                attachment: att,
+                outcome: anyremote_session::ActivationOutcome::Foreground,
+                window: fg_win,
+            },
+            now,
+        )
+        .unwrap();
+        let (reset_req_id, reset_seq, reset_epoch) = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Input(req) => match req.command {
+                    InputCommand::Keyboard { sequence, events } => match events.first() {
+                        Some(KeyboardEvent::KeyboardReset { epoch }) => {
+                            Some((req.id, sequence, *epoch))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("activation emits KeyboardReset");
+        core.server(
+            ServerEvent::InputResult {
+                request_id: reset_req_id,
+                attachment: att,
+                sequence: Some(reset_seq),
+                outcome: anyremote_session::InputOutcome::Accepted,
+                state: Some(anyremote_session::InputSnapshot {
+                    keyboard: anyremote_session::KeyboardState {
+                        epoch: reset_epoch,
+                        synchronized: true,
+                        pressed: vec![],
+                    },
+                    buttons: vec![],
+                }),
+                cleanup: None,
+            },
+            now,
+        )
+        .unwrap();
+        // Frame with mapping_id > 2 clears the activation barrier and opens text lease!
+        let mut frame3 = make_header(att, false, 3, [800, 600]);
+        if let ViewMapping::Window { surfaces, .. } = &mut frame3.mapping {
+            for s in surfaces {
+                s.foreground = true;
+            }
+        }
+        bridge.on_frame(&mut core, frame3, now).unwrap();
+
+        let open_req = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Input(req)
+                    if matches!(
+                        req.command,
+                        InputCommand::Text {
+                            command: TextCommand::Open { window_id: 20 },
+                            ..
+                        }
+                    ) =>
+                {
+                    Some(req.id)
+                }
+                _ => None,
+            })
+            .expect("synchronized foreground window must emit TextCommand::Open");
+
+        // Host grants generation 42 with inline TSF composition (`supported: true`, `epoch: 9`).
+        let ctx = Context {
+            epoch: 9,
+            revision: 1,
+            hwnd: 20,
+            supported: true,
+            can_insert: true,
+            caret: Some([100, 50, 102, 70]),
+            ..Default::default()
+        };
+        let open_reply = ServerEvent::TextResult {
+            request_id: open_req,
+            attachment: att,
+            generation: Some(42),
+            outcome: Ok(Reply::accepted(ctx.clone())),
+            cleanup: None,
+        };
+        bridge.on_server_event(&open_reply, now);
+        core.server(open_reply, now).unwrap();
+        let text_ctx_ev = ServerEvent::TextContext {
+            attachment: att,
+            generation: 42,
+            window_id: 20,
+            geometry: TextGeometry {
+                position_revision: 1,
+                layout_revision: 1,
+                input_revision: 1,
+                window: [0, 0, 800, 600],
+                client: [0, 0, 800, 600],
+                dpi: 96,
+            },
+            context: ctx.clone(),
+        };
+        bridge.on_server_event(&text_ctx_ev, now);
+        core.server(text_ctx_ev, now).unwrap();
+
+        // Caret should project into the 800x600 surface (or scaled inside a 1600x1200 view).
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::Resize {
+                    size: [1600, 1200],
+                    dpi: 192,
+                },
+                now,
+            )
+            .unwrap();
+        let _ = core.take_effects();
+        assert_eq!(
+            bridge.ime_active_context(&core),
+            Some((att, true, Some([200, 100, 204, 140])))
+        );
+
+        // Preedit -> Begin (with real generation=42, context=9!), then ack -> Update, then Commit!
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::ImePreedit {
+                    text_utf16: "ni".encode_utf16().collect(),
+                    cursor: 2,
+                },
+                now,
+            )
+            .unwrap();
+        let begin_req = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Input(req)
+                    if matches!(
+                        req.command,
+                        InputCommand::Text {
+                            command: TextCommand::Apply {
+                                generation: 42,
+                                operation: Operation::Begin { context: 9, .. }
+                            },
+                            ..
+                        }
+                    ) =>
+                {
+                    Some(req.id)
+                }
+                _ => None,
+            })
+            .expect("first preedit must emit Operation::Begin with real generation and epoch");
+
+        let ack_begin = ServerEvent::TextResult {
+            request_id: begin_req,
+            attachment: att,
+            generation: Some(42),
+            outcome: Ok(Reply::accepted(ctx.clone())),
+            cleanup: None,
+        };
+        bridge.on_server_event(&ack_begin, now);
+        core.server(ack_begin, now).unwrap();
+        bridge.sync_ime(&mut core, now).unwrap();
+        let update_req = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Input(req)
+                    if matches!(
+                        req.command,
+                        InputCommand::Text {
+                            command: TextCommand::Apply {
+                                generation: 42,
+                                operation: Operation::Update { .. }
+                            },
+                            ..
+                        }
+                    ) =>
+                {
+                    Some(req.id)
+                }
+                _ => None,
+            })
+            .expect("after Begin ACK, queued preedit emits Operation::Update");
+
+        let ack_update = ServerEvent::TextResult {
+            request_id: update_req,
+            attachment: att,
+            generation: Some(42),
+            outcome: Ok(Reply::accepted(ctx.clone())),
+            cleanup: None,
+        };
+        bridge.on_server_event(&ack_update, now);
+        core.server(ack_update, now).unwrap();
+
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::ImeCommit {
+                    text_utf16: "你".encode_utf16().collect(),
+                },
+                now,
+            )
+            .unwrap();
+        let commit_emitted = core.take_effects().into_iter().any(|e| {
+            matches!(
+                e,
+                Effect::Input(req)
+                    if matches!(
+                        req.command,
+                        InputCommand::Text {
+                            command: TextCommand::Apply {
+                                generation: 42,
+                                operation: Operation::Commit { ref text, .. }
+                            },
+                            ..
+                        } if text == &"你".encode_utf16().collect::<Vec<u16>>()
+                    )
+            )
+        });
+        assert!(
+            commit_emitted,
+            "ImeCommit must emit Operation::Commit on real generation 42"
+        );
+
+        // Clicking inside the same focused window must keep the active IME lease open
+        // instead of emitting a spurious `TextCommand::Close`.
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::PointerButton {
+                    button: Button::Left,
+                    down: true,
+                    point: [120, 80],
+                    view_size: Some([1600, 1200]),
+                },
+                now,
+            )
+            .unwrap();
+        let closed_on_click = core.take_effects().into_iter().any(|e| {
+            matches!(
+                e,
+                Effect::Input(req)
+                    if matches!(
+                        req.command,
+                        InputCommand::Text {
+                            command: TextCommand::Close { .. },
+                            ..
+                        }
+                    )
+            )
+        });
+        assert!(
+            !closed_on_click,
+            "clicking inside an active IME editor must not close the remote text lease"
+        );
+        assert!(
+            bridge
+                .ime_active_context(&core)
+                .is_some_and(|(a, active, _)| a == att && active),
+            "IME context must stay active across mouse-down inside the same window"
+        );
+    }
+
+    #[test]
+    fn ime_active_context_waits_for_acknowledged_editor_before_enabling_local_ime() {
+        use anyremote_session::TextCommand;
+
+        let (mut core, att, now) = connected_core_with_attachment(false);
+        let mut bridge = ClientInputBridge::new();
+
+        let mut frame = make_header(att, false, 2, [800, 600]);
+        if let ViewMapping::Window { surfaces, .. } = &mut frame.mapping {
+            for s in surfaces {
+                s.foreground = true;
+            }
+        }
+        bridge.on_frame(&mut core, frame, now).unwrap();
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::FocusChanged { focused: true },
+                now,
+            )
+            .unwrap();
+        let act_req = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Control(req) if matches!(req.command, Command::Activate { .. }) => {
+                    Some(req.id)
+                }
+                _ => None,
+            })
+            .expect("focus emits Activate");
+        let mut fg_win = crate::test_support::window(false, 1);
+        fg_win.foreground = true;
+        fg_win.geometry.window = [0, 0, 800, 600];
+        fg_win.geometry.client = [0, 0, 800, 600];
+        core.server(
+            ServerEvent::Activation {
+                request_id: act_req,
+                attachment: att,
+                outcome: anyremote_session::ActivationOutcome::Foreground,
+                window: fg_win,
+            },
+            now,
+        )
+        .unwrap();
+        let (reset_req_id, reset_seq, reset_epoch) = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Input(req) => match req.command {
+                    InputCommand::Keyboard { sequence, events } => match events.first() {
+                        Some(KeyboardEvent::KeyboardReset { epoch }) => {
+                            Some((req.id, sequence, *epoch))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("activation emits KeyboardReset");
+        core.server(
+            ServerEvent::InputResult {
+                request_id: reset_req_id,
+                attachment: att,
+                sequence: Some(reset_seq),
+                outcome: anyremote_session::InputOutcome::Accepted,
+                state: Some(anyremote_session::InputSnapshot {
+                    keyboard: anyremote_session::KeyboardState {
+                        epoch: reset_epoch,
+                        synchronized: true,
+                        pressed: vec![],
+                    },
+                    buttons: vec![],
+                }),
+                cleanup: None,
+            },
+            now,
+        )
+        .unwrap();
+        let mut frame3 = make_header(att, false, 3, [800, 600]);
+        if let ViewMapping::Window { surfaces, .. } = &mut frame3.mapping {
+            for s in surfaces {
+                s.foreground = true;
+            }
+        }
+        bridge.on_frame(&mut core, frame3, now).unwrap();
+        let open_sent = core.take_effects().into_iter().any(|e| {
+            matches!(
+                e,
+                Effect::Input(req)
+                    if matches!(
+                        req.command,
+                        InputCommand::Text {
+                            command: TextCommand::Open { .. },
+                            ..
+                        }
+                    )
+            )
+        });
+        assert!(open_sent);
+        // Before `TextResult` acknowledges an editor, local IME must stay inactive so
+        // physical keys are not swallowed and dropped by `ImePreedit`/`ImeCommit`.
+        assert_eq!(bridge.ime_active_context(&core), Some((att, false, None)));
     }
 }

@@ -120,6 +120,8 @@ void *anyremote_sck_start(
 
             SCContentFilter *filter = nil;
             SCWindow *matchedWindow = nil;
+            SCDisplay *popupOwnerDisplay = nil;
+            BOOL usingDisplayFilterForWindow = NO;
             if (target_kind == 1) {
                 for (SCWindow *w in contentOut.windows) {
                     if (w.windowID == target_id) {
@@ -171,6 +173,8 @@ void *anyremote_sck_start(
                              initWithDisplay:ownerDisplay
                        includingApplications:@[ownerApp]
                             exceptingWindows:exceptWindows];
+                    popupOwnerDisplay = ownerDisplay;
+                    usingDisplayFilterForWindow = YES;
                 } else {
                     filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:matchedWindow];
                 }
@@ -227,9 +231,17 @@ void *anyremote_sck_start(
                     const BOOL exactOneToOne =
                         fabs(srcW - outputWidth) <= 1.0 &&
                         fabs(srcH - outputHeight) <= 1.0;
+                    CGFloat srcX = 0.0;
+                    CGFloat srcY = 0.0;
+                    if (usingDisplayFilterForWindow && popupOwnerDisplay != nil) {
+                        // Display-level `SCContentFilter` coordinates are relative to
+                        // `ownerDisplay.frame.origin`, NOT window-local (0, 0).
+                        srcX = matchedWindow.frame.origin.x - popupOwnerDisplay.frame.origin.x;
+                        srcY = matchedWindow.frame.origin.y - popupOwnerDisplay.frame.origin.y;
+                    }
                     cfg.sourceRect = CGRectMake(
-                        0.0,
-                        0.0,
+                        srcX,
+                        srcY,
                         exactOneToOne ? fmin(srcW, outputWidth) : srcW,
                         exactOneToOne ? fmin(srcH, outputHeight) : srcH
                     );

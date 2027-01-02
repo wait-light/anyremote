@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+anyremote-audio-pipeline = { path = "../../crates/anyremote-audio-pipeline" }
 
 [target.'cfg(windows)'.dependencies]
 opus = "0.4.0"

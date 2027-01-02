@@ -6,13 +6,14 @@
 #![cfg(target_os = "macos")]
 
 use crate::{
-    appkit_view::{MacEventQueue, create_metal_view, detach_view_state},
+    appkit_view::{MacEventQueue, create_metal_view, detach_view_state, set_view_ime_state},
     geometry::{AppKitRectPt, appkit_screen_pt_to_virtual_px, virtual_px_to_appkit_screen_pt},
     metal::{MetalLayerSurface, MetalRenderer},
     window::MacSurfaceId,
 };
 use anyremote_client_core::platform::{
-    DisplayScale, PlatformError, SurfaceKind, SurfacePatch, SurfaceSpec, VirtualRectPx,
+    DisplayScale, PlatformError, SurfaceKind, SurfacePatch, SurfaceRectPx, SurfaceSpec,
+    VirtualRectPx,
 };
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -444,6 +445,41 @@ pub fn ensure_ns_application() {
     }
 }
 
+/// Queries the primary macOS display's `backingScaleFactor` (e.g. `1.0` on
+/// standard external monitors, `2.0` on Retina displays).
+fn primary_backing_scale() -> DisplayScale {
+    let _pool = AutoreleasePool::push();
+    // SAFETY: Read-only `[NSScreen screens]` / `mainScreen` `backingScaleFactor` query.
+    let scale = unsafe {
+        let screens = msg_0(cls(c"NSScreen") as Id, sel(c"screens"));
+        let primary = if !screens.is_null() {
+            let count_fn: unsafe extern "C" fn(Id, Sel) -> NSUInteger =
+                transmute(objc_msgSend as *const ());
+            if count_fn(screens, sel(c"count")) > 0 {
+                let first: unsafe extern "C" fn(Id, Sel, NSUInteger) -> Id =
+                    transmute(objc_msgSend as *const ());
+                first(screens, sel(c"objectAtIndex:"), 0)
+            } else {
+                ptr::null_mut()
+            }
+        } else {
+            ptr::null_mut()
+        };
+        let screen = if primary.is_null() {
+            msg_0(cls(c"NSScreen") as Id, sel(c"mainScreen"))
+        } else {
+            primary
+        };
+        if screen.is_null() {
+            1.0
+        } else {
+            let s = msg_f64_0(screen, sel(c"backingScaleFactor"));
+            if s.is_finite() && s > 0.0 { s } else { 1.0 }
+        }
+    };
+    DisplayScale::new(scale as f32)
+}
+
 /// Queries the primary macOS display's visible work area (`visibleFrame`) in AppKit logical points.
 fn primary_visible_frame_pt() -> NSRect {
     let _pool = AutoreleasePool::push();
@@ -611,7 +647,7 @@ impl AppKitWindow {
         let _pool = AutoreleasePool::push();
 
         let primary_h = primary_display_height_pt();
-        let initial_scale = DisplayScale::new(2.0);
+        let initial_scale = primary_backing_scale();
         let rect_pt = if let Some(bounds) = spec.initial_bounds {
             virtual_px_to_appkit_screen_pt(bounds, primary_h, initial_scale)
         } else {
@@ -747,6 +783,15 @@ impl AppKitWindow {
 
     pub fn metal_layer(&self) -> MetalLayerSurface {
         self.layer.clone()
+    }
+
+    /// Synchronizes remote IME activation and caret anchor rect with the hosted
+    /// `AnyRemoteMetalView`'s `NSTextInputClient` + `MacImeBridge`.
+    pub fn sync_ime_context(&self, active: bool, caret_in_surface: Option<SurfaceRectPx>) {
+        // SAFETY: `MacAppKitWindow` is `!Send` (main-thread only) and owns `metal_view`.
+        unsafe {
+            set_view_ime_state(self.metal_view.as_ptr(), active, caret_in_surface);
+        }
     }
 
     /// Synchronizes the hosted `CAMetalLayer` backing scale and drawable pixel
@@ -885,6 +930,7 @@ impl AppKitWindow {
         }
         if let Some(alpha) = patch.alpha_composed {
             self.alpha_composed = alpha;
+            self.layer.set_opaque(!alpha);
             let _pool = AutoreleasePool::push();
             // SAFETY: Update `NSWindow` opacity on main thread.
             unsafe {
@@ -903,11 +949,20 @@ impl AppKitWindow {
                     height: pt.height.max(1.0),
                 },
             };
-            // SAFETY: `setFrame:display:` on live `NSWindow`.
+            // Skip redundant `setFrame:display:YES` when bounds are already in place
+            // (e.g. open popup panels receiving 60 Hz frame updates without moving).
+            // SAFETY: Read current frame and conditionally update on live `NSWindow`.
             unsafe {
-                let f: unsafe extern "C" fn(Id, Sel, NSRect, u8) =
-                    transmute(objc_msgSend as *const ());
-                f(self.window.as_ptr(), sel(c"setFrame:display:"), ns_rect, 1);
+                let current = msg_rect_0(self.window.as_ptr(), sel(c"frame"));
+                let unchanged = (current.origin.x - ns_rect.origin.x).abs() < 0.5
+                    && (current.origin.y - ns_rect.origin.y).abs() < 0.5
+                    && (current.size.width - ns_rect.size.width).abs() < 0.5
+                    && (current.size.height - ns_rect.size.height).abs() < 0.5;
+                if !unchanged {
+                    let f: unsafe extern "C" fn(Id, Sel, NSRect, u8) =
+                        transmute(objc_msgSend as *const ());
+                    f(self.window.as_ptr(), sel(c"setFrame:display:"), ns_rect, 1);
+                }
             }
             let s = f64::from(scale.factor());
             self.layer.set_contents_scale(s);

@@ -1037,16 +1037,24 @@ impl HostMediaPipeline for MacHostMediaPipeline {
             }
         };
 
-        let need_idr = force_keyframe || self.sequence == 0;
+        let refine_due = self.refinement.is_due(Instant::now()) && self.last_sck_frame.is_some();
+        let need_idr = force_keyframe || self.sequence == 0 || refine_due;
         let need_any_frame = need_idr || self.pending_force_frame;
         #[cfg(target_os = "macos")]
-        let (encoded, keyframe, capture_ts_100ns) = {
+        let (encoded, keyframe, capture_ts_100ns, came_from_live_sck) = {
             let Some(encoder) = self.encoder.as_mut() else {
                 return Err(HostError::SourceClosed);
             };
             if let Some(sck) = self.sck_stream.as_ref().filter(|s| !s.is_stopped()) {
                 let wait_until = if need_any_frame {
-                    deadline.min(Instant::now() + std::time::Duration::from_millis(120))
+                    // When we already have a cached live IOSurface, do not stall 120 ms
+                    // waiting on an idle desktop/window before serving a requested IDR/barrier.
+                    let cap = if self.last_sck_frame.is_some() {
+                        std::time::Duration::from_millis(8)
+                    } else {
+                        std::time::Duration::from_millis(120)
+                    };
+                    deadline.min(Instant::now() + cap)
                 } else {
                     deadline
                 };
@@ -1061,7 +1069,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                     let Some((bytes, kf)) = encoded_opt else {
                         return Ok(None);
                     };
-                    (bytes, kf, Some(pts))
+                    (bytes, kf, Some(pts), true)
                 } else if need_any_frame {
                     if let Some(last_pb) = self.last_sck_frame.as_ref() {
                         // SAFETY: `last_pb` is a valid retained `CVPixelBufferRef` matching the
@@ -1071,7 +1079,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                         else {
                             return Ok(None);
                         };
-                        (bytes, kf, Some(last_pb.pts_100ns()))
+                        (bytes, kf, Some(last_pb.pts_100ns()), false)
                     } else {
                         // Desktop/window was completely static before the first SCK frame arrived.
                         let Some((bytes, kf)) =
@@ -1079,7 +1087,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                         else {
                             return Ok(None);
                         };
-                        (bytes, kf, None)
+                        (bytes, kf, None, false)
                     }
                 } else {
                     return Ok(None);
@@ -1090,20 +1098,24 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                 else {
                     return Ok(None);
                 };
-                (bytes, kf, None)
+                (bytes, kf, None, false)
             }
         };
         #[cfg(not(target_os = "macos"))]
-        let (encoded, keyframe, capture_ts_100ns) = {
+        let (encoded, keyframe, capture_ts_100ns, came_from_live_sck) = {
             let _ = (capture_display_id, deadline);
-            (vec![0, 0, 0, 1, 0x65], need_idr, None::<i64>)
+            (vec![0, 0, 0, 1, 0x65], need_idr, None::<i64>, false)
         };
 
         self.sequence += 1;
         self.mapping_id += 1;
         let now = Instant::now();
-        self.refinement
-            .on_settle_completed(tier, encoded.len(), now);
+        if refine_due {
+            self.refinement
+                .on_settle_completed(tier, encoded.len(), now);
+        } else if came_from_live_sck {
+            self.refinement.arm(tier, now);
+        }
 
         let fallback_ts = self.sequence as i64 * 166_667;
         Ok(Some(EncodedFramePacket {

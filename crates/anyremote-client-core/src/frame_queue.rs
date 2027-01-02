@@ -288,6 +288,34 @@ impl FrameQueue {
         self.frames.pop_front()
     }
 
+    /// Returns `true` if a frame with `(generation, sequence)` is currently
+    /// held in either the ready decode queue or the out-of-order reorder buffer.
+    pub fn contains(&self, generation: u64, sequence: u64) -> bool {
+        self.frames
+            .iter()
+            .any(|q| q.frame.header.generation == generation && q.frame.header.sequence == sequence)
+            || self
+                .reorder
+                .get(&sequence)
+                .is_some_and(|f| f.header.generation == generation)
+    }
+
+    /// Pops the oldest ready frame in strict decode order, clearing the
+    /// pending recovery notice if the queue has recovered cleanly.
+    pub fn pop_next(&mut self) -> Option<QueuedFrame> {
+        let next = self.frames.pop_front()?;
+        if !self.waiting_keyframe {
+            self.notice = false;
+        }
+        Some(next)
+    }
+
+    /// Pushes a popped frame back to the front of the queue (used when
+    /// pacing a 2-frame wireless burst one frame per presentation cycle).
+    pub fn push_front_unchecked(&mut self, frame: QueuedFrame) {
+        self.frames.push_front(frame);
+    }
+
     /// Drain queued frames matching `(attachment, target)` for decoding.
     ///
     /// Normal wireless jitter often delivers 2 adjacent 60 FPS frames within
@@ -619,5 +647,29 @@ mod tests {
         assert_eq!(catchup.len(), 3);
         assert_eq!(catchup[2].frame.header.sequence, 6);
         assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn contains_accurately_tracks_queued_reordered_and_evicted_frames() {
+        let mut queue = FrameQueue::new();
+        queue.push(frame(1, true));
+        queue.push(frame(3, false)); // buffered in out-of-order reorder map
+        assert!(queue.contains(1, 1));
+        assert!(queue.contains(1, 3));
+        assert!(!queue.contains(1, 2));
+
+        // Newer IDR preempts both queued and reordered frames.
+        queue.push(frame(4, true));
+        assert!(!queue.contains(1, 1));
+        assert!(!queue.contains(1, 3));
+        assert!(queue.contains(1, 4));
+
+        // Stale frame rejected while queue non-empty must NOT report contained.
+        queue.push(frame(2, false));
+        assert!(!queue.contains(1, 2));
+        assert!(queue.contains(1, 4));
+
+        queue.recover();
+        assert!(!queue.contains(1, 4));
     }
 }

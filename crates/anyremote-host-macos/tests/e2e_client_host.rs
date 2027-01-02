@@ -82,6 +82,8 @@ fn macos_embedded_client_connects_to_mac_host_server_and_decodes_real_hevc_over_
             identity_path: client_id_path,
             device_name: Some("MacBook-E2E".into()),
             modifier_policy: ModifierPolicy::SwapCommandAndControl,
+            auto_reconnect: false,
+            microphone_device_id: None,
         },
         move |event| {
             let (lock, cvar) = &*shared_cb;
@@ -110,7 +112,9 @@ fn macos_embedded_client_connects_to_mac_host_server_and_decodes_real_hevc_over_
                 | MacEmbeddedEvent::FocusAttachment(_)
                 | MacEmbeddedEvent::ClipboardOffer(_)
                 | MacEmbeddedEvent::CursorChanged(_)
-                | MacEmbeddedEvent::DragFeedback { .. } => {}
+                | MacEmbeddedEvent::DragFeedback { .. }
+                | MacEmbeddedEvent::ImeContextChanged { .. }
+                | MacEmbeddedEvent::DisplayChanged => {}
             }
         },
     )

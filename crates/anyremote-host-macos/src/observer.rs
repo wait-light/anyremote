@@ -566,7 +566,10 @@ mod native {
                         visible: true,
                         enabled: true,
                         minimized: false,
-                        foreground: false,
+                        // `CGWindowListCopyWindowInfo` returns front-to-back z-order;
+                        // mark the frontmost user window foreground so desktop IME
+                        // (`desktop_window`) resolves one unambiguous target.
+                        foreground: out.is_empty(),
                         frame: None,
                         mode: None,
                         transient_popup: false,

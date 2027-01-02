@@ -1,85 +1,41 @@
-use anyhow::{Result, ensure};
-use std::collections::VecDeque;
+//! Bounded stereo-aligned PCM16 queue backed by `anyremote-audio-pipeline::PcmQueue`.
+use anyhow::Result;
+use anyremote_audio_pipeline::PcmQueue;
 
-pub(super) const FRAME_BYTES: usize = 4;
-// 320 ms of stereo PCM gives the adaptive jitter buffer (60–160 ms target)
-// ample headroom for Wi-Fi/Tailscale arrival bursts without hard-dropping audio.
-pub(super) const CAPACITY_FRAMES: usize = 48 * 320;
-const CAPACITY: usize = CAPACITY_FRAMES * FRAME_BYTES;
+pub(super) use anyremote_audio_pipeline::{CAPACITY_FRAMES, FRAME_BYTES};
 
 #[derive(Default)]
 pub(super) struct Queue {
-    bytes: VecDeque<u8>,
+    inner: PcmQueue,
 }
 
 impl Queue {
     pub fn push(&mut self, pcm: &[u8]) -> Result<()> {
-        ensure!(
-            !pcm.is_empty() && pcm.len().is_multiple_of(FRAME_BYTES),
-            "invalid stereo PCM packet"
-        );
-        let pcm = &pcm[pcm.len().saturating_sub(CAPACITY)..];
-        let remove = self.bytes.len().saturating_sub(CAPACITY - pcm.len());
-        self.bytes.drain(..remove);
-        self.bytes.extend(pcm);
-        Ok(())
+        self.inner.push_le_bytes(pcm)
     }
 
     pub fn frames(&self) -> usize {
-        self.bytes.len() / FRAME_BYTES
+        self.inner.frames()
     }
 
-    pub fn peek_frame(&self, frame_index: usize) -> Option<[i16; 2]> {
-        let offset = frame_index.checked_mul(FRAME_BYTES)?;
-        if offset + FRAME_BYTES > self.bytes.len() {
-            return None;
-        }
-        Some([
-            i16::from_le_bytes([self.bytes[offset], self.bytes[offset + 1]]),
-            i16::from_le_bytes([self.bytes[offset + 2], self.bytes[offset + 3]]),
-        ])
-    }
-
-    pub fn pop_frame(&mut self) -> Option<[i16; 2]> {
-        let frame = self.peek_frame(0)?;
-        self.bytes.drain(..FRAME_BYTES);
-        Some(frame)
-    }
-
-    pub fn peek_frames_into(&self, count: usize, dst: &mut Vec<[i16; 2]>) -> usize {
-        let available = self.frames().min(count);
-        dst.reserve(available);
-        for i in 0..available {
-            if let Some(frame) = self.peek_frame(i) {
-                dst.push(frame);
-            }
-        }
-        available
-    }
-
-    pub fn discard_frames(&mut self, count: usize) -> usize {
-        let drop_frames = self.frames().min(count);
-        self.bytes.drain(..drop_frames * FRAME_BYTES);
-        drop_frames
+    pub fn inner_mut(&mut self) -> &mut PcmQueue {
+        &mut self.inner
     }
 
     pub fn fill(&mut self, buffer: &mut [u8]) {
-        debug_assert!(buffer.len().is_multiple_of(FRAME_BYTES) && buffer.len() <= self.bytes.len());
-        let (head, tail) = self.bytes.as_slices();
-        let n = head.len().min(buffer.len());
-        let (first, last) = buffer.split_at_mut(n);
-        first.copy_from_slice(&head[..n]);
-        last.copy_from_slice(&tail[..last.len()]);
-        self.bytes.drain(..buffer.len());
+        self.inner.pop_into_le_bytes(buffer);
     }
+
     pub fn clear(&mut self) {
-        self.bytes.clear();
+        self.inner.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const CAPACITY: usize = CAPACITY_FRAMES * FRAME_BYTES;
+
     #[test]
     fn stall_keeps_latest_complete_stereo_frames_and_partial_reads_keep_order() {
         let mut queue = Queue::default();

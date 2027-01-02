@@ -333,3 +333,21 @@ async fn online_pairing_succeeds_while_another_client_is_connected() {
     drop(second_link);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn build_welcome_validates_with_and_without_virtual_microphone() {
+    for has_virtual_mic in [false, true] {
+        let welcome = build_welcome(1, has_virtual_mic);
+        welcome
+            .validate()
+            .expect("Welcome must pass protocol validation regardless of virtual mic presence");
+        assert!(matches!(
+            welcome,
+            ServerEvent::Welcome {
+                microphone,
+                microphone_session,
+                ..
+            } if microphone == has_virtual_mic && microphone_session == has_virtual_mic
+        ));
+    }
+}

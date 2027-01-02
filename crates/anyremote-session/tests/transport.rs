@@ -572,3 +572,87 @@ async fn arv2_persistent_video_stream_preserves_fifo_order_and_acks() -> anyhow:
     assert_eq!(r2, f2);
     Ok(())
 }
+
+#[tokio::test]
+async fn arv2_split_receiver_concurrent_recv_and_post_decode_acks_stay_in_sync()
+-> anyhow::Result<()> {
+    let credentials = Credentials::new()?;
+    let (_server, host, client) = pair(&credentials).await?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (sender, accepted) = tokio::try_join!(
+        anyremote_session::VideoStreamSender::open(&host.connection, true, deadline),
+        anyremote_session::uac::ServerStream::accept(&client.connection),
+    )?;
+    let anyremote_session::uac::ServerStream::Video(receiver) = accepted else {
+        anyhow::bail!("expected ARV2 video stream");
+    };
+    let (mut writer, mut acks) = sender.split();
+    let (mut frame_reader, mut ack_writer) = receiver.split();
+
+    let (ack_q_tx, mut ack_q_rx) =
+        tokio::sync::mpsc::channel::<(u64, tokio::sync::oneshot::Receiver<u64>)>(2);
+    let ack_task = tokio::spawn(async move {
+        while let Some((mapping_id, rx)) = ack_q_rx.recv().await {
+            let id = rx.await.unwrap_or(mapping_id);
+            ack_writer.ack_frame(id).await?;
+        }
+        ack_writer.finish();
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let total_frames = 20u64;
+    let recv_task = tokio::spawn(async move {
+        let mut received = Vec::new();
+        while let Some(f) = frame_reader.recv_frame(Duration::from_secs(5)).await? {
+            let mapping_id = f.header.mapping_id;
+            received.push((f.header.sequence, mapping_id, f.h264.len()));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // Simulate asynchronous VideoToolbox decode completing while next frame is mid-read.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let _ = tx.send(mapping_id);
+            });
+            ack_q_tx.send((mapping_id, rx)).await?;
+        }
+        drop(ack_q_tx);
+        ack_task.await??;
+        Ok::<_, anyhow::Error>(received)
+    });
+
+    let ack_collector = tokio::spawn(async move {
+        let mut got = Vec::new();
+        while let Some(id) = acks.recv_ack().await? {
+            got.push(id);
+        }
+        Ok::<_, anyhow::Error>(got)
+    });
+
+    for seq in 1..=total_frames {
+        let mut f = frame();
+        f.header.sequence = seq;
+        f.header.mapping_id = 1000 + seq;
+        f.header.keyframe = seq == 1;
+        // 64 KiB valid Annex-B payload forces multiple QUIC stream chunks while previous ACKs fire concurrently.
+        let mut payload = if seq == 1 {
+            f.h264.clone()
+        } else {
+            vec![0, 0, 1, 0x41, 0x80]
+        };
+        payload.resize(64 * 1024, (0x80 | (seq & 0x7F)) as u8);
+        f.h264 = payload;
+        f.alpha = None;
+        writer.write_frame(f, deadline).await?;
+    }
+    writer.finish();
+
+    let received = recv_task.await??;
+    let got_acks = ack_collector.await??;
+    assert_eq!(received.len(), total_frames as usize);
+    assert_eq!(got_acks.len(), total_frames as usize);
+    for seq in 1..=total_frames {
+        assert_eq!(received[(seq - 1) as usize], (seq, 1000 + seq, 64 * 1024));
+        assert_eq!(got_acks[(seq - 1) as usize], 1000 + seq);
+    }
+    Ok(())
+}

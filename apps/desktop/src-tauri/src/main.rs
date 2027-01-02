@@ -21,6 +21,8 @@ mod icons;
 mod launcher;
 #[cfg(windows)]
 mod local_server;
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod local_server_types;
 #[cfg(target_os = "macos")]
 mod macos_local_server;
 #[cfg(target_os = "macos")]

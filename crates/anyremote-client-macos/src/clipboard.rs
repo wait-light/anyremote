@@ -112,6 +112,72 @@ impl ClipboardChunkReader for FileChunkReader {
     }
 }
 
+/// Converts Windows `CF_HTML` clipboard payload (`Version:0.9\r\nStartHTML:...`)
+/// into clean UTF-8 HTML suitable for macOS `NSPasteboard` (`public.html`).
+/// Plain HTML payloads (without a `Version:` header) are returned unchanged.
+pub(crate) fn cf_html_to_html(bytes: &[u8]) -> &[u8] {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return bytes;
+    };
+    if !text.starts_with("Version:") {
+        return bytes;
+    }
+    let parse_offset = |key: &str| -> Option<usize> {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .and_then(|val| val.trim().parse::<usize>().ok())
+    };
+    if let (Some(start), Some(end)) = (parse_offset("StartHTML:"), parse_offset("EndHTML:"))
+        && start < end
+        && end <= bytes.len()
+    {
+        return &bytes[start..end];
+    }
+    if let (Some(start), Some(end)) = (parse_offset("StartFragment:"), parse_offset("EndFragment:"))
+        && start < end
+        && end <= bytes.len()
+    {
+        return &bytes[start..end];
+    }
+    bytes
+}
+
+/// Wraps plain UTF-8 HTML from macOS `public.html` into Windows `CF_HTML`
+/// clipboard format so Windows apps recognize it as rich HTML. Payloads that
+/// already start with `Version:` are returned unchanged.
+pub(crate) fn html_to_cf_html(html: &[u8]) -> Vec<u8> {
+    if html.starts_with(b"Version:") {
+        return html.to_vec();
+    }
+    // Fixed-width 10-digit byte offsets make the header length constant (105 bytes).
+    const HEADER_LEN: usize = 105;
+    const PREFIX: &[u8] = b"<html><body><!--StartFragment-->";
+    const SUFFIX: &[u8] = b"<!--EndFragment--></body></html>";
+    let start_html = HEADER_LEN;
+    let start_fragment = start_html + PREFIX.len();
+    let end_fragment = start_fragment + html.len();
+    let end_html = end_fragment + SUFFIX.len();
+    let header = format!(
+        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+    );
+    debug_assert_eq!(header.len(), HEADER_LEN);
+    let mut out = Vec::with_capacity(end_html);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(html);
+    out.extend_from_slice(SUFFIX);
+    out
+}
+
+/// Returns `true` iff the pasteboard's current `changeCount` matches our own
+/// last remote-offer write, so `OfferMessage::Clear` never deletes local copies.
+fn should_clear_pasteboard_for_remote(
+    suppressed_change_count: Option<isize>,
+    current: isize,
+) -> bool {
+    suppressed_change_count == Some(current)
+}
+
 /// Callback invoked lazily when a macOS app pastes a promised remote file.
 pub type ClientFilePromiseFetcher = std::sync::Arc<dyn Fn(u64, u32, &Path) -> bool + Send + Sync>;
 
@@ -197,9 +263,14 @@ impl MacClipboardBackend {
         format: ClipboardFormat,
         bytes: &[u8],
     ) -> Result<isize, PlatformError> {
-        if bytes.len() as u64 > format.max_bytes() {
+        let payload = if format == ClipboardFormat::Html {
+            cf_html_to_html(bytes)
+        } else {
+            bytes
+        };
+        if payload.len() as u64 > format.max_bytes() {
             return Err(PlatformError::Native(
-                format!("clipboard payload exceeds max bytes ({})", bytes.len()).into(),
+                format!("clipboard payload exceeds max bytes ({})", payload.len()).into(),
             ));
         }
         let _pool = AutoreleasePool::push();
@@ -221,8 +292,8 @@ impl MacClipboardBackend {
             let ns_data = init_data(
                 data_alloc,
                 sel(c"initWithBytes:length:"),
-                bytes.as_ptr().cast(),
-                bytes.len(),
+                payload.as_ptr().cast(),
+                payload.len(),
             );
             let ns_type = nsstring_owned(pasteboard_type_for(format));
             let set_fn: unsafe extern "C" fn(Id, Sel, Id, Id) -> u8 =
@@ -242,6 +313,30 @@ impl MacClipboardBackend {
         self.last_seen_change_count = new_count;
         self.suppressed_change_count = Some(new_count);
         Ok(new_count)
+    }
+
+    /// Clears `[NSPasteboard generalPasteboard]` in response to a remote
+    /// `OfferMessage::Clear`, only if the current pasteboard contents came from
+    /// a remote offer (so local user copies are never clobbered).
+    pub fn clear_remote_offer(&mut self) {
+        self.last_remote_offer = None;
+        let current = self.change_count();
+        if !should_clear_pasteboard_for_remote(self.suppressed_change_count, current) {
+            return;
+        }
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Clears pasteboard contents and suppresses the resulting changeCount bump.
+        let new_count = unsafe {
+            let pb = msg_0(cls(c"NSPasteboard") as Id, sel(c"generalPasteboard"));
+            if pb.is_null() {
+                return;
+            }
+            let clear_fn: unsafe extern "C" fn(Id, Sel) -> isize =
+                transmute(objc_msgSend as *const ());
+            clear_fn(pb, sel(c"clearContents"))
+        };
+        self.last_seen_change_count = new_count;
+        self.suppressed_change_count = Some(new_count);
     }
 
     /// Reads local file paths copied in Finder from `NSFilenamesPboardType`.
@@ -293,8 +388,23 @@ impl MacClipboardBackend {
     }
 
     /// Writes downloaded file URLs to `[NSPasteboard generalPasteboard]` and
-    /// suppresses the resulting `changeCount` bump to prevent echo loops.
+    /// optionally suppresses the resulting `changeCount` bump to prevent echo loops.
     pub fn write_local_file_paths(&mut self, paths: &[PathBuf]) -> Result<isize, PlatformError> {
+        self.write_local_file_paths_inner(paths, true)
+    }
+
+    /// Publishes locally dropped file URLs to `[NSPasteboard generalPasteboard]`
+    /// WITHOUT suppressing the `changeCount` bump so `poll_local_offer()` picks
+    /// them up and shares them over `ARC1` with the remote host.
+    pub fn publish_local_file_paths(&mut self, paths: &[PathBuf]) -> Result<isize, PlatformError> {
+        self.write_local_file_paths_inner(paths, false)
+    }
+
+    fn write_local_file_paths_inner(
+        &mut self,
+        paths: &[PathBuf],
+        suppress_echo: bool,
+    ) -> Result<isize, PlatformError> {
         let _pool = AutoreleasePool::push();
         // SAFETY: Standard `NSPasteboard` `clearContents` + `writeObjects:` with `NSURL`s.
         let new_count = unsafe {
@@ -334,8 +444,12 @@ impl MacClipboardBackend {
                 transmute(objc_msgSend as *const ());
             count_fn(pb, sel(c"changeCount"))
         };
-        self.last_seen_change_count = new_count;
-        self.suppressed_change_count = Some(new_count);
+        if suppress_echo {
+            self.last_seen_change_count = new_count;
+            self.suppressed_change_count = Some(new_count);
+        } else {
+            self.suppressed_change_count = None;
+        }
         Ok(new_count)
     }
 
@@ -442,6 +556,7 @@ impl MacClipboardBackend {
             self.suppressed_change_count = None;
             return None;
         }
+        self.suppressed_change_count = None;
 
         let file_paths = self.read_local_file_paths();
         if !file_paths.is_empty() {
@@ -460,7 +575,14 @@ impl MacClipboardBackend {
 
         let mut cached = HashMap::new();
         let mut formats = Vec::new();
-        for fmt in self.available_formats() {
+        // Read each format at most once (avoid calling `available_formats()` +
+        // `read_local_format()` back-to-back, which previously double-read up to 32 MB).
+        for fmt in [
+            ClipboardFormat::Text,
+            ClipboardFormat::Image,
+            ClipboardFormat::Html,
+            ClipboardFormat::Rtf,
+        ] {
             if let Ok(bytes) = self.read_local_format(fmt)
                 && !bytes.is_empty()
             {
@@ -546,7 +668,18 @@ impl ClipboardBackend for MacClipboardBackend {
             if ptr.is_null() {
                 return Ok(Bytes::new());
             }
-            Ok(Bytes::copy_from_slice(std::slice::from_raw_parts(ptr, len)))
+            let raw = std::slice::from_raw_parts(ptr, len);
+            if format == ClipboardFormat::Html {
+                let wrapped = html_to_cf_html(raw);
+                if wrapped.len() as u64 > format.max_bytes() {
+                    return Err(PlatformError::Native(
+                        format!("wrapped CF_HTML exceeds max bytes ({})", wrapped.len()).into(),
+                    ));
+                }
+                Ok(Bytes::from(wrapped))
+            } else {
+                Ok(Bytes::copy_from_slice(raw))
+            }
         }
     }
 
@@ -590,5 +723,35 @@ mod tests {
         assert_eq!(collected, payload);
         let _ = std::fs::remove_file(&file_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn cf_html_roundtrip_preserves_html_and_windows_offsets() {
+        let html = b"<p>Hello <b>AnyRemote</b></p>";
+        let cf = html_to_cf_html(html);
+        let text = std::str::from_utf8(&cf).unwrap();
+        assert!(text.starts_with("Version:0.9\r\n"));
+        assert!(
+            text.contains("<!--StartFragment--><p>Hello <b>AnyRemote</b></p><!--EndFragment-->")
+        );
+        // Converting CF_HTML back to HTML yields clean valid HTML without header lines.
+        let extracted = cf_html_to_html(&cf);
+        assert_eq!(
+            extracted,
+            b"<html><body><!--StartFragment--><p>Hello <b>AnyRemote</b></p><!--EndFragment--></body></html>"
+        );
+        // Plain HTML without Version: header passes through unchanged.
+        assert_eq!(cf_html_to_html(html), html);
+        // Already-wrapped CF_HTML is not double-wrapped.
+        assert_eq!(html_to_cf_html(&cf), cf);
+    }
+
+    #[test]
+    fn remote_clear_only_clears_pasteboard_when_remote_offer_still_owns_change_count() {
+        // Pasteboard holds our remote write at changeCount 10 -> allow clear.
+        assert!(should_clear_pasteboard_for_remote(Some(10), 10));
+        // Local user copied something (changeCount moved to 11, or suppressed is None) -> never clear!
+        assert!(!should_clear_pasteboard_for_remote(Some(10), 11));
+        assert!(!should_clear_pasteboard_for_remote(None, 11));
     }
 }

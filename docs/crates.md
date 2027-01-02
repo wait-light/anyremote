@@ -1,6 +1,6 @@
 # 可复用 crates
 
-正式版 `main` 采用双层授权：`crates/` 下 11 个独立可复用的公共基础 crate 继续采用 MIT，应用层（`apps/`、内部协议包 `crates/anyremote-session` 及 `tools/media-bench`）采用 `AGPL-3.0-only` 并提供单独商业授权。产品构建不读取 `research/`。基础库按状态归属形成单向依赖：Windows 控制复用平台无关的输入状态机；Windows 文本复用文本事务模型和控制库的强窗口身份；捕获和视频共同依赖图形设备与图像模型。当前没有执行 crates.io 发布。
+正式版 `main` 采用双层授权：`crates/` 下 11 个独立可复用的公共基础 crate 继续采用 MIT，应用层（`apps/`、`crates/` 下的内部产品 crate 及 `tools/media-bench`）采用 `AGPL-3.0-only` 并提供单独商业授权。产品构建不读取 `research/`。基础库按状态归属形成单向依赖：Windows 控制复用平台无关的输入状态机；Windows 文本复用文本事务模型和控制库的强窗口身份；捕获和视频共同依赖图形设备与图像模型。当前没有执行 crates.io 发布。
 
 | crate | 对应用层提供的能力 | 留给应用层的职责 |
 | --- | --- | --- |
@@ -24,7 +24,20 @@ Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D1
 
 这些包尚未发布，重命名后使用新包名和 Rust crate 路径，不保留旧名转发包。Terminal Demo 仍叫 `anyremote-terminal-demo`；它的服务名、socket 名及协议标识属于演示程序，不随基础库重命名。
 
-`anyremote-session` 是正式应用内部协议包，设置 `publish = false`，不属于上述公共基础库。它结合实际 QUIC 通道管理会话与附着状态，并由 `apps/windows-host` 和 `apps/debug-client` 使用。调试客户端直接展示协议调用、状态和可交互画面，入口见 [远程调试](remote-debug.md)。产品客户端可按 [Windows 客户端接入契约](windows-client-integration.md) 并行接入；公共库能力、host 接线与原生验收在该文档中分别列明。
+## 内部应用层 crate（`AGPL-3.0-only`，`publish = false`）
+
+除上述 11 个 MIT 公共基础库外，`crates/` 下还包含 6 个设置 `publish = false`、采用工作区 `AGPL-3.0-only` + 商业双授权的产品内部共享包，供跨平台客户端与宿主机复用：
+
+| crate | 职责与边界 | 主要消费方 |
+| --- | --- | --- |
+| `anyremote-session` | QUIC mTLS 会话传输、配对、线协议（控制/输入/`ARV2` 视频/`ARO2` 音频/`ARC1` 剪贴板）与附着状态 | `apps/windows-host`、`apps/debug-client`、`apps/desktop`、`anyremote-client-*`、`anyremote-host-*` |
+| `anyremote-audio-pipeline` | 平台无关的 48 kHz 立体声音频处理栈：`AudioReorder`（`ARO2` 去重重排与丢包计数）、`AudioStreamDecoder`（Opus/PCM 解码、PLC 与淡入）、`Opus10Packetizer`（统一 192 kbps CBR 240B 打包）、`SilenceGate`、`PcmQueue` 及 WSOLA `AdaptivePacer` | `apps/windows-audio-render`、`anyremote-client-macos`、`anyremote-host-macos` |
+| `anyremote-client-core` | 平台无关客户端核心状态机：`ClientCore`、`ClientInputBridge`、`Ime` 文本租约、`FrameQueue`（IDR 抢占与积压丢帧）、`directory_projection`、视口裁剪及 `platform` trait | `apps/debug-client`、`apps/desktop`、`anyremote-client-macos` |
+| `anyremote-host-core` | 平台无关宿主机策略与接口：`SessionAuthority`、`StaticRefinement` 静态帧渐进细化、`MediaPolicy` 与宿主错误/权限类型 | `apps/windows-host`、`apps/desktop`、`anyremote-host-macos` |
+| `anyremote-client-macos` | macOS 原生客户端运行时：VideoToolbox 硬解、Metal 渲染器（纹理复用/Alpha 缓存）、AppKit 窗口与 `NSTextInputClient` 原生 IME、CoreAudio SPSC 音频管线、剪贴板与睡眠/显示热插拔监控 | `apps/desktop`（macOS） |
+| `anyremote-host-macos` | macOS 原生被控宿主机：ScreenCaptureKit 采集、VideoToolbox 编码、CoreAudio 虚拟麦/系统音频、CGEvent/Virtual HID 输入注入、`MacSessionAuthority` 与应用启动目录 | `apps/desktop`（macOS） |
+
+`anyremote-session` 是正式应用内部协议包，设置 `publish = false`，不属于上述公共基础库。它结合实际 QUIC 通道管理会话与附着状态，并由 `apps/windows-host`、`apps/debug-client` 及 macOS 客户端/宿主机共同使用。调试客户端直接展示协议调用、状态和可交互画面，入口见 [远程调试](remote-debug.md)。产品客户端可按 [Windows 客户端接入契约](windows-client-integration.md) 并行接入；公共库能力、host 接线与原生验收在该文档中分别列明。
 
 `anyremote-windows-session` 只返回经验证的 Windows 登录身份与事实，不把 WTS 连接成功当作远端授权。`apps/windows-session-host` 协调特权连接和恢复日志，`apps/windows-session-provider` 与 `drivers/windows-remote-display` 承担平台接入，交互用户 `windows-host` 用 Windows Job 管理配置启动的 APP。它们属于应用层，不因每项内部状态而新增公共 crate。详细边界与入口见 [Windows 会话与 APP](windows-session.md)。
 

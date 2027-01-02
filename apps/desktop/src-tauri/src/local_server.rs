@@ -4,7 +4,15 @@
 //! `AnyRemoteServer` Windows System Service (native loopback-RDP exclusive
 //! virtual session hosting).
 
-use crate::{host::authorize, profiles::save_pairing_bundle_file};
+use crate::{
+    host::authorize,
+    local_server_types::{
+        ActivePairingView, AuthorizedClientView, CURRENT_CONFIG_SCHEMA_VERSION,
+        DEFAULT_LISTEN_ADDRESS, ExclusiveReadiness, LocalServerSnapshot, SERVER_CONFIG_FILE,
+        ServerConfig, ServerConfigDraft, SetupServiceDraft,
+    },
+    profiles::save_pairing_bundle_file,
+};
 use anyremote_session::{Identity, ServerTrust, format_pairing_uri, pairing::unix_now_ms};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -68,14 +76,11 @@ use windows::{
 
 const SERVICE_ROOT: &str = r"C:\ProgramData\AnyRemote\Server";
 const SERVICE_NAME: &str = "AnyRemoteServer";
-const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:24946";
-const SERVER_CONFIG_FILE: &str = "server-config.json";
 const HOST_STATUS_FILE: &str = "host-status.json";
 const SERVICE_STATUS_FILE: &str = "service-status.json";
 const INSTALLED_MANIFEST_FILE: &str = "installed-manifest.json";
 const SERVICE_COMMAND_FILE: &str = "service-command.json";
 const DISCONNECT_CLIENTS_SIGNAL: &str = "disconnect-clients.signal";
-const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
 const TIP_CLSID_INPROC_SUBKEY: &str =
     r"Software\Classes\CLSID\{E09D810A-12EB-4381-9A61-11E23AC0F66D}\InprocServer32";
 const HOST_BUNDLE_BINARIES: [&str; 4] = [
@@ -85,115 +90,43 @@ const HOST_BUNDLE_BINARIES: [&str; 4] = [
     "anyremote_windows_text_tip.dll",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServerConfig {
-    pub enabled: bool,
-    #[serde(default)]
-    pub server_name: String,
-    #[serde(default)]
-    pub listen_address: String,
-    pub allow_app_audio: bool,
-    #[serde(default = "default_true")]
-    pub allow_microphone: bool,
-    pub allow_clipboard_exchange: bool,
-    #[serde(default = "default_true")]
-    pub allow_passkey: bool,
-    #[serde(default)]
-    pub exclusive_user: Option<String>,
-    #[serde(default)]
-    pub exclusive_domain: Option<String>,
-    #[serde(default)]
-    pub owner_sid: Option<String>,
-    #[serde(default)]
-    pub direct_mode: bool,
-    #[serde(default)]
-    pub config_schema_version: u32,
-}
-
-impl ServerConfig {
-    fn default_server_name() -> String {
-        std::env::var("COMPUTERNAME")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Windows Host".to_owned())
+pub(crate) fn default_windows_server_config() -> ServerConfig {
+    let session_account = current_session_account();
+    let exclusive_user = session_account
+        .as_ref()
+        .map(|(user, _)| user.clone())
+        .or_else(|| {
+            std::env::var("USERNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let exclusive_domain = session_account
+        .as_ref()
+        .map(|(_, domain)| domain.clone())
+        .or_else(|| {
+            std::env::var("USERDOMAIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("COMPUTERNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    ServerConfig {
+        enabled: false,
+        server_name: String::new(),
+        listen_address: String::new(),
+        allow_app_audio: true,
+        allow_microphone: true,
+        allow_clipboard_exchange: true,
+        allow_passkey: true,
+        exclusive_user,
+        exclusive_domain,
+        owner_sid: current_user_sid().ok(),
+        direct_mode: false,
+        config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
     }
-
-    fn effective_server_name(&self) -> String {
-        let trimmed = self.server_name.trim();
-        if trimmed.is_empty() {
-            Self::default_server_name()
-        } else {
-            trimmed.to_owned()
-        }
-    }
-
-    fn effective_listen_address(&self) -> &str {
-        let trimmed = self.listen_address.trim();
-        if trimmed.is_empty() {
-            DEFAULT_LISTEN_ADDRESS
-        } else {
-            trimmed
-        }
-    }
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        let session_account = current_session_account();
-        let exclusive_user = session_account
-            .as_ref()
-            .map(|(user, _)| user.clone())
-            .or_else(|| {
-                std::env::var("USERNAME")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
-        let exclusive_domain = session_account
-            .as_ref()
-            .map(|(_, domain)| domain.clone())
-            .or_else(|| {
-                std::env::var("USERDOMAIN")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .or_else(|| {
-                std::env::var("COMPUTERNAME")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
-        Self {
-            enabled: false,
-            server_name: String::new(),
-            listen_address: String::new(),
-            allow_app_audio: true,
-            allow_microphone: true,
-            allow_clipboard_exchange: true,
-            allow_passkey: true,
-            exclusive_user,
-            exclusive_domain,
-            owner_sid: current_user_sid().ok(),
-            direct_mode: false,
-            config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServerConfigDraft {
-    pub enabled: bool,
-    pub server_name: String,
-    pub listen_address: String,
-    #[serde(default)]
-    pub exclusive_user: Option<String>,
-    #[serde(default)]
-    pub exclusive_domain: Option<String>,
-    #[serde(default)]
-    pub direct_mode: Option<bool>,
-    #[serde(default)]
-    pub auto_start_user_login: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -265,86 +198,10 @@ struct InstalledHostManifestRecord {
     tip_registered: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ActivePairingView {
-    pub code: String,
-    pub uri: String,
-    pub addresses: Vec<String>,
-    pub expires_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthorizedClientView {
-    pub id: String,
-    pub name: String,
-    pub fingerprint: String,
-    pub paired_at_ms: u64,
-    pub last_connected_at_ms: Option<u64>,
-    pub online: bool,
-    pub remote_address: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExclusiveReadiness {
-    pub service_installed: bool,
-    pub service_running: bool,
-    pub credential_configured: bool,
-    pub rds_service_available: bool,
-    pub rds_allowed: bool,
-    pub ready: bool,
-    pub host_binary_found: bool,
-    pub tip_registered: bool,
-    pub service_update_available: bool,
-    pub service_update_reasons: Vec<String>,
-    pub installed_host_version: Option<String>,
-    pub installed_host_build: Option<String>,
-    pub bundled_app_version: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalServerSnapshot {
-    pub config: ServerConfig,
-    pub default_server_name: String,
-    pub default_listen_address: &'static str,
-    pub session_account: Option<String>,
-    pub status: &'static str,
-    pub status_detail: String,
-    pub auto_start_user_login: bool,
-    pub server_fingerprint: String,
-    pub candidate_addresses: Vec<String>,
-    pub active_client_count: usize,
-    pub active_pairing: Option<ActivePairingView>,
-    pub authorized_clients: Vec<AuthorizedClientView>,
-    pub exclusive_readiness: ExclusiveReadiness,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetupServiceDraft {
-    #[serde(default)]
-    pub password: Option<String>,
-    #[serde(default)]
-    pub exclusive_user: Option<String>,
-    #[serde(default)]
-    pub exclusive_domain: Option<String>,
-    #[serde(default = "default_true")]
-    pub enable_rds: bool,
-    #[serde(default)]
-    pub auto_enable: bool,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VerifiedCredential {
     user: String,
     domain: String,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 struct CachedPairing {
@@ -1365,7 +1222,7 @@ impl LocalServer {
             return Ok(());
         }
 
-        let listen = config.effective_listen_address().to_owned();
+        let listen = config.effective_listen_address();
         let server_name = config.effective_server_name();
         {
             let mut guard = self.direct_host.lock().unwrap_or_else(|p| p.into_inner());
@@ -1655,7 +1512,7 @@ impl LocalServer {
             ("starting", String::new())
         };
 
-        let candidate_addresses = candidate_endpoints(effective_listen);
+        let candidate_addresses = candidate_endpoints(&effective_listen);
         let primary_addr = candidate_addresses
             .first()
             .cloned()
@@ -2022,7 +1879,7 @@ pub(crate) async fn export_local_pairing_bundle(
         return Ok(None);
     };
     let trust = server.open_trust(&effective_name)?;
-    let addresses = candidate_endpoints(config.effective_listen_address());
+    let addresses = candidate_endpoints(&config.effective_listen_address());
     let (_, bundle) = trust
         .issue_pairing_bundle(&device_name, addresses)
         .map_err(|e| format!("生成配对包失败：{e}"))?;
@@ -2349,7 +2206,7 @@ mod tests {
         );
         assert_eq!(cfg.effective_listen_address(), DEFAULT_LISTEN_ADDRESS);
 
-        let endpoints = candidate_endpoints(cfg.effective_listen_address());
+        let endpoints = candidate_endpoints(&cfg.effective_listen_address());
         assert!(
             endpoints.iter().all(|addr| addr.ends_with(":24946")),
             "default empty listen address must resolve to port 24946: {endpoints:?}"

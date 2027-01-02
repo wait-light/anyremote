@@ -19,6 +19,8 @@ pub mod nal;
 #[cfg(target_os = "macos")]
 pub mod runtime;
 #[cfg(target_os = "macos")]
+pub mod system_events;
+#[cfg(target_os = "macos")]
 pub mod videotoolbox;
 pub mod window;
 

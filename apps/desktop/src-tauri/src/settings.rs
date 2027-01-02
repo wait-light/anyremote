@@ -539,6 +539,13 @@ pub fn set_app_settings(
                 host.sync_microphone_device(change.view.microphone_device_id.clone());
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            use tauri::Manager as _;
+            if let Some(remotes) = app.try_state::<crate::macos_remote::MacRemotes>() {
+                remotes.sync_microphone_device(change.view.microphone_device_id.clone());
+            }
+        }
     }
     if change.language_changed {
         crate::launcher::refresh_tray_menu(&app);

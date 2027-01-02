@@ -549,10 +549,14 @@ impl Drop for VideoStreamAckReader {
 }
 
 /// Client-side persistent `ARV2` video stream receiver.
+///
+/// Can be used directly via [`Self::recv_frame`] / [`Self::ack_frame`], or
+/// split via [`Self::split`] so a dedicated receive task reads sequential
+/// frames without ever cancelling an in-progress `recv_frame` read while a
+/// companion ACK task writes 8-byte flow-control credits asynchronously.
 pub struct VideoStreamReceiver {
-    send: SendStream,
-    recv: RecvStream,
-    complete: bool,
+    reader: VideoStreamFrameReader,
+    acks: VideoStreamAckWriter,
 }
 
 impl VideoStreamReceiver {
@@ -560,24 +564,61 @@ impl VideoStreamReceiver {
         // Reverse 8-byte frame ACKs stay high priority alongside control/input.
         send.set_priority(0)?;
         Ok(Self {
-            send,
-            recv,
-            complete: false,
+            reader: VideoStreamFrameReader {
+                recv,
+                complete: false,
+            },
+            acks: VideoStreamAckWriter {
+                send,
+                complete: false,
+            },
         })
+    }
+
+    /// Splits into independent frame-reader and ACK-writer halves so callers
+    /// can acknowledge decoded frames concurrently without racing or cancelling
+    /// [`VideoStreamFrameReader::recv_frame`].
+    pub fn split(self) -> (VideoStreamFrameReader, VideoStreamAckWriter) {
+        (self.reader, self.acks)
     }
 
     /// Receive the next sequential video frame. Returns `Ok(None)` on clean
     /// stream FIN (e.g. when the server retires the attachment).
     pub async fn recv_frame(&mut self, frame_timeout: Duration) -> Result<Option<VideoFrame>> {
+        let frame = self.reader.recv_frame(frame_timeout).await?;
+        if frame.is_none() {
+            let _ = self.acks.send.finish();
+            self.acks.complete = true;
+        }
+        Ok(frame)
+    }
+
+    /// Acknowledge receipt of `mapping_id` back to the host for flow control.
+    pub async fn ack_frame(&mut self, mapping_id: u64) -> Result<()> {
+        self.acks.ack_frame(mapping_id).await
+    }
+}
+
+/// Receive half of a client-side persistent `ARV2` video stream reading sequential frames.
+pub struct VideoStreamFrameReader {
+    recv: RecvStream,
+    complete: bool,
+}
+
+impl VideoStreamFrameReader {
+    /// Receive the next sequential video frame. Returns `Ok(None)` on clean
+    /// stream FIN (e.g. when the server retires the attachment).
+    ///
+    /// Note: not cancel-safe across `.await` points; drive sequentially on its
+    /// own task rather than cancelling mid-frame inside `tokio::select!`.
+    pub async fn recv_frame(&mut self, frame_timeout: Duration) -> Result<Option<VideoFrame>> {
         ensure!(!frame_timeout.is_zero(), "frame timeout must be positive");
         let mut first = [0u8; 1];
         let Some(read) = self.recv.read(&mut first).await? else {
-            let _ = self.send.finish();
             self.complete = true;
             return Ok(None);
         };
         if read == 0 {
-            let _ = self.send.finish();
             self.complete = true;
             return Ok(None);
         }
@@ -590,18 +631,45 @@ impl VideoStreamReceiver {
         Ok(Some(frame))
     }
 
+    /// Marks the receive half cleanly completed.
+    pub fn finish(mut self) {
+        let _ = self.recv.stop(0u32.into());
+        self.complete = true;
+    }
+}
+
+impl Drop for VideoStreamFrameReader {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self.recv.stop(ABANDONED.into());
+        }
+    }
+}
+
+/// Send half of a client-side persistent `ARV2` video stream writing 8-byte frame ACKs.
+pub struct VideoStreamAckWriter {
+    send: SendStream,
+    complete: bool,
+}
+
+impl VideoStreamAckWriter {
     /// Acknowledge receipt of `mapping_id` back to the host for flow control.
     pub async fn ack_frame(&mut self, mapping_id: u64) -> Result<()> {
         self.send.write_all(&mapping_id.to_be_bytes()).await?;
         Ok(())
     }
+
+    /// Gracefully finishes the ACK reverse stream.
+    pub fn finish(mut self) {
+        let _ = self.send.finish();
+        self.complete = true;
+    }
 }
 
-impl Drop for VideoStreamReceiver {
+impl Drop for VideoStreamAckWriter {
     fn drop(&mut self) {
         if !self.complete {
             let _ = self.send.reset(ABANDONED.into());
-            let _ = self.recv.stop(ABANDONED.into());
         }
     }
 }

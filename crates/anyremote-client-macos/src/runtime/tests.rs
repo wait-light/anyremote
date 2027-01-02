@@ -7,6 +7,8 @@ fn embedded_client_spawns_snapshots_and_shuts_down_cleanly() {
         identity_path: PathBuf::from("/nonexistent/identity.json"),
         device_name: Some("MacBook-Test".into()),
         modifier_policy: ModifierPolicy::SwapCommandAndControl,
+        auto_reconnect: false,
+        microphone_device_id: None,
     };
     let client = MacEmbeddedClient::spawn(cfg, |_| {}).unwrap();
     assert!(client.is_alive());
@@ -231,4 +233,15 @@ fn desktop_to_window_and_reopen_desktop_switch_cleanly_in_client_core() {
         Command::AttachDesktop { display_id: 1 }
     ));
     assert_ne!(reopen_req.id, RequestId::new(1).unwrap());
+}
+
+#[test]
+fn reconnect_backoff_grows_exponentially_and_caps_at_30_seconds() {
+    assert_eq!(reconnect_backoff_delay(0), Duration::from_secs(1));
+    assert_eq!(reconnect_backoff_delay(1), Duration::from_secs(2));
+    assert_eq!(reconnect_backoff_delay(2), Duration::from_secs(4));
+    assert_eq!(reconnect_backoff_delay(3), Duration::from_secs(8));
+    assert_eq!(reconnect_backoff_delay(4), Duration::from_secs(15));
+    assert_eq!(reconnect_backoff_delay(5), Duration::from_secs(30));
+    assert_eq!(reconnect_backoff_delay(99), Duration::from_secs(30));
 }

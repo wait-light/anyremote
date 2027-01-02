@@ -46,6 +46,7 @@ struct QuadUniforms {
     crop: [f32; 4],
     alpha_crop: [f32; 4],
     ndc: [f32; 4],
+    uv_clamp: [f32; 4],
 }
 
 #[repr(C)]
@@ -95,6 +96,7 @@ struct QuadUniforms {
     float4 crop;
     float4 alpha_crop;
     float4 ndc;
+    float4 uv_clamp;
 };
 
 vertex VertexOut nv12_vertex(uint vid [[vertex_id]], constant QuadUniforms &u [[buffer(0)]]) {
@@ -125,12 +127,14 @@ vertex VertexOut nv12_vertex(uint vid [[vertex_id]], constant QuadUniforms &u [[
 
 inline float3 sample_bt709_rgb(
     float2 uv,
+    float4 uv_clamp,
     texture2d<float> tex_y,
     texture2d<float> tex_uv
 ) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 chroma_uv = clamp(uv, uv_clamp.xy, uv_clamp.zw);
     float y  = (tex_y.sample(s, uv).r - (16.0 / 255.0)) * (255.0 / 219.0);
-    float2 cbcr = tex_uv.sample(s, uv).rg - float2(128.0 / 255.0);
+    float2 cbcr = tex_uv.sample(s, chroma_uv).rg - float2(128.0 / 255.0);
     float cb = cbcr.x * (255.0 / 224.0);
     float cr = cbcr.y * (255.0 / 224.0);
 
@@ -142,20 +146,22 @@ inline float3 sample_bt709_rgb(
 
 fragment float4 nv12_fragment(
     VertexOut in [[stage_in]],
+    constant QuadUniforms &u [[buffer(0)]],
     texture2d<float> tex_y [[texture(0)]],
     texture2d<float> tex_uv [[texture(1)]]
 ) {
-    return float4(sample_bt709_rgb(in.uv, tex_y, tex_uv), 1.0);
+    return float4(sample_bt709_rgb(in.uv, u.uv_clamp, tex_y, tex_uv), 1.0);
 }
 
 fragment float4 nv12_alpha_fragment(
     VertexOut in [[stage_in]],
+    constant QuadUniforms &u [[buffer(0)]],
     texture2d<float> tex_y [[texture(0)]],
     texture2d<float> tex_uv [[texture(1)]],
     texture2d<float> tex_alpha [[texture(2)]]
 ) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float3 rgb = sample_bt709_rgb(in.uv, tex_y, tex_uv);
+    float3 rgb = sample_bt709_rgb(in.uv, u.uv_clamp, tex_y, tex_uv);
     float a = tex_alpha.sample(s, in.alpha_uv).r;
     return float4(rgb * a, a);
 }
@@ -419,6 +425,26 @@ impl Drop for MetalTextureCache {
     }
 }
 
+/// Maximum distinct R8 alpha planes retained across concurrent remote windows
+/// and popup surfaces sharing one `MetalRenderer`.
+const MAX_CACHED_ALPHA_TEXTURES: usize = 8;
+
+struct CachedAlphaTexture {
+    tex: ObjcObject,
+    width: usize,
+    height: usize,
+    fingerprint: u64,
+}
+
+fn hash_alpha_plane(width: usize, height: usize, alpha: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    width.hash(&mut hasher);
+    height.hash(&mut hasher);
+    alpha.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Shared Metal GPU device, command queue, zero-copy `CVMetalTextureCache`, and
 /// compiled BT.709 NV12 -> BGRA8Unorm (opaque & premultiplied alpha) pipelines.
 #[derive(Clone)]
@@ -428,6 +454,7 @@ pub struct MetalRenderer {
     pipeline_opaque: ObjcObject,
     pipeline_alpha: ObjcObject,
     cache: std::sync::Arc<MetalTextureCache>,
+    alpha_cache: std::sync::Arc<std::sync::Mutex<Vec<CachedAlphaTexture>>>,
 }
 
 impl fmt::Debug for MetalRenderer {
@@ -531,6 +558,9 @@ impl MetalRenderer {
             pipeline_opaque,
             pipeline_alpha,
             cache,
+            alpha_cache: std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+                MAX_CACHED_ALPHA_TEXTURES,
+            ))),
         })
     }
 
@@ -544,7 +574,8 @@ impl MetalRenderer {
         height: usize,
         alpha: &[u8],
     ) -> Result<ObjcObject, PlatformError> {
-        if alpha.len() < width * height {
+        let needed = width * height;
+        if alpha.len() < needed {
             return Err(metal_err(format!(
                 "alpha plane too small ({} < {}x{})",
                 alpha.len(),
@@ -552,8 +583,24 @@ impl MetalRenderer {
                 height
             )));
         }
+        let plane = &alpha[..needed];
+        let fingerprint = hash_alpha_plane(width, height, plane);
+        {
+            let mut cache = self.alpha_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = cache.iter().position(|entry| {
+                entry.width == width && entry.height == height && entry.fingerprint == fingerprint
+            }) {
+                // Promote hit to MRU (back) and skip MTLTexture allocation + upload.
+                let last = cache.len() - 1;
+                if pos != last {
+                    let entry = cache.remove(pos);
+                    cache.push(entry);
+                }
+                return Ok(cache[last].tex.clone());
+            }
+        }
         // SAFETY: Standard `MTLTextureDescriptor` + `newTextureWithDescriptor:` + `replaceRegion:...`.
-        unsafe {
+        let tex = unsafe {
             let desc_fn: unsafe extern "C" fn(
                 Id,
                 Sel,
@@ -600,11 +647,24 @@ impl MetalRenderer {
                 sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
                 region,
                 0,
-                alpha.as_ptr().cast(),
+                plane.as_ptr().cast(),
                 width,
             );
-            Ok(tex)
+            tex
+        };
+        {
+            let mut cache = self.alpha_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= MAX_CACHED_ALPHA_TEXTURES {
+                cache.remove(0);
+            }
+            cache.push(CachedAlphaTexture {
+                tex: tex.clone(),
+                width,
+                height,
+                fingerprint,
+            });
         }
+        Ok(tex)
     }
 
     /// Zero-copy renders an IOSurface-backed NV12 `CvPixelBuffer` (plus optional
@@ -786,10 +846,21 @@ impl MetalRenderer {
         } else {
             [-1.0, -1.0, 1.0, 1.0]
         };
+        // Inset chroma UV sampling by half a chroma texel inside the active crop
+        // so odd/padded NV12 macroblock borders never bleed color onto visible edges.
+        let half_uv_x = 0.5 / uv_w.max(1) as f32;
+        let half_uv_y = 0.5 / uv_h.max(1) as f32;
+        let uv_clamp = [
+            (crop_uv[0] + half_uv_x).min((crop_uv[0] + crop_uv[2]) * 0.5),
+            (crop_uv[1] + half_uv_y).min((crop_uv[1] + crop_uv[3]) * 0.5),
+            (crop_uv[2] - half_uv_x).max((crop_uv[0] + crop_uv[2]) * 0.5),
+            (crop_uv[3] - half_uv_y).max((crop_uv[1] + crop_uv[3]) * 0.5),
+        ];
         let quad = QuadUniforms {
             crop: crop_uv,
             alpha_crop: alpha_crop_uv,
             ndc: ndc_rect,
+            uv_clamp,
         };
 
         // SAFETY: Encode a single centered aspect-fit quad render pass into `target_texture`.
@@ -844,6 +915,13 @@ impl MetalRenderer {
                     set_vbytes(
                         encoder,
                         sel(c"setVertexBytes:length:atIndex:"),
+                        (&quad as *const QuadUniforms).cast(),
+                        std::mem::size_of::<QuadUniforms>(),
+                        0,
+                    );
+                    set_vbytes(
+                        encoder,
+                        sel(c"setFragmentBytes:length:atIndex:"),
                         (&quad as *const QuadUniforms).cast(),
                         std::mem::size_of::<QuadUniforms>(),
                         0,
@@ -968,6 +1046,7 @@ pub struct MetalLayerSurface {
     renderer: MetalRenderer,
     last_drawable_size: std::sync::Arc<std::sync::atomic::AtomicU64>,
     last_scale_bits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    last_opaque: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MetalLayerSurface {
@@ -991,6 +1070,7 @@ impl MetalLayerSurface {
             renderer,
             last_drawable_size: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_scale_bits: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_opaque: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(opaque)),
         };
         surface.configure(width, height, opaque);
         Ok(surface)
@@ -1016,9 +1096,25 @@ impl MetalLayerSurface {
             renderer,
             last_drawable_size: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_scale_bits: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_opaque: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(opaque)),
         };
         surface.configure(width, height, opaque);
         Ok(surface)
+    }
+
+    /// Dynamically updates `CAMetalLayer.opaque` only when transparency changes.
+    pub fn set_opaque(&self, opaque: bool) {
+        if self
+            .last_opaque
+            .swap(opaque, std::sync::atomic::Ordering::AcqRel)
+            == opaque
+        {
+            return;
+        }
+        // SAFETY: `self.layer` is a live `CAMetalLayer`.
+        unsafe {
+            msg_void_1_bool(self.layer.as_ptr(), sel(c"setOpaque:"), opaque);
+        }
     }
 
     fn configure(&self, width: u32, height: u32, opaque: bool) {
@@ -1105,6 +1201,7 @@ impl MetalLayerSurface {
     ) -> Result<PresentOutcome, PlatformError> {
         let _pool = AutoreleasePool::push();
         let start = Instant::now();
+        self.set_opaque(alpha.is_none_or(<[u8]>::is_empty));
         // SAFETY: `nextDrawable` is non-blocking because `allowsNextDrawableTimeout = NO`.
         let drawable = unsafe { msg_0(self.layer.as_ptr(), sel(c"nextDrawable")) };
         if drawable.is_null() {
@@ -1348,5 +1445,22 @@ mod tests {
                 &px[center..center + 4]
             );
         }
+    }
+
+    #[test]
+    fn alpha_texture_cache_retains_multiple_concurrent_window_planes_without_thrashing() {
+        let renderer = MetalRenderer::new().expect("real Metal GPU device available on macOS");
+        let alpha_a = vec![200u8; 64 * 48];
+        let alpha_b = vec![128u8; 80 * 60];
+
+        let tex_a1 = renderer.upload_alpha_texture(64, 48, &alpha_a).unwrap();
+        let tex_b1 = renderer.upload_alpha_texture(80, 60, &alpha_b).unwrap();
+        assert_ne!(tex_a1.as_ptr(), tex_b1.as_ptr());
+
+        // Alternating between two concurrent windows must reuse BOTH cached MTLTextures.
+        let tex_a2 = renderer.upload_alpha_texture(64, 48, &alpha_a).unwrap();
+        let tex_b2 = renderer.upload_alpha_texture(80, 60, &alpha_b).unwrap();
+        assert_eq!(tex_a1.as_ptr(), tex_a2.as_ptr());
+        assert_eq!(tex_b1.as_ptr(), tex_b2.as_ptr());
     }
 }

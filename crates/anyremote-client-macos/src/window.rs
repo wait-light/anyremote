@@ -3,7 +3,7 @@
 
 use anyremote_client_core::platform::{
     CursorShape, DisplayScale, EventLoopWaker, MappedWindowHost, PlatformError, SurfacePatch,
-    SurfaceSpec, VirtualRectPx,
+    SurfaceRectPx, SurfaceSpec, VirtualRectPx,
 };
 use std::{
     collections::HashMap,
@@ -149,6 +149,20 @@ impl MacWindowHost {
     pub fn sync_surface_layer_size(&self, id: MacSurfaceId) {
         if let Some(native) = self.surfaces.get(&id).and_then(|r| r.native.as_ref()) {
             native.sync_layer_drawable_size();
+        }
+    }
+
+    /// Synchronizes remote IME activation and surface-space caret anchor rect
+    /// with `id`'s hosted `AnyRemoteMetalView` (`NSTextInputClient` + `MacImeBridge`).
+    #[cfg(target_os = "macos")]
+    pub fn sync_surface_ime_context(
+        &self,
+        id: MacSurfaceId,
+        active: bool,
+        caret_in_surface: Option<SurfaceRectPx>,
+    ) {
+        if let Some(native) = self.surfaces.get(&id).and_then(|r| r.native.as_ref()) {
+            native.sync_ime_context(active, caret_in_surface);
         }
     }
 

@@ -130,6 +130,8 @@ fn exact_client_data_hash_and_consent_survive_without_an_authenticator() {
                 },
             )
             .unwrap();
+        #[cfg(not(windows))]
+        let _ = authorized;
         #[cfg(windows)]
         match authorized.into_native() {
             NativeRequest::Create(native) => {
@@ -303,6 +305,8 @@ fn valid_resident_preference_is_preserved_and_transport_constraints_reject() {
     set(&mut value, "webAuthNPara", options);
     let p = parsed(&value);
     let hash = p.summary().request_sha256;
+    #[cfg(not(windows))]
+    let _ = hash;
     #[cfg(windows)]
     match p
         .authorize(
@@ -637,6 +641,8 @@ fn real_windows11_rdpewa_envelopes_and_cred_protect_parse_cleanly() {
     });
     let parsed_create = parsed(&win11_create);
     let digest = parsed_create.summary().request_sha256;
+    #[cfg(not(windows))]
+    let _ = digest;
     #[cfg(windows)]
     match parsed_create
         .authorize(

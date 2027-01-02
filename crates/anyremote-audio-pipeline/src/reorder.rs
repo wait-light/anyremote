@@ -1,4 +1,6 @@
-//! Bounded sequence-order reordering for incoming remote APP audio packets.
+//! Bounded sequence-order reordering and `ARO2` deduplication for incoming
+//! remote audio packets.
+
 use anyremote_session::audio::{AudioPacket, AudioProfile};
 use std::collections::BTreeMap;
 
@@ -11,8 +13,8 @@ const STREAM_MAX_REORDER_PACKETS: usize = 8;
 /// up to 3 consecutive lost Wi-Fi packets recover bit-exactly before advancing.
 const DATAGRAM_MAX_REORDER_PACKETS: usize = 4;
 
-/// Reorders out-of-order remote audio packets within a bounded profile window
-/// before handing them to [`crate::AppDecoder`].
+/// Deduplicates redundant copies (such as `ARO2` `N-1`/`N-3` bursts) and
+/// reorders out-of-order remote audio packets within a bounded window.
 pub struct AudioReorder {
     max_reorder_packets: usize,
     next_expected: Option<u64>,
@@ -27,7 +29,7 @@ impl Default for AudioReorder {
 }
 
 impl AudioReorder {
-    /// Create a reorder buffer with an explicit maximum packet hold window.
+    /// Creates a reorder buffer with an explicit maximum packet hold window.
     pub fn new(max_reorder_packets: usize) -> Self {
         Self {
             max_reorder_packets: max_reorder_packets.max(1),
@@ -37,7 +39,7 @@ impl AudioReorder {
         }
     }
 
-    /// Create a reorder buffer sized for the negotiated audio transport profile.
+    /// Creates a reorder buffer sized for the negotiated audio transport profile.
     pub fn for_profile(profile: AudioProfile) -> Self {
         match profile {
             AudioProfile::Opus10 => Self::new(DATAGRAM_MAX_REORDER_PACKETS),
@@ -50,7 +52,9 @@ impl AudioReorder {
         self.skipped_packets
     }
 
-    /// Insert a received packet and return all ready packets in strict sequence order.
+    /// Inserts a received packet and returns all ready packets in strict sequence
+    /// order. Duplicate and already-played sequences (`seq < next_expected`)
+    /// are discarded immediately.
     pub fn push(&mut self, packet: AudioPacket) -> Vec<AudioPacket> {
         let seq = packet.header().sequence;
         let discontinuity = packet.header().discontinuity;
@@ -70,8 +74,8 @@ impl AudioReorder {
             self.next_expected = seq.checked_add(1);
         } else if discontinuity {
             // A discontinuity marks a fresh stream segment (e.g. resuming after
-            // silence). Do not hold the new audio for 30-40 ms waiting on a
-            // dropped pre-silence packet that will never arrive.
+            // SilenceGate pause). Flush immediately rather than holding new audio
+            // waiting on a dropped pre-silence packet.
             let stale_keys: Vec<u64> = self
                 .buffered
                 .range(..seq)
@@ -98,8 +102,6 @@ impl AudioReorder {
         } else {
             self.buffered.insert(seq, packet);
             let limit = self.max_reorder_packets;
-            // If the gap exceeded our bounded reorder window, skip the missing
-            // sequence(s) cleanly and advance to the oldest buffered packet.
             while self.buffered.len() > limit
                 || self.buffered.keys().next_back().is_some_and(|&max_seq| {
                     self.next_expected

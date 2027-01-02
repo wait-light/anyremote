@@ -1,6 +1,8 @@
 use super::*;
+use anyremote_audio_pipeline::MIN_TARGET_MS;
 use anyremote_session::audio::{
-    AudioProfile, OPUS_RED_MAGIC, PcmFrame, SESSION_AUDIO_ATTACHMENT, decode_opus_datagram_batch,
+    AudioProfile, OPUS_BYTES, OPUS_FRAMES, OPUS_RED_MAGIC, PcmFrame, PcmHeader,
+    SESSION_AUDIO_ATTACHMENT, decode_opus_datagram_batch,
 };
 use std::time::Duration;
 
@@ -144,20 +146,176 @@ fn opus_decoder_round_trips_48k_stereo_10ms_frame() {
 #[test]
 fn mac_audio_output_starts_accepts_bounded_pcm_and_disposes_cleanly() {
     let mut out = MacAudioOutput::new().expect("macOS AudioQueue output initialized");
+    assert!(!out.is_running(), "output must start paused at 0% idle CPU");
     out.set_muted(true);
     let silence = vec![0i16; 960];
     for _ in 0..20 {
         out.write_pcm(&silence).unwrap();
     }
-    assert!(out.ring.buffer.lock().unwrap().queue.frames() <= CAPACITY_FRAMES);
+    assert!(!out.is_running(), "muted output must stay paused");
 }
 
 #[test]
-fn mac_audio_input_lists_default_device() {
+fn mac_audio_output_auto_pauses_after_idle_silence_and_rebuilds_on_route_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeOutputDriver {
+        rt: Arc<OutputRtState>,
+        running: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        rebuilds: Arc<AtomicUsize>,
+        consumer: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeOutputDriver {
+        fn new(wakeups: Arc<AtomicUsize>, rebuilds: Arc<AtomicUsize>) -> Self {
+            let rt = Arc::new(OutputRtState {
+                spsc: spsc::SpscStereoRing::new(),
+                muted: AtomicBool::new(false),
+                stopping: AtomicBool::new(false),
+            });
+            let running = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let rt_bg = rt.clone();
+            let running_bg = running.clone();
+            let stop_bg = stop.clone();
+            let consumer = std::thread::spawn(move || {
+                let mut scratch = [[0i16; 2]; QUEUE_BUFFER_FRAMES];
+                while !stop_bg.load(Ordering::Acquire) {
+                    if running_bg.load(Ordering::Acquire) {
+                        wakeups.fetch_add(1, Ordering::AcqRel);
+                        let _ = rt_bg.spsc.pop_slice(&mut scratch);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            Self {
+                rt,
+                running,
+                stop,
+                rebuilds,
+                consumer: Some(consumer),
+            }
+        }
+    }
+
+    impl Drop for FakeOutputDriver {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.consumer.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl OutputQueueDriver for FakeOutputDriver {
+        fn rt(&self) -> &Arc<OutputRtState> {
+            &self.rt
+        }
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::Acquire)
+        }
+        fn start(&mut self) -> Result<(), PlatformError> {
+            self.running.store(true, Ordering::Release);
+            Ok(())
+        }
+        fn pause(&mut self) {
+            self.running.store(false, Ordering::Release);
+            self.rt.spsc.reset_when_stopped();
+        }
+        fn rebuild(&mut self, _muted: bool) -> Result<(), PlatformError> {
+            self.rebuilds.fetch_add(1, Ordering::AcqRel);
+            self.rt.spsc.reset_when_stopped();
+            Ok(())
+        }
+    }
+
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let driver = FakeOutputDriver::new(wakeups.clone(), rebuilds.clone());
+    let mut out = MacAudioOutput::from_driver(driver, Duration::from_millis(120), false).unwrap();
+    assert!(!out.is_running());
+
+    // Push 50 ms of active tone -> worker starts output & feeds SPSC lock-free.
+    let tone: Vec<i16> = (0..QUEUE_BUFFER_FRAMES as u64)
+        .flat_map(|i| {
+            let s = sine_sample(i);
+            [s, s]
+        })
+        .collect();
+    for _ in 0..5 {
+        out.write_pcm(&tone).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !out.is_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(out.is_running(), "output should start when audio arrives");
+
+    // Simulate a default output device / AirPods route change while playing.
+    out.trigger_route_change_for_test();
+    let rebuild_deadline = Instant::now() + Duration::from_secs(1);
+    while rebuilds.load(Ordering::Acquire) == 0 && Instant::now() < rebuild_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rebuilds.load(Ordering::Acquire), 1);
+    assert!(
+        out.is_running(),
+        "output must resume running after route rebuild"
+    );
+
+    // Wait past the 120 ms idle pause timeout -> output must auto-pause to 0 Hz wakeups.
+    let pause_deadline = Instant::now() + Duration::from_secs(2);
+    while out.is_running() && Instant::now() < pause_deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !out.is_running(),
+        "output must auto-pause after idle silence to eliminate 100 Hz wakeups"
+    );
+    let wakeups_at_pause = wakeups.load(Ordering::Acquire);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        wakeups.load(Ordering::Acquire),
+        wakeups_at_pause,
+        "paused output must incur zero audio callback wakeups"
+    );
+
+    // Subsequent audio resumes playback cleanly.
+    for _ in 0..5 {
+        out.write_pcm(&tone).unwrap();
+    }
+    let resume_deadline = Instant::now() + Duration::from_secs(1);
+    while !out.is_running() && Instant::now() < resume_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        out.is_running(),
+        "output must resume cleanly after idle pause"
+    );
+}
+
+#[test]
+fn mac_audio_input_enumerates_real_coreaudio_devices() {
     let input = MacAudioInput::new();
     let devices = input.list_input_devices().unwrap();
-    assert_eq!(devices.len(), 1);
-    assert!(devices[0].is_default);
+    let default_count = devices.iter().filter(|d| d.is_default).count();
+    assert!(
+        default_count <= 1,
+        "at most one default CoreAudio input device"
+    );
+    for dev in &devices {
+        assert!(!dev.id.trim().is_empty(), "device UID must be non-empty");
+        assert!(!dev.name.trim().is_empty(), "device name must be non-empty");
+    }
+    if let Some(first) = devices.first()
+        && default_count == 1
+    {
+        assert!(
+            first.is_default,
+            "default input device must be sorted first"
+        );
+    }
 }
 
 #[test]
@@ -423,7 +581,35 @@ fn output_buffer_prebuffers_cold_start_and_fades_on_underrun() {
     }
     assert!(buf.pacer.underruns() >= 1);
     assert!(buf.pacer.is_rebuffering());
-    assert!(buf.pacer.target_ms() > pacer::MIN_TARGET_MS);
+    assert!(buf.pacer.target_ms() > MIN_TARGET_MS);
+}
+
+#[test]
+fn mac_opus_encoder_emits_strict_240_byte_cbr_packets_for_session_wire() {
+    let mut enc = MacOpusEncoder::new(7).expect("MacOpusEncoder");
+    let tone: Vec<i16> = (0..960)
+        .flat_map(|i| {
+            let s = sine_sample(i);
+            [s, s]
+        })
+        .collect();
+    let packets = enc.push_pcm_48k_stereo(&tone).expect("encode mic tone");
+    assert_eq!(packets.len(), 2);
+    for (idx, pkt) in packets.iter().enumerate() {
+        let AudioPacket::Opus { header, payload } = pkt else {
+            panic!("expected Opus10 packet");
+        };
+        header.validate().expect("valid header");
+        assert_eq!(header.attachment, SESSION_MICROPHONE_ATTACHMENT);
+        assert_eq!(header.generation, 7);
+        assert_eq!(header.sequence, (idx + 1) as u64);
+        assert_eq!(header.frames, OPUS_FRAMES);
+        assert_eq!(
+            payload.len(),
+            OPUS_BYTES,
+            "microphone Opus10 packet must be exact 240B CBR"
+        );
+    }
 }
 
 #[test]
@@ -461,5 +647,99 @@ fn output_buffer_sustained_stream_with_jitter_has_zero_underruns() {
         buf.pacer.underruns(),
         0,
         "adaptive WSOLA buffer must absorb routine 20 ms jitter with zero underruns"
+    );
+}
+
+#[test]
+fn mac_audio_output_handles_repeated_lazy_start_pause_mute_and_resume() {
+    let mut output = MacAudioOutput::new().expect("CoreAudio AudioQueue output");
+    let pcm = vec![0i16; QUEUE_BUFFER_FRAMES * 2];
+    for _ in 0..3 {
+        output
+            .write_pcm(&pcm)
+            .expect("write_pcm should start or resume AudioQueue");
+        output.reset();
+    }
+    output.set_muted(true);
+    output
+        .write_pcm(&pcm)
+        .expect("muted write_pcm stays paused cleanly");
+    output.set_muted(false);
+    output
+        .write_pcm(&pcm)
+        .expect("unmuted write_pcm resumes AudioQueue cleanly");
+}
+
+#[test]
+fn output_worker_does_not_stuff_silence_into_spsc_during_cold_start_prebuffer() {
+    struct CapturingDriver {
+        rt: Arc<OutputRtState>,
+        running: bool,
+    }
+
+    impl OutputQueueDriver for CapturingDriver {
+        fn rt(&self) -> &Arc<OutputRtState> {
+            &self.rt
+        }
+        fn is_running(&self) -> bool {
+            self.running
+        }
+        fn start(&mut self) -> Result<(), PlatformError> {
+            self.running = true;
+            Ok(())
+        }
+        fn pause(&mut self) {
+            self.running = false;
+            self.rt.spsc.reset_when_stopped();
+        }
+        fn rebuild(&mut self, _muted: bool) -> Result<(), PlatformError> {
+            self.rt.spsc.reset_when_stopped();
+            Ok(())
+        }
+    }
+
+    let rt = Arc::new(OutputRtState {
+        spsc: spsc::SpscStereoRing::new(),
+        muted: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
+    });
+    let driver = CapturingDriver {
+        rt: rt.clone(),
+        running: false,
+    };
+    let mut out = MacAudioOutput::from_driver(driver, Duration::from_secs(5), false).unwrap();
+
+    let tone: Vec<i16> = (0..QUEUE_BUFFER_FRAMES as u64)
+        .flat_map(|i| {
+            let s = sine_sample(i + 20);
+            [s, s]
+        })
+        .collect();
+
+    // Only 10 ms arrived (< 40 ms prebuffer): worker must NOT start prematurely or
+    // stuff 20 ms of artificial silence into the SPSC ring.
+    out.write_pcm(&tone).unwrap();
+    std::thread::sleep(Duration::from_millis(12));
+    assert!(
+        !out.is_running() && rt.spsc.len() == 0,
+        "10 ms packet must wait for prebuffer instead of stuffing silence into SPSC"
+    );
+
+    // Deliver the remaining 30 ms -> prebuffer satisfied; first frames popped from
+    // SPSC must immediately carry real signal (no 20 ms leading zero block).
+    for _ in 0..3 {
+        out.write_pcm(&tone).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while (!out.is_running() || rt.spsc.len() < QUEUE_BUFFER_FRAMES) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(out.is_running());
+    let mut first_quantum = [[0i16; 2]; QUEUE_BUFFER_FRAMES];
+    let n = rt.spsc.pop_slice(&mut first_quantum);
+    assert_eq!(n, QUEUE_BUFFER_FRAMES);
+    assert!(
+        first_quantum.iter().any(|&[l, r]| l != 0 || r != 0),
+        "first SPSC quantum after prebuffer must contain real audio, not stuffed silence"
     );
 }

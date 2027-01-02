@@ -12,11 +12,9 @@ pub use packets::split_capture;
 #[cfg(windows)]
 mod codec;
 #[cfg(windows)]
+pub use anyremote_audio_pipeline::AudioReorder;
+#[cfg(windows)]
 pub use codec::{AppDecoder, AppEncoder};
-#[cfg(windows)]
-mod reorder;
-#[cfg(windows)]
-pub use reorder::AudioReorder;
 
 #[cfg(any(windows, test))]
 mod adaptive;

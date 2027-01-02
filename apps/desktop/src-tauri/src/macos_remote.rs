@@ -11,7 +11,11 @@ use crate::{
         RemoteCommands, RemoteDisplay, RemoteWindow, SessionAudioView, SessionMicrophoneView,
         TrayCatalogState, WindowThumbnail,
     },
-    profiles::{Profile, ProfileDraft, ProfileStore, RemoteAppearance},
+    profiles::{
+        InspectedCredential, PairProfileDraft, Profile, ProfileDraft, ProfileStore,
+        apply_bundle_defaults, choose_paired_profile_name, format_pairing_error,
+        inspect_credential_file, parse_pairing_target,
+    },
     window_layout_store::WindowLayoutStore,
 };
 use anyremote_client_core::{
@@ -26,12 +30,10 @@ use anyremote_client_macos::{
     MacGraphicsPipeline, MacSurfaceId, MacVideoPresenter, MacWindowHost, ModifierPolicy,
     session_cursor_to_platform,
 };
-use anyremote_session::{ImportedCredential, pair_online, parse_pairing_uri};
-use serde::{Deserialize, Serialize};
+use anyremote_session::pair_online;
 use std::{
     cell::RefCell,
     collections::HashMap,
-    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -39,35 +41,6 @@ use std::{
     },
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PairProfileDraft {
-    #[serde(default)]
-    pub name: String,
-    pub pairing_input: String,
-    #[serde(default)]
-    pub pairing_code: String,
-    #[serde(default = "default_auto_connect")]
-    pub auto_connect: bool,
-    #[serde(default = "default_auto_connect")]
-    pub allow_microphone: bool,
-    #[serde(default)]
-    pub appearance: Option<RemoteAppearance>,
-}
-
-fn default_auto_connect() -> bool {
-    true
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InspectedCredential {
-    pub path: PathBuf,
-    pub is_bundle: bool,
-    pub suggested_name: Option<String>,
-    pub suggested_address: Option<String>,
-}
 
 fn encode_rgba_artwork(width: u32, height: u32, rgba: &[u8]) -> Result<serde_json::Value, String> {
     use base64::Engine as _;
@@ -102,6 +75,8 @@ fn local_macos_device_name() -> String {
 struct ManagedSession {
     profile: Profile,
     client: Arc<MacEmbeddedClient>,
+    closed_attachments: Arc<Mutex<std::collections::HashSet<u64>>>,
+    superseded: Arc<AtomicBool>,
     last_error: Option<String>,
 }
 
@@ -109,6 +84,10 @@ struct SurfaceRoute {
     client: Arc<MacEmbeddedClient>,
     attachment: u64,
     is_root: bool,
+    /// For independent `TransientPopup` panels (`!is_root`), holds the popup's
+    /// pixel origin inside the root capture canvas (`[rel_l, rel_t]`) and the
+    /// root canvas dimensions (`[w, h]`) so clicks/moves map accurately.
+    popup_canvas_offset: Option<([i32; 2], [u32; 2])>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,8 +126,11 @@ fn view_event_surface(ev: &anyremote_client_macos::MacViewEvent) -> MacSurfaceId
     }
 }
 
+type PendingImeMap = HashMap<(String, u64), (bool, Option<SurfaceRectPx>)>;
+
 thread_local! {
     static MAIN_VIEWER: RefCell<Option<MainThreadViewer>> = const { RefCell::new(None) };
+    static PENDING_IME: RefCell<PendingImeMap> = RefCell::new(HashMap::new());
 }
 
 fn apply_cursor_on_main_thread(profile_id: &str, shape: &anyremote_session::CursorShape) {
@@ -249,8 +231,15 @@ fn present_on_main_thread(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&surface)
-                    .map(|r| (r.client.clone(), r.attachment, r.is_root));
-                if let Some((target, attachment, is_root)) = route {
+                    .map(|r| {
+                        (
+                            r.client.clone(),
+                            r.attachment,
+                            r.is_root,
+                            r.popup_canvas_offset,
+                        )
+                    });
+                if let Some((target, attachment, is_root, popup_offset)) = route {
                     if let anyremote_client_macos::MacViewEvent::CloseRequested { .. } = ev {
                         if is_root {
                             let _ = target.detach_attachment(attachment);
@@ -270,6 +259,48 @@ fn present_on_main_thread(
                         let _ = target.send_dropped_files(paths);
                         return;
                     }
+                    let ev = if let Some(([ox, oy], root_sz)) = popup_offset {
+                        match ev {
+                            anyremote_client_macos::MacViewEvent::PointerButton {
+                                surface,
+                                button,
+                                down,
+                                surface_px,
+                                ..
+                            } => anyremote_client_macos::MacViewEvent::PointerButton {
+                                surface,
+                                button,
+                                down,
+                                surface_px: [surface_px[0] + ox, surface_px[1] + oy],
+                                surface_size_px: root_sz,
+                            },
+                            anyremote_client_macos::MacViewEvent::PointerMove {
+                                surface,
+                                surface_px,
+                                ..
+                            } => anyremote_client_macos::MacViewEvent::PointerMove {
+                                surface,
+                                surface_px: [surface_px[0] + ox, surface_px[1] + oy],
+                                surface_size_px: root_sz,
+                            },
+                            anyremote_client_macos::MacViewEvent::Scroll {
+                                surface,
+                                delta,
+                                phase,
+                                surface_px,
+                                ..
+                            } => anyremote_client_macos::MacViewEvent::Scroll {
+                                surface,
+                                delta,
+                                phase,
+                                surface_px: [surface_px[0] + ox, surface_px[1] + oy],
+                                surface_size_px: root_sz,
+                            },
+                            other => other,
+                        }
+                    } else {
+                        ev
+                    };
                     let _ = target.send_attachment_view_event(attachment, ev);
                 }
             });
@@ -364,7 +395,13 @@ fn present_on_main_thread(
                 has_layer
             );
             viewer.surfaces.insert(key.clone(), id);
-            viewer.surface_groups.insert(key, app_group);
+            viewer.surface_groups.insert(key.clone(), app_group);
+            let cached_ime = PENDING_IME.with(|cell| cell.borrow().get(&key).copied());
+            if let Some((active, caret_in_surface)) = cached_ime {
+                viewer
+                    .host
+                    .sync_surface_ime_context(id, active, caret_in_surface);
+            }
             viewer
                 .surface_clients
                 .lock()
@@ -375,6 +412,7 @@ fn present_on_main_thread(
                         client: client.clone(),
                         attachment: decoded.header.attachment,
                         is_root: true,
+                        popup_canvas_offset: None,
                     },
                 );
             // `create_surface` synchronously makes the new window key before its
@@ -449,6 +487,14 @@ fn present_on_main_thread(
                             ..Default::default()
                         },
                     );
+                    if let Some(route) = viewer
+                        .surface_clients
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&sid)
+                    {
+                        route.popup_canvas_offset = Some(([rel_l, rel_t], [w, h]));
+                    }
                     sid
                 } else {
                     let pspec = SurfaceSpec {
@@ -476,6 +522,7 @@ fn present_on_main_thread(
                                 client: client.clone(),
                                 attachment: decoded.header.attachment,
                                 is_root: false,
+                                popup_canvas_offset: Some(([rel_l, rel_t], [w, h])),
                             },
                         );
                     sid
@@ -540,13 +587,23 @@ fn present_on_main_thread(
             viewer.last_geoms.insert(surface_id, geom);
         }
 
-        if let Err(err) = viewer
+        let present_res = viewer
             .presenter
-            .present_batch(&decoded.header, &decoded.frame, &targets)
-        {
-            diagnostic!("macOS present_batch failed: {err:?}");
-        }
+            .present_batch(&decoded.header, &decoded.frame, &targets);
         viewer.last_frames.insert(surface_id, decoded);
+        match present_res {
+            Ok(anyremote_client_core::platform::PresentOutcome::Busy { will_wake: false }) => {
+                // Swapchain had all 3 drawables in flight; schedule one deferred
+                // main-thread repaint so the latest static frame is never lost.
+                let _ = app_handle.run_on_main_thread(move || {
+                    repaint_surface_on_main_thread(surface_id);
+                });
+            }
+            Ok(_) => {}
+            Err(err) => {
+                diagnostic!("macOS present_batch failed: {err:?}");
+            }
+        }
     });
 }
 
@@ -576,7 +633,63 @@ fn focus_attachment_surface(profile_id: &str, attachment: u64) {
     });
 }
 
+fn sync_attachment_ime_context_on_main_thread(
+    profile_id: &str,
+    attachment: u64,
+    active: bool,
+    caret_in_surface: Option<SurfaceRectPx>,
+) {
+    let key = (profile_id.to_owned(), attachment);
+    PENDING_IME.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if active {
+            map.insert(key.clone(), (true, caret_in_surface));
+        } else {
+            map.remove(&key);
+        }
+    });
+    MAIN_VIEWER.with(|cell| {
+        if let Some(viewer) = cell.borrow_mut().as_mut()
+            && let Some(&id) = viewer.surfaces.get(&key)
+        {
+            viewer
+                .host
+                .sync_surface_ime_context(id, active, caret_in_surface);
+        }
+    });
+}
+
+fn sync_profile_display_layers_on_main_thread(profile_id: &str) {
+    MAIN_VIEWER.with(|cell| {
+        if let Some(viewer) = cell.borrow_mut().as_mut() {
+            let ids: Vec<MacSurfaceId> = viewer
+                .surfaces
+                .iter()
+                .filter_map(|((pid, _), &sid)| (pid == profile_id).then_some(sid))
+                .collect();
+            for sid in ids {
+                viewer.host.sync_surface_layer_size(sid);
+                if let Some(decoded) = viewer.last_frames.get(&sid) {
+                    let target = PresentTarget {
+                        surface: sid,
+                        crop: root_surface_crop(&decoded.header),
+                        alpha_composed: decoded.frame.has_alpha,
+                    };
+                    let _ =
+                        viewer
+                            .presenter
+                            .present_batch(&decoded.header, &decoded.frame, &[target]);
+                }
+            }
+        }
+    });
+}
+
 fn close_attachment_surface(profile_id: &str, attachment: u64) {
+    PENDING_IME.with(|cell| {
+        cell.borrow_mut()
+            .remove(&(profile_id.to_owned(), attachment));
+    });
     MAIN_VIEWER.with(|cell| {
         if let Some(viewer) = cell.borrow_mut().as_mut() {
             let key = (profile_id.to_owned(), attachment);
@@ -632,6 +745,9 @@ fn close_attachment_surface(profile_id: &str, attachment: u64) {
 }
 
 fn close_profile_surfaces(profile_id: &str) {
+    PENDING_IME.with(|cell| {
+        cell.borrow_mut().retain(|(pid, _), _| pid != profile_id);
+    });
     MAIN_VIEWER.with(|cell| {
         if let Some(viewer) = cell.borrow_mut().as_mut() {
             let stale: Vec<(String, u64)> = viewer
@@ -694,6 +810,7 @@ fn close_profile_surfaces(profile_id: &str) {
 }
 
 fn shutdown_main_thread_viewer() {
+    PENDING_IME.with(|cell| cell.borrow_mut().clear());
     MAIN_VIEWER.with(|cell| {
         if let Some(mut viewer) = cell.borrow_mut().take() {
             viewer
@@ -784,7 +901,9 @@ impl MacRemotes {
             let backend_id = entry.profile.id.clone();
             let mut close_apps = std::collections::BTreeMap::new();
             for app_info in &snap.apps {
-                let ui_app_id = format!("{backend_id}::app::{}", app_info.app_id);
+                // Match `anyremote_client_core::directory_projection::project_remote_directory`
+                // (`{backend_id}-app-{app_id}`) so UI close buttons resolve cleanly.
+                let ui_app_id = format!("{backend_id}-app-{}", app_info.app_id);
                 close_apps.insert(
                     ui_app_id,
                     format!("{backend_id}::close-app::{}", app_info.app_id),
@@ -830,7 +949,7 @@ impl MacRemotes {
                 session_microphone: Some(SessionMicrophoneView {
                     supported: snap.session_mic_supported,
                     allowed: entry.profile.allow_microphone,
-                    demanded: false,
+                    demanded: snap.session_mic_demanded,
                     capturing: snap.session_mic_capturing,
                     error: None,
                 }),
@@ -917,11 +1036,16 @@ impl MacRemotes {
         connect_now: bool,
     ) -> Result<(), String> {
         let address = profile.address;
+        let microphone_device_id = app
+            .try_state::<crate::settings::AppSettings>()
+            .and_then(|s| s.microphone_device_id());
         let config = MacClientConfig {
             address,
             identity_path: profile.identity_path.clone(),
-            device_name: Some("macOS".into()),
+            device_name: Some(local_macos_device_name()),
             modifier_policy: ModifierPolicy::SwapCommandAndControl,
+            auto_reconnect: profile.auto_connect,
+            microphone_device_id,
         };
         let app_handle = app.clone();
         let profile_id = profile.id.clone();
@@ -933,11 +1057,26 @@ impl MacRemotes {
             Arc::new(Mutex::new(HashMap::new()));
         let closed_attachments: Arc<Mutex<std::collections::HashSet<u64>>> =
             Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let closed_attachments_session = closed_attachments.clone();
+        let superseded = Arc::new(AtomicBool::new(false));
+        let superseded_session = superseded.clone();
         let present_scheduled = Arc::new(AtomicBool::new(false));
 
         let client = Arc::new(
-            MacEmbeddedClient::spawn(config, move |event| match event {
+            MacEmbeddedClient::spawn(config, move |event| {
+                if superseded.load(Ordering::Acquire) {
+                    return;
+                }
+                match event {
                 MacEmbeddedEvent::Directory(dir) => {
+                    if dir.connected
+                        && let Some(entry) = sessions_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_mut(&profile_id)
+                    {
+                        entry.last_error = None;
+                    }
                     diagnostic!(
                         "macOS remote {} directory: connected={} remote_allowed={} apps={} windows={} displays={} launchers={}",
                         profile_id,
@@ -986,9 +1125,13 @@ impl MacRemotes {
                         let queue = pending_frames.clone();
                         let closed = closed_attachments.clone();
                         let scheduled = present_scheduled.clone();
+                        let superseded_present = superseded.clone();
                         if app_handle
                             .run_on_main_thread(move || {
                                 scheduled.store(false, Ordering::Release);
+                                if superseded_present.load(Ordering::Acquire) {
+                                    return;
+                                }
                                 let batch: Vec<MacDecodedFrame> = {
                                     let mut map = queue.lock().unwrap_or_else(|e| e.into_inner());
                                     map.drain().map(|(_, frame)| frame).collect()
@@ -1073,6 +1216,27 @@ impl MacRemotes {
                         }),
                     );
                 }
+                MacEmbeddedEvent::ImeContextChanged {
+                    attachment,
+                    active,
+                    caret_in_surface,
+                } => {
+                    let pid = profile_id.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        sync_attachment_ime_context_on_main_thread(
+                            &pid,
+                            attachment,
+                            active,
+                            caret_in_surface,
+                        );
+                    });
+                }
+                MacEmbeddedEvent::DisplayChanged => {
+                    let pid = profile_id.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        sync_profile_display_layers_on_main_thread(&pid);
+                    });
+                }
                 MacEmbeddedEvent::Disconnected(reason) => {
                     diagnostic!("macOS remote {} disconnected: {}", profile_id, reason);
                     closed_attachments
@@ -1103,25 +1267,43 @@ impl MacRemotes {
                         }),
                     );
                 }
-            })
+            }})
             .map_err(|e| format!("{e:#}"))?,
         );
         *client_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
 
-        if connect_now {
-            client.connect().map_err(|e| format!("{e:#}"))?;
-        }
-        self.sessions
+        // Retire any previous session for this profile BEFORE connecting the
+        // replacement so the old session's async Disconnected / DecodedFrame
+        // callbacks cannot close the new session's windows or overwrite its error.
+        let replaced = self
+            .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 profile.id.clone(),
                 ManagedSession {
-                    profile,
-                    client,
+                    profile: profile.clone(),
+                    client: client.clone(),
+                    closed_attachments: closed_attachments_session,
+                    superseded: superseded_session,
                     last_error: None,
                 },
             );
+        if let Some(old) = replaced {
+            old.superseded.store(true, Ordering::Release);
+            let _ = old.client.disconnect();
+            let pid_close = profile.id;
+            let _ = app.run_on_main_thread(move || {
+                close_profile_surfaces(&pid_close);
+            });
+        }
+        let _ = client.set_session_audio(profile.allow_audio);
+        if profile.allow_microphone {
+            let _ = client.set_microphone(true);
+        }
+        if connect_now {
+            client.connect().map_err(|e| format!("{e:#}"))?;
+        }
         Self::sync_host_directory(app, &self.sessions);
         Ok(())
     }
@@ -1169,10 +1351,12 @@ impl MacRemotes {
     }
 
     pub(crate) fn set_session_audio(&self, profile_id: &str, enabled: bool) -> Result<(), String> {
-        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        self.store.set_allow_audio(profile_id, enabled)?;
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = guard
-            .get(profile_id)
+            .get_mut(profile_id)
             .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+        session.profile.allow_audio = enabled;
         session
             .client
             .set_session_audio(enabled)
@@ -1184,14 +1368,23 @@ impl MacRemotes {
         profile_id: &str,
         enabled: bool,
     ) -> Result<(), String> {
-        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        self.store.set_allow_microphone(profile_id, enabled)?;
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = guard
-            .get(profile_id)
+            .get_mut(profile_id)
             .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+        session.profile.allow_microphone = enabled;
         session
             .client
             .set_microphone(enabled)
             .map_err(|e| format!("{e:#}"))
+    }
+
+    pub(crate) fn sync_microphone_device(&self, device_id: Option<String>) {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for session in guard.values() {
+            let _ = session.client.set_microphone_device(device_id.clone());
+        }
     }
 
     pub(crate) fn close_window_by_ui_id(&self, ui_window_id: &str) -> Result<(), String> {
@@ -1345,18 +1538,14 @@ impl MacRemotes {
         mode: &str,
         target_id: Option<u64>,
     ) -> Result<(), String> {
-        let client = {
+        let (client, closed_attachments) = {
             let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(profile_id)
-                .map(|s| s.client.clone())
+                .map(|s| (s.client.clone(), s.closed_attachments.clone()))
                 .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?
         };
         let snap = client.snapshot();
-        let pid_owned = profile_id.to_owned();
-        let _ = app.run_on_main_thread(move || {
-            close_profile_surfaces(&pid_owned);
-        });
         match mode {
             "desktop" => {
                 let display_id = target_id
@@ -1368,6 +1557,29 @@ impl MacRemotes {
                             .map(|d| d.display_id)
                     })
                     .ok_or_else(|| "remote host has no available displays".to_owned())?;
+                let to_close: Vec<u64> = snap
+                    .attachments
+                    .iter()
+                    .filter(|att| {
+                        !matches!(
+                            att.target,
+                            anyremote_session::ViewTarget::Desktop { display_id: d } if d == display_id
+                        )
+                    })
+                    .map(|att| att.id)
+                    .collect();
+                if !to_close.is_empty() {
+                    let mut retired = closed_attachments.lock().unwrap_or_else(|e| e.into_inner());
+                    for &att_id in &to_close {
+                        retired.insert(att_id);
+                    }
+                    let pid_owned = profile_id.to_owned();
+                    let _ = app.run_on_main_thread(move || {
+                        for att_id in to_close {
+                            close_attachment_surface(&pid_owned, att_id);
+                        }
+                    });
+                }
                 client
                     .open_display(display_id)
                     .map_err(|e| format!("{e:#}"))
@@ -1376,6 +1588,24 @@ impl MacRemotes {
                 let window_id = target_id
                     .or_else(|| snap.windows.first().map(|w| w.window_id))
                     .ok_or_else(|| "remote host has no visible windows".to_owned())?;
+                let to_close: Vec<u64> = snap
+                    .attachments
+                    .iter()
+                    .filter(|att| att.target.window_id() != Some(window_id))
+                    .map(|att| att.id)
+                    .collect();
+                if !to_close.is_empty() {
+                    let mut retired = closed_attachments.lock().unwrap_or_else(|e| e.into_inner());
+                    for &att_id in &to_close {
+                        retired.insert(att_id);
+                    }
+                    let pid_owned = profile_id.to_owned();
+                    let _ = app.run_on_main_thread(move || {
+                        for att_id in to_close {
+                            close_attachment_surface(&pid_owned, att_id);
+                        }
+                    });
+                }
                 client.open_window(window_id).map_err(|e| format!("{e:#}"))
             }
             other => Err(format!(
@@ -1401,6 +1631,7 @@ impl MacRemotes {
         shutdown_main_thread_viewer();
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         for (_, session) in guard.drain() {
+            session.superseded.store(true, Ordering::Release);
             let _ = session.client.disconnect();
         }
     }
@@ -1424,17 +1655,9 @@ pub(crate) fn save_remote_profile(
     mut draft: ProfileDraft,
 ) -> Result<Profile, String> {
     authorize(&view, None)?;
-    if let Ok(ImportedCredential::Bundle(bundle)) = ImportedCredential::load(&draft.identity_path) {
-        if draft.name.trim().is_empty() {
-            draft.name = bundle.name;
-        }
-        if draft.address.trim().is_empty()
-            && let Some(first_addr) = bundle.addresses.first()
-        {
-            draft.address = first_addr.clone();
-        }
-        draft.identity_path = remotes.store_managed_identity(&bundle.identity)?;
-    }
+    apply_bundle_defaults(&mut draft, |identity| {
+        remotes.store_managed_identity(identity)
+    })?;
     let saved = remotes
         .store
         .save(id.as_deref(), draft, |_| Ok(()))
@@ -1458,6 +1681,7 @@ pub(crate) fn remove_remote_profile(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id)
     {
+        session.superseded.store(true, Ordering::Release);
         let _ = session.client.disconnect();
     }
     let pid_close = id.clone();
@@ -1534,21 +1758,7 @@ pub(crate) async fn inspect_remote_identity(
     path: PathBuf,
 ) -> Result<InspectedCredential, String> {
     authorize(&view, None)?;
-    match ImportedCredential::load(&path) {
-        Ok(ImportedCredential::Bundle(bundle)) => Ok(InspectedCredential {
-            path,
-            is_bundle: true,
-            suggested_name: Some(bundle.name),
-            suggested_address: bundle.addresses.into_iter().next(),
-        }),
-        Ok(ImportedCredential::Identity(_)) => Ok(InspectedCredential {
-            path,
-            is_bundle: false,
-            suggested_name: None,
-            suggested_address: None,
-        }),
-        Err(error) => Err(format!("无法读取该文件：{error}")),
-    }
+    inspect_credential_file(path)
 }
 
 #[tauri::command]
@@ -1580,67 +1790,28 @@ pub(crate) async fn pair_remote_profile(
     draft: PairProfileDraft,
 ) -> Result<Profile, String> {
     authorize(&view, None)?;
-    let input = draft.pairing_input.trim();
-    let (address, expected_fp, code, uri_name) = if input
-        .to_ascii_lowercase()
-        .starts_with("anyremote://pair?")
-    {
-        let parsed = parse_pairing_uri(input).map_err(|e| e.to_string())?;
-        (
-            parsed.address,
-            parsed.server_fingerprint,
-            parsed.code,
-            parsed.name,
-        )
-    } else {
-        let address: SocketAddr = input
-            .parse()
-            .ok()
-            .filter(|addr: &SocketAddr| addr.port() != 0)
-            .ok_or("请输入有效的连接地址（例如 192.168.1.10:24946）或粘贴 anyremote://pair?... 配对链接。")?;
-        let code = if !draft.pairing_code.trim().is_empty() {
-            draft.pairing_code.trim().to_owned()
-        } else {
-            return Err("请输入被控端显示的 12 位一次性配对码。".into());
-        };
-        (address, None, code, None)
-    };
+    let target = parse_pairing_target(&draft)?;
 
     let paired = pair_online(
-        address,
-        &code,
-        expected_fp.as_deref(),
+        target.address,
+        &target.code,
+        target.expected_fingerprint.as_deref(),
         &local_macos_device_name(),
     )
     .await
-    .map_err(|error| {
-        let detail = format!("{error:#}");
-        let lower = detail.to_ascii_lowercase();
-        if lower.contains("protocol version mismatch")
-            || lower.contains("no application protocol")
-            || lower.contains("peer doesn't support any known protocol")
-            || lower.contains("error 120")
-        {
-            "与宿主机配对协议版本不兼容，请将客户端与宿主机升级到一致版本后重试。".to_owned()
-        } else {
-            detail
-        }
-    })?;
+    .map_err(format_pairing_error)?;
 
     let identity_path = remotes.store_managed_identity(&paired.identity)?;
-    let chosen_name = if !draft.name.trim().is_empty() {
-        draft.name.trim().to_owned()
-    } else if let Some(name) = uri_name.filter(|s| !s.trim().is_empty()) {
-        name
-    } else if !paired.server_name.trim().is_empty() {
-        paired.server_name
-    } else {
-        address.to_string()
-    };
+    let chosen_name = choose_paired_profile_name(
+        &draft.name,
+        target.uri_name,
+        paired.server_name,
+        target.address,
+    );
 
     let profile_draft = ProfileDraft {
         name: chosen_name,
-        address: address.to_string(),
+        address: target.address.to_string(),
         identity_path,
         auto_connect: draft.auto_connect,
         allow_microphone: draft.allow_microphone,

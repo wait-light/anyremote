@@ -337,12 +337,19 @@ mod native {
 
     pub(super) fn post_mouse_move(
         point: [f64; 2],
-        left_drag: bool,
+        drag_button: Option<Button>,
         event_number: Option<i64>,
     ) -> Result<(), HostError> {
         ensure_accessibility()?;
-        // kCGEventMouseMoved = 5, kCGEventLeftMouseDragged = 6
-        let ev_type = if left_drag { 6u32 } else { 5u32 };
+        // kCGEventMouseMoved = 5, LeftDragged = 6, RightDragged = 7, OtherDragged = 27
+        let (ev_type, cg_btn) = match drag_button {
+            None => (5u32, 0u32),
+            Some(Button::Left) => (6u32, 0u32),
+            Some(Button::Right) => (7u32, 1u32),
+            Some(Button::Middle) => (27u32, 2u32),
+            Some(Button::X1) => (27u32, 3u32),
+            Some(Button::X2) => (27u32, 4u32),
+        };
         let cg_pt = CGPoint {
             x: point[0],
             y: point[1],
@@ -351,11 +358,11 @@ mod native {
         // SAFETY: Warps the WindowServer cursor when not dragging (so Menu Bar
         // and Dock hover/hit-testing track the pointer) and posts a matching motion CGEvent.
         unsafe {
-            if !left_drag {
+            if drag_button.is_none() {
                 let _ = CGWarpMouseCursorPosition(cg_pt);
                 let _ = CGAssociateMouseAndMouseCursorPosition(true);
             }
-            let ev = CGEventCreateMouseEvent(src, ev_type, cg_pt, 0);
+            let ev = CGEventCreateMouseEvent(src, ev_type, cg_pt, cg_btn);
             if !src.is_null() {
                 CFRelease(src);
             }
@@ -373,22 +380,36 @@ mod native {
         Ok(())
     }
 
+    pub(super) fn wheel_delta_to_pixels(delta: i32) -> i32 {
+        if delta == 0 {
+            return 0;
+        }
+        let scaled = (f64::from(delta) * 0.3).round() as i32;
+        if scaled == 0 {
+            delta.signum()
+        } else {
+            scaled.clamp(-360, 360)
+        }
+    }
+
     pub(super) fn post_scroll(delta: i32, horizontal: bool) -> Result<(), HostError> {
         ensure_accessibility()?;
         if delta == 0 {
             return Ok(());
         }
-        // kCGScrollEventUnitLine = 1; preserve sign for small touchpad/high-res wheel deltas.
-        let lines = if delta > 0 {
-            (delta / 40).clamp(1, 32)
+        // kCGScrollEventUnitPixel = 0 preserves smooth trackpad scrolling instead of
+        // jumping a full line per pixel; negate horizontal axis to convert Win32
+        // `WM_MOUSEHWHEEL` (positive = right) to CoreGraphics (positive = left).
+        let pixels = wheel_delta_to_pixels(delta);
+        let (v, h) = if horizontal {
+            (0, -pixels)
         } else {
-            (delta / 40).clamp(-32, -1)
+            (pixels, 0)
         };
-        let (v, h) = if horizontal { (0, lines) } else { (lines, 0) };
         let src = create_event_source();
         // SAFETY: Calls non-variadic `CGEventCreateScrollWheelEvent2` and posts/releases it.
         unsafe {
-            let ev = CGEventCreateScrollWheelEvent2(src, 1, 2, v, h, 0);
+            let ev = CGEventCreateScrollWheelEvent2(src, 0, 2, v, h, 0);
             if !src.is_null() {
                 CFRelease(src);
             }
@@ -528,6 +549,7 @@ pub struct MacInputInjector {
     cursor_pt: [f64; 2],
     cursor_initialized: bool,
     last_click_at: Option<std::time::Instant>,
+    last_click_button: Option<Button>,
     last_click_pt: [f64; 2],
     click_state: i64,
     mouse_event_number: i64,
@@ -592,28 +614,31 @@ impl MacInputInjector {
             || (self.cursor_pt[1] - point_pt[1]).abs() > 0.25
     }
 
-    pub fn move_pointer(&mut self, point_pt: [f64; 2], left_drag: bool) -> Result<(), HostError> {
+    pub fn move_pointer(
+        &mut self,
+        point_pt: [f64; 2],
+        drag_button: Option<Button>,
+    ) -> Result<(), HostError> {
         let moved = self.pointer_changed(point_pt);
         self.cursor_pt = point_pt;
         self.cursor_initialized = true;
-        if !left_drag && !moved {
+        if drag_button.is_none() && !moved {
             // Skip redundant `CGWarpMouseCursorPosition` + `MouseMoved` right before a
             // click when the cursor is already hovering at the target coordinates.
             return Ok(());
         }
-        // Always inject absolute `CGWarpMouseCursorPosition` + `CGEventLeftMouseDragged`
-        // during drags instead of relative HID deltas so macOS pointer acceleration never
-        // causes cursor drift while selecting text or dragging inside a window.
-        let drag_event_number = left_drag
-            .then(|| self.button_event_numbers[Button::Left as usize])
+        // Always inject absolute `CGEvent*MouseDragged` during drags instead of
+        // relative HID deltas so macOS pointer acceleration never causes cursor drift.
+        let drag_event_number = drag_button
+            .map(|b| self.button_event_numbers[b as usize])
             .filter(|number| *number > 0);
         #[cfg(target_os = "macos")]
         {
-            native::post_mouse_move(point_pt, left_drag, drag_event_number)
+            native::post_mouse_move(point_pt, drag_button, drag_event_number)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (left_drag, drag_event_number);
+            let _ = (drag_button, drag_event_number);
             Err(HostError::Unsupported("macos_cgevent_input"))
         }
     }
@@ -733,9 +758,11 @@ impl ButtonBackend for MacInputInjector {
     fn insert(&mut self, button: Button, down: bool) -> Result<(), Self::Error> {
         if down {
             let now = std::time::Instant::now();
+            let same_button = self.last_click_button == Some(button);
             let same_spot = (self.cursor_pt[0] - self.last_click_pt[0]).abs() <= 4.0
                 && (self.cursor_pt[1] - self.last_click_pt[1]).abs() <= 4.0;
-            if same_spot
+            if same_button
+                && same_spot
                 && self
                     .last_click_at
                     .is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(500))
@@ -745,6 +772,7 @@ impl ButtonBackend for MacInputInjector {
                 self.click_state = 1;
             }
             self.last_click_at = Some(now);
+            self.last_click_button = Some(button);
             self.last_click_pt = self.cursor_pt;
         }
         let click_state = self.click_state.max(1);
@@ -816,5 +844,17 @@ mod tests {
         assert!(!injector.pointer_changed([0.0, 0.0]));
         assert!(!injector.pointer_changed([0.2, 0.2]));
         assert!(injector.pointer_changed([1.0, 0.0]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wheel_delta_to_pixels_preserves_small_trackpad_steps_and_clamps() {
+        assert_eq!(native::wheel_delta_to_pixels(0), 0);
+        assert_eq!(native::wheel_delta_to_pixels(1), 1);
+        assert_eq!(native::wheel_delta_to_pixels(-1), -1);
+        assert_eq!(native::wheel_delta_to_pixels(8), 2);
+        assert_eq!(native::wheel_delta_to_pixels(120), 36);
+        assert_eq!(native::wheel_delta_to_pixels(-120), -36);
+        assert_eq!(native::wheel_delta_to_pixels(5000), 360);
     }
 }

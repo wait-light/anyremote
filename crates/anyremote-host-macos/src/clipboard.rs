@@ -132,6 +132,57 @@ mod native_pasteboard {
         }
     }
 
+    fn cf_html_to_html(bytes: &[u8]) -> &[u8] {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return bytes;
+        };
+        if !text.starts_with("Version:") {
+            return bytes;
+        }
+        let parse_offset = |key: &str| -> Option<usize> {
+            text.lines()
+                .find_map(|line| line.trim().strip_prefix(key))
+                .and_then(|val| val.trim().parse::<usize>().ok())
+        };
+        if let (Some(start), Some(end)) = (parse_offset("StartHTML:"), parse_offset("EndHTML:"))
+            && start < end
+            && end <= bytes.len()
+        {
+            return &bytes[start..end];
+        }
+        if let (Some(start), Some(end)) =
+            (parse_offset("StartFragment:"), parse_offset("EndFragment:"))
+            && start < end
+            && end <= bytes.len()
+        {
+            return &bytes[start..end];
+        }
+        bytes
+    }
+
+    fn html_to_cf_html(html: &[u8]) -> Vec<u8> {
+        if html.starts_with(b"Version:") {
+            return html.to_vec();
+        }
+        const HEADER_LEN: usize = 105;
+        const PREFIX: &[u8] = b"<html><body><!--StartFragment-->";
+        const SUFFIX: &[u8] = b"<!--EndFragment--></body></html>";
+        let start_html = HEADER_LEN;
+        let start_fragment = start_html + PREFIX.len();
+        let end_fragment = start_fragment + html.len();
+        let end_html = end_fragment + SUFFIX.len();
+        let header = format!(
+            "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+        );
+        debug_assert_eq!(header.len(), HEADER_LEN);
+        let mut out = Vec::with_capacity(end_html);
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(PREFIX);
+        out.extend_from_slice(html);
+        out.extend_from_slice(SUFFIX);
+        out
+    }
+
     /// Production macOS pasteboard adapter using `[NSPasteboard generalPasteboard]`.
     #[derive(Default)]
     pub struct MacHostClipboard;
@@ -205,14 +256,30 @@ mod native_pasteboard {
                 if ptr.is_null() {
                     return Ok(Bytes::new());
                 }
-                Ok(Bytes::copy_from_slice(std::slice::from_raw_parts(ptr, len)))
+                let raw = std::slice::from_raw_parts(ptr, len);
+                if format == ClipboardFormat::Html {
+                    let wrapped = html_to_cf_html(raw);
+                    if wrapped.len() as u64 > format.max_bytes() {
+                        return Err(HostError::Native(
+                            format!("wrapped CF_HTML exceeds max bytes ({})", wrapped.len()).into(),
+                        ));
+                    }
+                    Ok(Bytes::from(wrapped))
+                } else {
+                    Ok(Bytes::copy_from_slice(raw))
+                }
             }
         }
 
         fn write_format(&self, format: ClipboardFormat, bytes: &[u8]) -> Result<isize, HostError> {
-            if bytes.len() as u64 > format.max_bytes() {
+            let payload = if format == ClipboardFormat::Html {
+                cf_html_to_html(bytes)
+            } else {
+                bytes
+            };
+            if payload.len() as u64 > format.max_bytes() {
                 return Err(HostError::Native(
-                    format!("clipboard payload exceeds max bytes ({})", bytes.len()).into(),
+                    format!("clipboard payload exceeds max bytes ({})", payload.len()).into(),
                 ));
             }
             let _pool = AutoreleasePool::push();
@@ -234,8 +301,8 @@ mod native_pasteboard {
                 let ns_data = init_data(
                     data_alloc,
                     sel(c"initWithBytes:length:"),
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
+                    payload.as_ptr().cast(),
+                    payload.len(),
                 );
                 let ns_type = nsstring_owned(pasteboard_type_for(format));
                 let set_fn: unsafe extern "C" fn(Id, Sel, Id, Id) -> u8 =

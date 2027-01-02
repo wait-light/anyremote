@@ -241,6 +241,43 @@ impl MacHostServer {
     }
 }
 
+pub(super) fn build_welcome(connection_id: u64, has_virtual_mic: bool) -> ServerEvent {
+    ServerEvent::Welcome {
+        version: PROTOCOL_VERSION,
+        session_id: 1,
+        connection_id,
+        clipboard_exchange: false,
+        app_audio: true,
+        app_audio_opus10: true,
+        session_audio: true,
+        microphone: has_virtual_mic,
+        microphone_session: has_virtual_mic,
+        window_mode_control: true,
+        window_close: true,
+        desktop_text: true,
+        mapped_pointer_gestures: false,
+        mapped_window_layout: false,
+        workspace_displays: false,
+        workspace_launch: false,
+        exclusive_session: false,
+        tray_icons: false,
+        hover_pointer: true,
+        cursor_shape: true,
+        clipboard_sync: true,
+        notifications: false,
+        media_controls: false,
+        window_occlusion: false,
+        video_config: true,
+        tray_audio: false,
+        pointer_input: false,
+        client_telemetry: false,
+        client_identity: false,
+        video_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+        host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        host_build: Some("macos-host".to_owned()),
+    }
+}
+
 async fn serve_link_session(
     connection_id: u64,
     link: anyremote_session::Link,
@@ -276,41 +313,29 @@ async fn serve_link_session(
     let mut input_send = link.input.send;
     let mut input_recv = link.input.recv;
 
-    let welcome = ServerEvent::Welcome {
-        version: PROTOCOL_VERSION,
-        session_id: 1,
-        connection_id,
-        clipboard_exchange: false,
-        app_audio: true,
-        app_audio_opus10: true,
-        session_audio: true,
-        microphone: false,
-        microphone_session: has_virtual_mic,
-        window_mode_control: true,
-        window_close: true,
-        desktop_text: false,
-        mapped_pointer_gestures: false,
-        mapped_window_layout: false,
-        workspace_displays: false,
-        workspace_launch: false,
-        exclusive_session: false,
-        tray_icons: false,
-        hover_pointer: true,
-        cursor_shape: true,
-        clipboard_sync: true,
-        notifications: false,
-        media_controls: false,
-        window_occlusion: false,
-        video_config: true,
-        tray_audio: false,
-        pointer_input: false,
-        client_telemetry: false,
-        client_identity: false,
-        video_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
-        host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        host_build: Some("macos-host".to_owned()),
-    };
+    let welcome = build_welcome(connection_id, has_virtual_mic);
     write_message(&mut ctrl_send, &welcome).await?;
+    if has_virtual_mic {
+        write_message(
+            &mut ctrl_send,
+            &ServerEvent::MicrophoneDemand { active: true },
+        )
+        .await?;
+    }
+
+    let mut authority = crate::authority::MacSessionAuthority::new();
+    let perms = {
+        use anyremote_host_core::SessionAuthority as _;
+        authority.check_permissions()
+    };
+    if let Some(detail) = perms.detail {
+        eprintln!("[anyremote-host-macos] permission notice: {detail}");
+    }
+    let mut input_desktop_state = {
+        use anyremote_host_core::SessionAuthority as _;
+        authority.input_desktop_state()
+    };
+    let mut input_desktop_revision = 1u64;
 
     let session_status = WindowsSessionInfo {
         windows_session_id: 1,
@@ -334,16 +359,20 @@ async fn serve_link_session(
     write_message(
         &mut ctrl_send,
         &ServerEvent::InputDesktopChanged {
-            revision: 1,
-            state: InputDesktopState::DefaultActive,
+            revision: input_desktop_revision,
+            state: input_desktop_state,
         },
     )
     .await?;
-    write_message(
-        &mut ctrl_send,
-        &ServerEvent::InputDesktopReady { revision: 1 },
-    )
-    .await?;
+    if input_desktop_state == InputDesktopState::DefaultActive {
+        write_message(
+            &mut ctrl_send,
+            &ServerEvent::InputDesktopReady {
+                revision: input_desktop_revision,
+            },
+        )
+        .await?;
+    }
 
     let mut last_displays: Vec<_> = observer
         .snapshot_displays()
@@ -567,7 +596,8 @@ async fn serve_link_session(
                 };
                 if is_session_mic
                     && let Ok(mut guard) = mic_rx_sink.lock()
-                    && let Some((_, sink)) = guard.as_mut()
+                    && let Some((gen_id, sink)) = guard.as_mut()
+                    && audio_pkt.header().generation == *gen_id
                 {
                     let _ = sink.push_packet(&audio_pkt);
                 }
@@ -613,8 +643,40 @@ async fn serve_link_session(
                 continue;
             }
             _ = sys_monitor.woke_or_unlocked().notified() => {
-                // System wake or screen unlock: rebuild active SCStream capture sessions
-                // and emit a fresh IDR keyframe so clients recover without reconnecting.
+                // System wake or screen unlock: re-check session authority state,
+                // rebuild active SCStream capture sessions, and emit a fresh IDR keyframe.
+                let next_desktop_state = {
+                    use anyremote_host_core::SessionAuthority as _;
+                    authority.input_desktop_state()
+                };
+                if next_desktop_state != input_desktop_state {
+                    input_desktop_state = next_desktop_state;
+                    input_desktop_revision = input_desktop_revision.saturating_add(1);
+                    if write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::InputDesktopChanged {
+                            revision: input_desktop_revision,
+                            state: input_desktop_state,
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                    if input_desktop_state == InputDesktopState::DefaultActive
+                        && write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::InputDesktopReady {
+                                revision: input_desktop_revision,
+                            },
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 for stream in active_streams.values() {
                     stream.force_reconfigure.store(true, Ordering::Release);
                     stream.force_keyframe.store(true, Ordering::Release);
@@ -728,7 +790,8 @@ async fn serve_link_session(
                             }
                         }
                         if (updated.title != old.title
-                            || updated.geometry.window != old.geometry.window)
+                            || updated.geometry.window != old.geometry.window
+                            || updated.foreground != old.foreground)
                             && write_message(
                                 &mut ctrl_send,
                                 &ServerEvent::WindowChanged {
@@ -796,8 +859,19 @@ async fn serve_link_session(
                 codec,
                 persistent_stream,
             } => {
+                let codec_changed = active_codec != codec;
                 active_codec = codec;
                 persistent_video = persistent_stream;
+                if codec_changed {
+                    for stream in active_streams.values() {
+                        *stream
+                            .codec_override
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(codec);
+                        stream.force_keyframe.store(true, Ordering::Release);
+                        stream.force_reconfigure.store(true, Ordering::Release);
+                    }
+                }
                 let _ = write_message(
                     &mut ctrl_send,
                     &ServerEvent::VideoConfigured {
@@ -894,27 +968,52 @@ async fn serve_link_session(
             }
             Command::LaunchApp { launcher_id, .. } => {
                 let catalog = crate::launchers::MacLauncherCatalog::discover_default();
-                match catalog.launch(&launcher_id) {
-                    Ok(entry) => {
-                        let app_id = next_attachment_id;
-                        next_attachment_id += 1;
-                        let _ = write_message(
-                            &mut ctrl_send,
-                            &ServerEvent::AppLaunched {
-                                request_id: req.id,
-                                app: AppInfo {
-                                    app_id,
-                                    launcher_id: Some(entry.id),
-                                    label: entry.label,
-                                    process_id: None,
-                                    state: AppState::Running,
-                                },
-                                workspace_origin: [0, 0],
-                            },
-                        )
-                        .await;
+                match catalog.find(&launcher_id).cloned() {
+                    Some(entry) => {
+                        let req_launch = anyremote_host_core::LaunchRequest {
+                            launcher_id: Some(entry.id.clone()),
+                            executable: entry.bundle_path.clone(),
+                            args: Vec::new(),
+                        };
+                        let launched = {
+                            use anyremote_host_core::SessionAuthority as _;
+                            authority.launch_application(&req_launch)
+                        };
+                        match launched {
+                            Ok(app_launched) => {
+                                let _ = write_message(
+                                    &mut ctrl_send,
+                                    &ServerEvent::AppLaunched {
+                                        request_id: req.id,
+                                        app: AppInfo {
+                                            app_id: app_launched.app_id,
+                                            launcher_id: Some(entry.id),
+                                            label: entry.label,
+                                            process_id: Some(app_launched.process_id),
+                                            state: AppState::Running,
+                                        },
+                                        workspace_origin: [0, 0],
+                                    },
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                let _ = write_message(
+                                    &mut ctrl_send,
+                                    &ServerEvent::Error {
+                                        request_id: req.id,
+                                        attachment: None,
+                                        error: Failure {
+                                            code: ErrorCode::InvalidRequest,
+                                            message: format!("{err:?}"),
+                                        },
+                                    },
+                                )
+                                .await;
+                            }
+                        }
                     }
-                    Err(err) => {
+                    None => {
                         let _ = write_message(
                             &mut ctrl_send,
                             &ServerEvent::Error {
@@ -922,7 +1021,7 @@ async fn serve_link_session(
                                 attachment: None,
                                 error: Failure {
                                     code: ErrorCode::InvalidRequest,
-                                    message: err.to_string(),
+                                    message: format!("unknown launcher_id '{launcher_id}'"),
                                 },
                             },
                         )
@@ -1666,9 +1765,9 @@ async fn serve_link_session(
                 }
             }
             Command::StartSessionMicrophone { profile } => {
-                match crate::audio::MacVirtualMicSink::open_detected() {
+                let generation = next_mic_generation;
+                match crate::audio::MacVirtualMicSink::open_detected_for(generation, profile) {
                     Ok(sink) => {
-                        let generation = next_mic_generation;
                         next_mic_generation += 1;
                         *active_virtual_mic.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some((generation, sink));

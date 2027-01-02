@@ -20,7 +20,7 @@
 ## 已确定的开发约束
 
 - 初期目标是最新、完整功能的 Windows；以 Rust 实现基础能力。
-- 采用双层授权：可独立复用的基础能力（`crates/` 下 11 个公共 crate 及 `demos/`）按公共 crate 标准开发，许可证保持 MIT；应用层（`apps/`、内部协议包 `crates/anyremote-session` 及 `tools/media-bench`）采用 `AGPL-3.0-only` + 商业双授权。公共 API 应有类型化参数、明确的资源/线程/取消语义、文档、独立示例及打包验证；不要引入预研目录构建依赖或把 Demo 线协议固定到基础库中。实际发布需另行授权。
+- 采用双层授权：可独立复用的基础能力（`crates/` 下 11 个公共 crate 及 `demos/`）按公共 crate 标准开发，许可证保持 MIT；应用层（`apps/`、`crates/` 下的内部共享包 `anyremote-session`/`anyremote-audio-pipeline`/`anyremote-client-core`/`anyremote-host-core`/`anyremote-client-macos`/`anyremote-host-macos` 及 `tools/media-bench`）采用 `AGPL-3.0-only` + 商业双授权。公共 API 应有类型化参数、明确的资源/线程/取消语义、文档、独立示例及打包验证；不要引入预研目录构建依赖或把 Demo 线协议固定到基础库中。实际发布需另行授权。
 - 客户端需保留在独立 APP 与完整桌面模式之间切换的设计空间，两者使用同一远端会话及 APP 实例；UAC 作为临时安全桌面视图，结束后回到原模式。底层共存已预研，客户端切换尚未实现，见 `research/docs/full-session-view.md`。
 - 基础模块需要形成完整、健壮的实现，测试客户端界面可以简化。每个功能阶段都应提供用户可操作的验收入口。
 - 以事件驱动和低延迟为目标，避免可以省去的计时器、批处理等待和无界队列。必要的协议超时、恢复期限应说明用途。

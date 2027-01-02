@@ -1,6 +1,7 @@
 //! End-to-end process test for `anyremote-windows-host` multi-client online pairing,
 //! single-file pairing bundle connection, `host-status.json` live publication,
 //! selective live client revocation via `FindFirstChangeNotificationW`, and signal shutdown.
+#![cfg(windows)]
 
 use anyremote_session::{
     Command, ControlRequest, Identity, ImportedCredential, RequestId, ServerEvent, ServerTrust,

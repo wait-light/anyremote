@@ -112,7 +112,8 @@ pub fn parse_hevc_annex_b(data: &[u8]) -> ParsedHevcUnit<'_> {
             33 => parsed.sps = Some(trim_trailing_zeros(nal)),
             34 => parsed.pps = Some(trim_trailing_zeros(nal)),
             0..=31 => {
-                if matches!(nal_type, 19..=21) {
+                // HEVC IRAP NAL unit types: BLA (16..=18), IDR (19..=20), CRA (21).
+                if matches!(nal_type, 16..=21) {
                     parsed.has_idr = true;
                 }
                 if let Ok(len) = u32::try_from(nal.len()) {
@@ -207,6 +208,15 @@ mod tests {
         assert_eq!(
             parsed_hevc_p.hvcc_payload,
             vec![0, 0, 0, 4, 0x02, 0x01, 0xD0, 0x55]
+        );
+
+        // HEVC BLA_W_LP (NAL type 16 => byte0 = 16 << 1 = 0x20) is an IRAP keyframe.
+        let hevc_bla = [0, 0, 0, 1, 0x20, 0x01, 0xAA, 0xBB];
+        let parsed_bla = parse_hevc_annex_b(&hevc_bla);
+        assert!(parsed_bla.has_idr);
+        assert_eq!(
+            parsed_bla.hvcc_payload,
+            vec![0, 0, 0, 4, 0x20, 0x01, 0xAA, 0xBB]
         );
     }
 }

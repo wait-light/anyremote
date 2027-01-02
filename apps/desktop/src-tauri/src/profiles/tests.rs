@@ -310,3 +310,180 @@ fn appearance_auto_assigns_distinct_colors_and_persists_custom_overrides() {
     assert_eq!(customized.appearance.icon, DEFAULT_REMOTE_ICON);
     assert_eq!(customized.appearance.custom_icon_path, None);
 }
+
+#[test]
+fn resolve_remote_view_targets_matches_windows_attempt_tokens_and_projection_ids() {
+    use crate::model::{Application, Capabilities, Directory, RemoteDisplay, RemoteWindow};
+
+    let dir = Directory {
+        revision: 1,
+        mode: "remote".into(),
+        backends: Vec::new(),
+        applications: vec![
+            Application {
+                id: "r3-app-1-10".into(),
+                backend_id: "backend-a".into(),
+                name: "Code".into(),
+                kind: "generic".into(),
+                icon_url: None,
+                capabilities: Capabilities {
+                    media: false,
+                    progress: false,
+                },
+            },
+            Application {
+                id: "r4-app-1-20".into(),
+                backend_id: "backend-b".into(),
+                name: "Terminal".into(),
+                kind: "generic".into(),
+                icon_url: None,
+                capabilities: Capabilities {
+                    media: false,
+                    progress: false,
+                },
+            },
+        ],
+        windows: vec![
+            RemoteWindow {
+                id: "r3-w-1-2-77".into(),
+                application_id: "r3-app-1-10".into(),
+                title: "main.rs".into(),
+                subtitle: String::new(),
+                opening: false,
+                progress: None,
+                thumbnail: None,
+                aspect_size: None,
+            },
+            RemoteWindow {
+                id: "r4-w-1-5-77".into(),
+                application_id: "r4-app-1-20".into(),
+                title: "zsh".into(),
+                subtitle: String::new(),
+                opening: false,
+                progress: None,
+                thumbnail: None,
+                aspect_size: None,
+            },
+        ],
+        displays: vec![
+            RemoteDisplay {
+                id: "r3-d-1-2-100".into(),
+                backend_id: "backend-a".into(),
+                name: "Secondary".into(),
+                width: 1920,
+                height: 1080,
+                primary: false,
+                mapped: false,
+            },
+            RemoteDisplay {
+                id: "r3-d-1-2-200".into(),
+                backend_id: "backend-a".into(),
+                name: "Primary".into(),
+                width: 2560,
+                height: 1440,
+                primary: true,
+                mapped: false,
+            },
+            RemoteDisplay {
+                id: "backend-b-disp-100".into(),
+                backend_id: "backend-b".into(),
+                name: "Mac Display".into(),
+                width: 3024,
+                height: 1964,
+                primary: true,
+                mapped: false,
+            },
+        ],
+        tray_icons: Vec::new(),
+        media_sessions: Vec::new(),
+        mappings: Vec::new(),
+    };
+
+    // Windows `r{attempt}-d-{session}-{conn}-{id}` display resolution.
+    assert_eq!(
+        resolve_remote_display_id(&dir, "backend-a", Some(100)).unwrap(),
+        "r3-d-1-2-100"
+    );
+    assert_eq!(
+        resolve_remote_display_id(&dir, "backend-a", None).unwrap(),
+        "r3-d-1-2-200"
+    );
+    assert_eq!(
+        resolve_remote_display_id(&dir, "backend-b", Some(100)).unwrap(),
+        "backend-b-disp-100"
+    );
+    assert!(resolve_remote_display_id(&dir, "backend-a", Some(999)).is_err());
+    assert!(resolve_remote_display_id(&dir, "missing-backend", None).is_err());
+
+    // Windows `r{attempt}-w-{session}-{conn}-{id}` window resolution scoped by backend.
+    assert_eq!(
+        resolve_remote_window_id(&dir, "backend-a", Some(77)).unwrap(),
+        "r3-w-1-2-77"
+    );
+    assert_eq!(
+        resolve_remote_window_id(&dir, "backend-b", Some(77)).unwrap(),
+        "r4-w-1-5-77"
+    );
+    assert_eq!(
+        resolve_remote_window_id(&dir, "backend-a", None).unwrap(),
+        "r3-w-1-2-77"
+    );
+    assert!(resolve_remote_window_id(&dir, "backend-a", Some(999)).is_err());
+    assert!(resolve_remote_window_id(&dir, "missing-backend", None).is_err());
+}
+
+#[test]
+fn pairing_target_and_profile_name_helpers_validate_edge_cases() {
+    let valid_direct = PairProfileDraft {
+        name: String::new(),
+        pairing_input: "192.168.1.10:24946".into(),
+        pairing_code: " 123456789012 ".into(),
+        auto_connect: true,
+        allow_microphone: true,
+        appearance: None,
+    };
+    let resolved = parse_pairing_target(&valid_direct).unwrap();
+    assert_eq!(resolved.address.to_string(), "192.168.1.10:24946");
+    assert_eq!(resolved.code, "123456789012");
+    assert!(resolved.expected_fingerprint.is_none());
+
+    let missing_code = PairProfileDraft {
+        pairing_code: "   ".into(),
+        ..valid_direct
+    };
+    assert!(parse_pairing_target(&missing_code).is_err());
+
+    let zero_port = PairProfileDraft {
+        name: String::new(),
+        pairing_input: "192.168.1.10:0".into(),
+        pairing_code: "123456789012".into(),
+        auto_connect: true,
+        allow_microphone: true,
+        appearance: None,
+    };
+    assert!(parse_pairing_target(&zero_port).is_err());
+
+    let addr: SocketAddr = "10.0.0.5:24946".parse().unwrap();
+    assert_eq!(
+        choose_paired_profile_name(" Custom ", Some("URI".into()), "Srv".into(), addr),
+        "Custom"
+    );
+    assert_eq!(
+        choose_paired_profile_name("  ", Some("URI".into()), "Srv".into(), addr),
+        "URI"
+    );
+    assert_eq!(
+        choose_paired_profile_name("", None, "Srv".into(), addr),
+        "Srv"
+    );
+    assert_eq!(
+        choose_paired_profile_name("", None, "  ".into(), addr),
+        "10.0.0.5:24946"
+    );
+
+    assert!(format_pairing_error("protocol version mismatch").contains("协议版本不兼容"));
+    assert_eq!(
+        format_pairing_error("connection refused"),
+        "connection refused"
+    );
+}

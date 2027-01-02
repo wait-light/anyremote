@@ -10,13 +10,14 @@ use crate::{
     clipboard::MacClipboardBackend,
     graphics::MacFrame,
     keymap::ModifierPolicy,
+    system_events::MacClientSystemMonitor,
 };
 use anyhow::{Context, Result};
 use anyremote_client_core::{
     attachment_switch::SelectionTarget,
     core::{ClientCore, ViewAction},
     input_bridge::ClientInputBridge,
-    platform::{AudioInputBackend, ClipboardBackend, PcmCaptureSink},
+    platform::{AudioInputBackend, ClipboardBackend, PcmCaptureSink, SurfaceRectPx},
 };
 use anyremote_session::{
     AppInfo, Attachment, Command, ControlRequest, DisplayInfo, Identity, InputRequest,
@@ -24,7 +25,7 @@ use anyremote_session::{
     audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
     clipboard_sync::ClipboardOffer,
     connect,
-    media::{VideoFrame, VideoHeader},
+    media::VideoHeader,
     read_message, write_message,
 };
 use std::{
@@ -47,6 +48,16 @@ pub struct MacClientConfig {
     pub identity_path: PathBuf,
     pub device_name: Option<String>,
     pub modifier_policy: ModifierPolicy,
+    pub auto_reconnect: bool,
+    pub microphone_device_id: Option<String>,
+}
+
+/// Exponential backoff schedule for automatic client reconnection after
+/// unexpected network drops or host restarts (capped at 30 seconds).
+pub fn reconnect_backoff_delay(attempt: u32) -> Duration {
+    const SCHEDULE_SECS: [u64; 6] = [1, 2, 4, 8, 15, 30];
+    let idx = (attempt as usize).min(SCHEDULE_SECS.len() - 1);
+    Duration::from_secs(SCHEDULE_SECS[idx])
 }
 
 /// Snapshot of the remote host directory and session state mirrored to the Tauri UI.
@@ -68,6 +79,7 @@ pub struct MacEmbeddedDirectory {
     pub session_audio_supported: bool,
     pub session_audio_allowed: bool,
     pub session_mic_supported: bool,
+    pub session_mic_demanded: bool,
     pub session_mic_capturing: bool,
     pub attachments: Vec<Attachment>,
     pub mapped_window: Option<u64>,
@@ -99,6 +111,7 @@ impl MacEmbeddedDirectory {
             session_audio_supported: false,
             session_audio_allowed: true,
             session_mic_supported: false,
+            session_mic_demanded: false,
             session_mic_capturing: false,
             attachments,
             mapped_window: core.attachment.as_ref().and_then(|a| a.target.window_id()),
@@ -126,7 +139,16 @@ pub enum MacEmbeddedEvent {
     FocusAttachment(u64),
     ClipboardOffer(ClipboardOffer),
     CursorChanged(anyremote_session::CursorShape),
-    DragFeedback { attachment: u64, visible: bool },
+    DragFeedback {
+        attachment: u64,
+        visible: bool,
+    },
+    ImeContextChanged {
+        attachment: u64,
+        active: bool,
+        caret_in_surface: Option<SurfaceRectPx>,
+    },
+    DisplayChanged,
     Disconnected(String),
 }
 
@@ -175,14 +197,18 @@ enum RuntimeIntent {
     SendFiles(Vec<std::path::PathBuf>),
     SetSessionAudio(bool),
     SetMicrophone(bool),
+    SetMicrophoneDevice(Option<String>),
     SetSystemKeyGrab(bool),
     Shutdown,
 }
 
+const INTENT_CHANNEL_CAPACITY: usize = 512;
+const INTENT_POINTER_MOVE_HEADROOM: usize = 64;
+
 /// Thread-safe handle to a running macOS client runtime (QUIC + ClientCore +
 /// VideoToolbox decode worker + CoreAudio output).
 pub struct MacEmbeddedClient {
-    tx: mpsc::UnboundedSender<RuntimeIntent>,
+    tx: Option<mpsc::Sender<RuntimeIntent>>,
     directory: Arc<Mutex<MacEmbeddedDirectory>>,
     alive: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -194,7 +220,7 @@ impl MacEmbeddedClient {
         config: MacClientConfig,
         on_event: impl Fn(MacEmbeddedEvent) + Send + Sync + 'static,
     ) -> Result<Self> {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(INTENT_CHANNEL_CAPACITY);
         let directory = Arc::new(Mutex::new(MacEmbeddedDirectory::default()));
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -231,7 +257,7 @@ impl MacEmbeddedClient {
             .context("spawn macOS client runtime thread")?;
 
         Ok(Self {
-            tx,
+            tx: Some(tx),
             directory,
             alive,
             worker: Some(worker),
@@ -340,6 +366,14 @@ impl MacEmbeddedClient {
     /// Forwards a native AppKit view event (keyboard, pointer, precision scroll, IME)
     /// into the client state machine and QUIC input channel.
     pub fn send_view_event(&self, event: MacViewEvent) -> Result<()> {
+        if matches!(event, MacViewEvent::PointerMove { .. })
+            && self
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.capacity() <= INTENT_POINTER_MOVE_HEADROOM)
+        {
+            return Ok(());
+        }
         self.send(RuntimeIntent::ViewEvent {
             attachment: None,
             event,
@@ -350,6 +384,14 @@ impl MacEmbeddedClient {
     /// remote attachment ID so stale surfaces or background windows never
     /// corrupt the currently active view's input or viewport state.
     pub fn send_attachment_view_event(&self, attachment: u64, event: MacViewEvent) -> Result<()> {
+        if matches!(event, MacViewEvent::PointerMove { .. })
+            && self
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.capacity() <= INTENT_POINTER_MOVE_HEADROOM)
+        {
+            return Ok(());
+        }
         self.send(RuntimeIntent::ViewEvent {
             attachment: Some(attachment),
             event,
@@ -371,6 +413,11 @@ impl MacEmbeddedClient {
         self.send(RuntimeIntent::SetMicrophone(enabled))
     }
 
+    /// Selects a specific CoreAudio microphone device UID (or `None` for system default).
+    pub fn set_microphone_device(&self, device_id: Option<String>) -> Result<()> {
+        self.send(RuntimeIntent::SetMicrophoneDevice(device_id))
+    }
+
     /// Enables or disables `CGEventTap` system-shortcut grabbing (for focused full-desktop views).
     pub fn set_system_key_grab(&self, enabled: bool) -> Result<()> {
         self.send(RuntimeIntent::SetSystemKeyGrab(enabled))
@@ -388,15 +435,27 @@ impl MacEmbeddedClient {
     }
 
     fn send(&self, intent: RuntimeIntent) -> Result<()> {
-        self.tx
-            .send(intent)
-            .map_err(|_| anyhow::anyhow!("macOS client runtime has stopped"))
+        let Some(tx) = self.tx.as_ref() else {
+            anyhow::bail!("macOS client runtime has stopped");
+        };
+        tx.try_send(intent).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                anyhow::anyhow!("macOS client runtime intent queue full")
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                anyhow::anyhow!("macOS client runtime has stopped")
+            }
+        })
     }
 }
 
 impl Drop for MacEmbeddedClient {
     fn drop(&mut self) {
-        let _ = self.tx.send(RuntimeIntent::Shutdown);
+        self.alive.store(false, Ordering::Release);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(RuntimeIntent::Shutdown);
+            drop(tx);
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -416,13 +475,30 @@ mod streams;
 mod tests;
 
 pub use decode::play_audio_packet;
-use decode::{DecodeSignal, spawn_decode_worker};
+use decode::{DecodeSignal, VideoIngress, spawn_decode_worker};
 use input_translate::{drain_core_effects, translate_view_event};
 use streams::spawn_client_server_stream_task;
 
+struct MicOpusSink {
+    encoder: MacOpusEncoder,
+    tx: mpsc::Sender<AudioPacket>,
+}
+
+impl PcmCaptureSink for MicOpusSink {
+    fn on_pcm_48k_stereo(&mut self, interleaved_s16: &[i16]) {
+        if let Ok(pkts) = self.encoder.push_pcm_48k_stereo(interleaved_s16) {
+            for pkt in pkts {
+                let _ = self.tx.try_send(pkt);
+            }
+        }
+    }
+
+    fn on_device_error(&mut self, _err: anyremote_client_core::platform::PlatformError) {}
+}
+
 async fn run_client_loop(
     config: MacClientConfig,
-    mut intents: mpsc::UnboundedReceiver<RuntimeIntent>,
+    mut intents: mpsc::Receiver<RuntimeIntent>,
     directory: Arc<Mutex<MacEmbeddedDirectory>>,
     alive: Arc<AtomicBool>,
     on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
@@ -433,22 +509,28 @@ async fn run_client_loop(
         core.set_client_device_name(Some(name));
     }
 
-    let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(16);
+    let (video_tx, video_rx) = mpsc::channel::<VideoIngress>(6);
     let (decode_signal_tx, mut decode_signal_rx) = mpsc::channel::<DecodeSignal>(32);
     let _decode_worker = spawn_decode_worker(video_rx, decode_signal_tx.clone(), on_event.clone());
     let mut input_bridge = ClientInputBridge::new();
-    let (mic_tx, _mic_rx_unused) = mpsc::channel::<AudioPacket>(16);
     let mut active_mic_tx: Option<mpsc::Sender<AudioPacket>> = None;
     let mut mic_input = MacAudioInput::new();
-    let mut mic_generation = 1u64;
+    let mut mic_device_id = config.microphone_device_id.clone();
+    let mut active_mic_profile = AudioProfile::Opus10;
     let audio_receiver = Arc::new(MacAudioReceiver::new(MacAudioOutput::new().ok()));
-    let mut clipboard = MacClipboardBackend::new();
+    let clipboard = Arc::new(Mutex::new(MacClipboardBackend::new()));
+    let clipboard_enabled = Arc::new(AtomicBool::new(false));
+    let mut server_clipboard_sync = false;
     let mut local_input = crate::input::MacInputAdapter::new(config.modifier_policy);
     let (grab_key_tx, mut grab_key_rx) = mpsc::channel::<(u16, bool)>(64);
     local_input.set_grab_key_listener(move |keycode, down| {
         let _ = grab_key_tx.try_send((keycode, down));
     });
-    let _ = mic_tx;
+    let sys_monitor = MacClientSystemMonitor::start();
+    let mut want_connected = false;
+    let mut reconnect_attempt = 0u32;
+    let mut reconnect_at: Option<tokio::time::Instant> = None;
+    let mut last_ime_ctx: Option<(u64, bool, Option<SurfaceRectPx>)> = None;
 
     let (server_ev_tx, mut server_ev_rx) = mpsc::channel::<ServerEvent>(128);
     let (connected_tx, mut connected_rx) = mpsc::channel::<()>(4);
@@ -477,7 +559,11 @@ async fn run_client_loop(
     let mut session_audio_retry_on_ready = false;
     let mut session_audio_retry_attempts = 0u8;
     let mut session_mic_supported = false;
+    let mut session_mic_allowed = false;
+    let mut session_mic_demanded = false;
     let mut session_mic_capturing = false;
+    let mut session_mic_generation: Option<u64> = None;
+    let mut session_mic_start_req: Option<u64> = None;
     // Deferred view switch target when an intermediate detach (e.g. closing
     // multiple APP windows before entering Desktop mode) is still in flight.
     #[derive(Clone, Copy, Debug)]
@@ -645,11 +731,13 @@ async fn run_client_loop(
                               audio_supported: bool,
                               audio_allowed: bool,
                               mic_supported: bool,
+                              mic_demanded: bool,
                               mic_capturing: bool| {
         let mut snap = MacEmbeddedDirectory::from_core(core);
         snap.session_audio_supported = audio_supported;
         snap.session_audio_allowed = audio_allowed;
         snap.session_mic_supported = mic_supported;
+        snap.session_mic_demanded = mic_demanded;
         snap.session_mic_capturing = mic_capturing;
         *directory.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
         on_event(MacEmbeddedEvent::Directory(Box::new(snap)));
@@ -661,84 +749,55 @@ async fn run_client_loop(
                 session_audio_supported,
                 session_audio_allowed,
                 session_mic_supported,
+                session_mic_demanded,
                 session_mic_capturing,
             )
         };
     }
-
-    while alive.load(Ordering::Acquire) {
-        let resize_deadline = deferred_window_resize.as_ref().map(|(_, _, at)| *at);
-        tokio::select! {
-            () = async {
-                match resize_deadline {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some((att, ev, _)) = deferred_window_resize.take() {
-                    let active_att = core.attachment.as_ref().map(|a| a.id);
-                    if !core.is_desktop()
-                        && att.is_none_or(|id| active_att == Some(id))
-                        && let Some(normalized) = translate_view_event(config.modifier_policy, ev)
-                    {
-                        let _ = input_bridge.on_event(&mut core, normalized, Instant::now());
-                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
-                    }
-                }
+    macro_rules! drain_effects {
+        ($core:expr, $reason:expr) => {
+            if drain_core_effects($core, active_ctrl_tx.as_ref(), active_input_tx.as_ref()).await {
+                let _ = disconnect_tx.try_send($reason.into());
             }
-            Some((keycode, down)) = grab_key_rx.recv() => {
-                if !core.is_desktop() {
-                    continue;
+        };
+    }
+    macro_rules! publish_ime_ctx {
+        ($core:expr) => {{
+            let current = input_bridge
+                .ime_active_context($core)
+                .map(|(att, active, caret)| {
+                    (
+                        att,
+                        active,
+                        caret.map(|[l, t, r, b]| SurfaceRectPx::new(l, t, r, b)),
+                    )
+                });
+            if current != last_ime_ctx {
+                if let Some((prev_att, true, _)) = last_ime_ctx
+                    && current.is_none_or(|(att, active, _)| att != prev_att || !active)
+                {
+                    on_event(MacEmbeddedEvent::ImeContextChanged {
+                        attachment: prev_att,
+                        active: false,
+                        caret_in_surface: None,
+                    });
                 }
-                let ev = MacViewEvent::Key {
-                    surface: crate::window::MacSurfaceId::new(0),
-                    keycode,
-                    physical: crate::keymap::macos_keycode_to_hid(keycode),
-                    down,
-                    repeat: false,
-                };
-                if let Some(normalized) = translate_view_event(config.modifier_policy, ev) {
-                    let _ = input_bridge.on_event(&mut core, normalized, Instant::now());
-                    drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                if let Some((att, active, caret_in_surface)) = current {
+                    on_event(MacEmbeddedEvent::ImeContextChanged {
+                        attachment: att,
+                        active,
+                        caret_in_surface,
+                    });
                 }
+                last_ime_ctx = current;
             }
-            Some(signal) = decode_signal_rx.recv() => {
-                let now = Instant::now();
-                match signal {
-                    DecodeSignal::Frame(header) => {
-                        if let Err(err) = input_bridge.on_frame(&mut core, header, now) {
-                            eprintln!("[anyremote-client-macos] input_bridge on_frame error: {err:#}");
-                        }
-                    }
-                    DecodeSignal::RequestKeyframe {
-                        attachment,
-                        downgrade_hevc,
-                    } => {
-                        if downgrade_hevc {
-                            let _ = core.downgrade_video_to_h264(now);
-                        }
-                        if core.connected() && !core.switching.busy() {
-                            let _ = core.control(0, Command::RequestKeyframe { attachment }, now);
-                        }
-                    }
-                }
-                drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
-            }
-            maybe_intent = intents.recv() => {
-                let Some(intent) = maybe_intent else { break };
-                match intent {
-                    RuntimeIntent::Shutdown => break,
-                    RuntimeIntent::Connect => {
-                        if active_conn_task.is_some() {
-                            continue;
-                        }
-                        let identity = match load_identity(&config.identity_path) {
-                            Ok(id) => id,
-                            Err(err) => {
-                                on_event(MacEmbeddedEvent::Disconnected(format!("{err:#}")));
-                                continue;
-                            }
-                        };
+        }};
+    }
+    macro_rules! start_connection {
+        () => {{
+            if active_conn_task.is_none() {
+                match load_identity(&config.identity_path) {
+                    Ok(identity) => {
                         let addr = config.address;
                         let ev_tx = server_ev_tx.clone();
                         let conn_ok_tx = connected_tx.clone();
@@ -746,10 +805,12 @@ async fn run_client_loop(
                         let v_tx = video_tx.clone();
                         let sig_tx = decode_signal_tx.clone();
                         let audio_rx_sink = audio_receiver.clone();
+                        let clip_shared = clipboard.clone();
+                        let clip_gate = clipboard_enabled.clone();
                         let on_ev_clip = on_event.clone();
                         let on_ev_drag = on_event.clone();
-                        let (c_tx, mut c_rx) = mpsc::channel::<ControlRequest>(64);
-                        let (i_tx, mut i_rx) = mpsc::channel::<InputRequest>(128);
+                        let (c_tx, mut c_rx) = mpsc::channel::<ControlRequest>(256);
+                        let (i_tx, mut i_rx) = mpsc::channel::<InputRequest>(512);
                         let (m_tx, mut m_rx) = mpsc::channel::<AudioPacket>(16);
                         active_ctrl_tx = Some(c_tx);
                         active_input_tx = Some(i_tx);
@@ -777,7 +838,9 @@ async fn run_client_loop(
 
                             let ev_tx_ctrl = ev_tx.clone();
                             let ctrl_reader = tokio::spawn(async move {
-                                while let Ok(event) = read_message::<_, ServerEvent>(&mut ctrl_recv).await {
+                                while let Ok(event) =
+                                    read_message::<_, ServerEvent>(&mut ctrl_recv).await
+                                {
                                     if ev_tx_ctrl.send(event).await.is_err() {
                                         break;
                                     }
@@ -785,7 +848,9 @@ async fn run_client_loop(
                             });
                             let ev_tx_input = ev_tx.clone();
                             let input_reader = tokio::spawn(async move {
-                                while let Ok(event) = read_message::<_, ServerEvent>(&mut input_recv).await {
+                                while let Ok(event) =
+                                    read_message::<_, ServerEvent>(&mut input_recv).await
+                                {
                                     if ev_tx_input.send(event).await.is_err() {
                                         break;
                                     }
@@ -808,6 +873,8 @@ async fn run_client_loop(
                             let server_streams_task = spawn_client_server_stream_task(
                                 link.connection.clone(),
                                 v_tx.clone(),
+                                clip_shared,
+                                clip_gate,
                                 on_ev_clip,
                             );
                             let mic_writer = tokio::spawn(async move {
@@ -825,7 +892,10 @@ async fn run_client_loop(
                                         MediaPacket::Video(frame) => {
                                             let attachment = frame.header.attachment;
                                             if matches!(
-                                                v_tx.try_send(frame),
+                                                v_tx.try_send(VideoIngress::Frame {
+                                                    frame: Box::new(frame),
+                                                    ack: None,
+                                                }),
                                                 Err(mpsc::error::TrySendError::Full(_))
                                             ) {
                                                 let _ = sig_tx.try_send(
@@ -862,25 +932,191 @@ async fn run_client_loop(
                             let _ = disc_tx.send(reason.into()).await;
                         }));
                     }
+                    Err(err) => {
+                        let _ = disconnect_tx.try_send(format!("{err:#}"));
+                    }
+                }
+            }
+        }};
+    }
+
+    while alive.load(Ordering::Acquire) {
+        let resize_deadline = deferred_window_resize.as_ref().map(|(_, _, at)| *at);
+        let core_deadline = [
+            core.deadline(),
+            core.input.deadline(),
+            input_bridge.ime_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(tokio::time::Instant::from_std);
+        tokio::select! {
+            _ = sys_monitor.woke_or_unlocked().notified() => {
+                let now = Instant::now();
+                if core.connected() {
+                    let _ = core.release(now);
+                    for att_id in active_attachment_ids(&core) {
+                        if !core.switching.busy() {
+                            let _ = core.control(
+                                0,
+                                Command::RequestKeyframe { attachment: att_id },
+                                now,
+                            );
+                        }
+                    }
+                    drain_effects!(&mut core, "session disconnected");
+                    publish_ime_ctx!(&core);
+                } else if config.auto_reconnect && want_connected && active_conn_task.is_none() {
+                    reconnect_attempt = 0;
+                    reconnect_at = None;
+                    start_connection!();
+                }
+            }
+            _ = sys_monitor.display_changed().notified() => {
+                on_event(MacEmbeddedEvent::DisplayChanged);
+                if core.connected() && !core.switching.busy() {
+                    let now = Instant::now();
+                    for att_id in active_attachment_ids(&core) {
+                        let _ = core.control(
+                            0,
+                            Command::RequestKeyframe { attachment: att_id },
+                            now,
+                        );
+                    }
+                    drain_effects!(&mut core, "session disconnected");
+                }
+            }
+            () = async {
+                match reconnect_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                reconnect_at = None;
+                if config.auto_reconnect && want_connected && active_conn_task.is_none() {
+                    start_connection!();
+                }
+            }
+            () = async {
+                match core_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let now = Instant::now();
+                let _ = core.timeout(now);
+                let _ = input_bridge.poll_pointer_effects(&mut core, now);
+                let _ = input_bridge.sync_ime(&mut core, now);
+                drain_effects!(&mut core, "request timeout");
+                publish_ime_ctx!(&core);
+                publish!(&core);
+            }
+            () = async {
+                match resize_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some((att, ev, _)) = deferred_window_resize.take() {
+                    let active_att = core.attachment.as_ref().map(|a| a.id);
+                    if !core.is_desktop()
+                        && att.is_none_or(|id| active_att == Some(id))
+                        && let Some(normalized) = translate_view_event(config.modifier_policy, ev)
+                    {
+                        let _ = input_bridge.on_event(&mut core, normalized, Instant::now());
+                        drain_effects!(&mut core, "session disconnected");
+                    }
+                }
+            }
+            Some((keycode, down)) = grab_key_rx.recv() => {
+                if !core.is_desktop() {
+                    continue;
+                }
+                let ev = MacViewEvent::Key {
+                    surface: crate::window::MacSurfaceId::new(0),
+                    keycode,
+                    physical: crate::keymap::macos_keycode_to_hid(keycode),
+                    down,
+                    repeat: false,
+                };
+                if let Some(normalized) = translate_view_event(config.modifier_policy, ev) {
+                    let _ = input_bridge.on_event(&mut core, normalized, Instant::now());
+                    drain_effects!(&mut core, "session disconnected");
+                }
+            }
+            Some(signal) = decode_signal_rx.recv() => {
+                let now = Instant::now();
+                match signal {
+                    DecodeSignal::Frame(header) => {
+                        if let Err(err) = input_bridge.on_frame(&mut core, header, now) {
+                            eprintln!("[anyremote-client-macos] input_bridge on_frame error: {err:#}");
+                        }
+                    }
+                    DecodeSignal::RequestKeyframe {
+                        attachment,
+                        downgrade_hevc,
+                    } => {
+                        if downgrade_hevc {
+                            let _ = core.downgrade_video_to_h264(now);
+                        }
+                        if core.connected() && !core.switching.busy() {
+                            let _ = core.control(0, Command::RequestKeyframe { attachment }, now);
+                        }
+                    }
+                }
+                drain_effects!(&mut core, "session disconnected");
+                publish_ime_ctx!(&core);
+            }
+            maybe_intent = intents.recv() => {
+                let Some(intent) = maybe_intent else { break };
+                match intent {
+                    RuntimeIntent::Shutdown => break,
+                    RuntimeIntent::Connect => {
+                        want_connected = true;
+                        reconnect_attempt = 0;
+                        reconnect_at = None;
+                        start_connection!();
+                    }
                     RuntimeIntent::Disconnect => {
+                        want_connected = false;
+                        reconnect_attempt = 0;
+                        reconnect_at = None;
                         use anyremote_client_core::platform::LocalInputAdapter as _;
                         let _ = local_input.set_system_key_grab(false);
                         mic_input.stop_capture();
                         audio_receiver.clear_streams();
+                        let _ = video_tx.try_send(VideoIngress::ResetAll);
+                        clipboard_enabled.store(false, Ordering::Release);
+                        server_clipboard_sync = false;
                         session_audio_generation = None;
                         session_audio_start_req = None;
                         session_audio_retry_on_ready = false;
                         session_audio_retry_attempts = 0;
+                        session_mic_capturing = false;
+                        session_mic_demanded = false;
+                        session_mic_generation = None;
+                        session_mic_start_req = None;
                         if let Some(task) = active_conn_task.take() {
                             task.abort();
                         }
                         pending_target = None;
                         deferred_window_resize = None;
                         pending_focus_attachment = None;
+                        for (_, tx) in pending_assets.drain() {
+                            let _ = tx.send(Err(anyhow::anyhow!("disconnected")));
+                        }
+                        for (_, tx) in pending_launcher_icons.drain() {
+                            let _ = tx.send(Err(anyhow::anyhow!("disconnected")));
+                        }
+                        for (_, tx) in pending_searches.drain() {
+                            let _ = tx.send(Err(anyhow::anyhow!("disconnected")));
+                        }
                         active_ctrl_tx = None;
                         active_input_tx = None;
                         active_mic_tx = None;
                         input_bridge.reset();
+                        publish_ime_ctx!(&core);
                         let _ = core.on_disconnected("user disconnected");
                         publish!(&core);
                     }
@@ -898,7 +1134,7 @@ async fn run_client_loop(
                             Instant::now(),
                         );
                         input_bridge.sync_attachment(&core);
-                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        drain_effects!(&mut core, "session disconnected");
                         publish!(&core);
                     }
                     RuntimeIntent::OpenDisplay(display_id) => {
@@ -911,7 +1147,7 @@ async fn run_client_loop(
                             Instant::now(),
                         );
                         input_bridge.sync_attachment(&core);
-                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        drain_effects!(&mut core, "session disconnected");
                         publish!(&core);
                     }
                     RuntimeIntent::CloseDisplay(display_id) => {
@@ -938,11 +1174,7 @@ async fn run_client_loop(
                             use anyremote_client_core::platform::LocalInputAdapter as _;
                             let _ = local_input.set_system_key_grab(false);
                             detach_by_id(&mut core, &mut next_req_id, att_id, Instant::now());
-                            drain_core_effects(
-                                &mut core,
-                                active_ctrl_tx.as_ref(),
-                                active_input_tx.as_ref(),
-                            );
+                            drain_effects!(&mut core, "session disconnected");
                             publish!(&core);
                         }
                     }
@@ -960,11 +1192,7 @@ async fn run_client_loop(
                             .map(|a| a.id);
                         if let Some(att_id) = target_att {
                             detach_by_id(&mut core, &mut next_req_id, att_id, Instant::now());
-                            drain_core_effects(
-                                &mut core,
-                                active_ctrl_tx.as_ref(),
-                                active_input_tx.as_ref(),
-                            );
+                            drain_effects!(&mut core, "session disconnected");
                             publish!(&core);
                         }
                     }
@@ -978,11 +1206,7 @@ async fn run_client_loop(
                             let _ = local_input.set_system_key_grab(false);
                         }
                         detach_by_id(&mut core, &mut next_req_id, attachment, Instant::now());
-                        drain_core_effects(
-                            &mut core,
-                            active_ctrl_tx.as_ref(),
-                            active_input_tx.as_ref(),
-                        );
+                        drain_effects!(&mut core, "session disconnected");
                         publish!(&core);
                     }
                     RuntimeIntent::Launch { launcher_id } => {
@@ -996,14 +1220,14 @@ async fn run_client_loop(
                             },
                             Instant::now(),
                         );
-                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        drain_effects!(&mut core, "session disconnected");
                         publish!(&core);
                     }
                     RuntimeIntent::CloseApp { app_id } => {
                         let id = next_req_id;
                         next_req_id += 1;
                         let _ = core.control(id, Command::CloseApp { app_id }, Instant::now());
-                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        drain_effects!(&mut core, "session disconnected");
                         publish!(&core);
                     }
                     RuntimeIntent::CloseWindow { window_id } => {
@@ -1122,11 +1346,14 @@ async fn run_client_loop(
                         }
                     }
                     RuntimeIntent::SendFiles(paths) => {
-                        if !paths.is_empty() {
-                            // Publish dropped local file URLs to the pasteboard so the
-                            // active `ARC1` clipboard offer stream automatically shares
-                            // them with the remote host for immediate paste/drop.
-                            let _ = clipboard.write_local_file_paths(&paths);
+                        if !paths.is_empty() && clipboard_enabled.load(Ordering::Acquire) {
+                            // Publish dropped local file URLs to the shared pasteboard
+                            // without suppressing `changeCount` so the active `ARC1`
+                            // offer stream immediately shares them with the remote host.
+                            let _ = clipboard
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .publish_local_file_paths(&paths);
                         }
                     }
                     RuntimeIntent::ViewEvent {
@@ -1155,11 +1382,7 @@ async fn run_client_loop(
                                     let _ =
                                         core.request_native_view(ViewAction::Select(att), now);
                                     pending_focus_attachment = Some(att);
-                                    drain_core_effects(
-                                        &mut core,
-                                        active_ctrl_tx.as_ref(),
-                                        active_input_tx.as_ref(),
-                                    );
+                                    drain_effects!(&mut core, "session disconnected");
                                     publish!(&core);
                                 }
                                 continue;
@@ -1200,10 +1423,14 @@ async fn run_client_loop(
                                 "[anyremote-client-macos] input_bridge on_event error: {err:#}"
                             );
                         }
-                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        drain_effects!(&mut core, "session disconnected");
+                        publish_ime_ctx!(&core);
                     }
                     RuntimeIntent::PublishClipboard(offer) => {
-                        let _ = clipboard.publish_remote_offer(offer.clone());
+                        let _ = clipboard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .publish_remote_offer(offer.clone());
                         on_event(MacEmbeddedEvent::ClipboardOffer(offer));
                     }
                     RuntimeIntent::SetSessionAudio(enabled) => {
@@ -1255,64 +1482,72 @@ async fn run_client_loop(
                         publish!(&core);
                     }
                     RuntimeIntent::SetMicrophone(enabled) => {
-                        session_mic_capturing = enabled;
+                        session_mic_allowed = enabled;
                         if enabled {
-                            if let Some(tx) = active_mic_tx.clone()
-                                && let Ok(encoder) = MacOpusEncoder::new(mic_generation)
+                            if session_mic_supported
+                                && session_mic_demanded
+                                && session_mic_generation.is_none()
+                                && session_mic_start_req.is_none()
+                                && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
                             {
-                                mic_generation += 1;
-                                struct MicOpusSink {
-                                    encoder: MacOpusEncoder,
-                                    tx: mpsc::Sender<AudioPacket>,
-                                }
-                                impl PcmCaptureSink for MicOpusSink {
-                                    fn on_pcm_48k_stereo(&mut self, interleaved_s16: &[i16]) {
-                                        if let Ok(pkts) =
-                                            self.encoder.push_pcm_48k_stereo(interleaved_s16)
-                                        {
-                                            for pkt in pkts {
-                                                let _ = self.tx.try_send(pkt);
-                                            }
-                                        }
-                                    }
-
-                                    fn on_device_error(
-                                        &mut self,
-                                        _err: anyremote_client_core::platform::PlatformError,
-                                    ) {
-                                    }
-                                }
-                                if mic_input
-                                    .start_capture(None, Box::new(MicOpusSink { encoder, tx }))
-                                    .is_ok()
-                                    && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
-                                {
-                                    let id = next_req_id;
-                                    next_req_id += 1;
-                                    if let Some(req_id) = RequestId::new(id) {
-                                        let _ = ctrl_tx.try_send(ControlRequest {
-                                            id: req_id,
-                                            command: Command::StartSessionMicrophone {
-                                                profile: AudioProfile::Opus10,
+                                let id = next_req_id;
+                                next_req_id += 1;
+                                if let Some(req_id) = RequestId::new(id) {
+                                    session_mic_start_req = Some(id);
+                                    let _ = ctrl_tx.try_send(ControlRequest {
+                                        id: req_id,
+                                        command: Command::StartSessionMicrophone {
+                                            profile: if session_audio_opus10 {
+                                                AudioProfile::Opus10
+                                            } else {
+                                                AudioProfile::Pcm
                                             },
-                                        });
-                                    }
+                                        },
+                                    });
                                 }
                             }
                         } else {
                             mic_input.stop_capture();
-                            if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                            session_mic_capturing = false;
+                            session_mic_start_req = None;
+                            if let Some(gen_id) = session_mic_generation.take()
+                                && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
+                            {
                                 let id = next_req_id;
                                 next_req_id += 1;
                                 if let Some(req_id) = RequestId::new(id) {
                                     let _ = ctrl_tx.try_send(ControlRequest {
                                         id: req_id,
                                         command: Command::StopSessionMicrophone {
-                                            generation: mic_generation.saturating_sub(1).max(1),
+                                            generation: gen_id,
                                         },
                                     });
                                 }
                             }
+                        }
+                        publish!(&core);
+                    }
+                    RuntimeIntent::SetMicrophoneDevice(device_id) => {
+                        mic_device_id = device_id;
+                        if session_mic_capturing
+                            && let Some(gen_id) = session_mic_generation
+                            && let Some(tx) = active_mic_tx.clone()
+                        {
+                            if let Ok(encoder) =
+                                MacOpusEncoder::with_profile(gen_id, active_mic_profile)
+                                && mic_input
+                                    .start_capture(
+                                        mic_device_id.as_deref(),
+                                        Box::new(MicOpusSink { encoder, tx }),
+                                    )
+                                    .is_ok()
+                            {
+                                session_mic_capturing = true;
+                            } else {
+                                mic_input.stop_capture();
+                                session_mic_capturing = false;
+                            }
+                            publish!(&core);
                         }
                     }
                     RuntimeIntent::SetSystemKeyGrab(enabled) => {
@@ -1326,8 +1561,10 @@ async fn run_client_loop(
                 }
             }
             Some(()) = connected_rx.recv() => {
+                reconnect_attempt = 0;
+                reconnect_at = None;
                 core.on_connected();
-                drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                drain_effects!(&mut core, "session disconnected");
                 publish!(&core);
             }
             Some(event) = server_ev_rx.recv() => {
@@ -1340,12 +1577,14 @@ async fn run_client_loop(
                     app_audio_opus10,
                     microphone_session,
                     cursor_shape,
+                    clipboard_sync,
                     ..
                 } = event
                 {
                     session_audio_supported = session_audio;
                     session_audio_opus10 = app_audio_opus10;
                     session_mic_supported = microphone_session;
+                    server_clipboard_sync = clipboard_sync;
                     if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
                         if session_audio && session_audio_allowed && session_audio_generation.is_none() && session_audio_start_req.is_none() {
                             let id = next_req_id;
@@ -1447,10 +1686,114 @@ async fn run_client_loop(
                         }
                         continue;
                     }
+                    ServerEvent::SessionMicrophoneStarted {
+                        request_id,
+                        generation,
+                        profile,
+                    } => {
+                        if session_mic_start_req == Some(request_id.get()) {
+                            session_mic_start_req = None;
+                        }
+                        if !session_mic_allowed || !session_mic_demanded {
+                            if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                                let id = next_req_id;
+                                next_req_id += 1;
+                                if let Some(req_id) = RequestId::new(id) {
+                                    let _ = ctrl_tx.try_send(ControlRequest {
+                                        id: req_id,
+                                        command: Command::StopSessionMicrophone {
+                                            generation: *generation,
+                                        },
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        session_mic_generation = Some(*generation);
+                        active_mic_profile = *profile;
+                        if let Some(tx) = active_mic_tx.clone()
+                            && let Ok(encoder) = MacOpusEncoder::with_profile(*generation, *profile)
+                            && mic_input
+                                .start_capture(
+                                    mic_device_id.as_deref(),
+                                    Box::new(MicOpusSink { encoder, tx }),
+                                )
+                                .is_ok()
+                        {
+                            session_mic_capturing = true;
+                        } else {
+                            mic_input.stop_capture();
+                            session_mic_capturing = false;
+                        }
+                        publish!(&core);
+                        continue;
+                    }
+                    ServerEvent::SessionMicrophoneStopped { generation, .. } => {
+                        if session_mic_generation == Some(*generation) {
+                            session_mic_generation = None;
+                            mic_input.stop_capture();
+                            session_mic_capturing = false;
+                            publish!(&core);
+                        }
+                        continue;
+                    }
+                    ServerEvent::MicrophoneDemand { active } => {
+                        session_mic_demanded = *active;
+                        if *active {
+                            if session_mic_supported
+                                && session_mic_allowed
+                                && session_mic_generation.is_none()
+                                && session_mic_start_req.is_none()
+                                && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
+                            {
+                                let id = next_req_id;
+                                next_req_id += 1;
+                                if let Some(req_id) = RequestId::new(id) {
+                                    session_mic_start_req = Some(id);
+                                    let _ = ctrl_tx.try_send(ControlRequest {
+                                        id: req_id,
+                                        command: Command::StartSessionMicrophone {
+                                            profile: if session_audio_opus10 {
+                                                AudioProfile::Opus10
+                                            } else {
+                                                AudioProfile::Pcm
+                                            },
+                                        },
+                                    });
+                                }
+                            }
+                        } else {
+                            mic_input.stop_capture();
+                            session_mic_capturing = false;
+                            session_mic_start_req = None;
+                            if let Some(gen_id) = session_mic_generation.take()
+                                && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
+                            {
+                                let id = next_req_id;
+                                next_req_id += 1;
+                                if let Some(req_id) = RequestId::new(id) {
+                                    let _ = ctrl_tx.try_send(ControlRequest {
+                                        id: req_id,
+                                        command: Command::StopSessionMicrophone {
+                                            generation: gen_id,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                        publish!(&core);
+                        continue;
+                    }
                     ServerEvent::Error {
                         request_id, error, ..
                     } => {
                         let id = request_id.get();
+                        if session_mic_start_req == Some(id) {
+                            session_mic_start_req = None;
+                            session_mic_capturing = false;
+                            publish!(&core);
+                            continue;
+                        }
                         if session_audio_start_req == Some(id) {
                             session_audio_start_req = None;
                             let retryable = matches!(
@@ -1487,13 +1830,19 @@ async fn run_client_loop(
                 let ev_diag = event.diagnostic();
                 let before_attachments = active_attachment_ids(&core);
                 let now = Instant::now();
+                input_bridge.on_server_event(&event, now);
                 if let Err(err) = core.server(event, now) {
                     eprintln!("[anyremote-client-macos] ClientCore rejected {ev_diag}: {err:#}");
                 }
                 let after_attachments = active_attachment_ids(&core);
                 for retired in before_attachments.difference(&after_attachments) {
+                    let _ = video_tx.try_send(VideoIngress::RetireAttachment(*retired));
                     on_event(MacEmbeddedEvent::AttachmentClosed(*retired));
                 }
+                clipboard_enabled.store(
+                    server_clipboard_sync && core.remote_allowed(),
+                    Ordering::Release,
+                );
                 if let Some((Some(resize_att), _, _)) = &deferred_window_resize
                     && core.attachment.as_ref().map(|a| a.id) != Some(*resize_att)
                 {
@@ -1570,7 +1919,9 @@ async fn run_client_loop(
                 if let Err(err) = input_bridge.poll_pointer_effects(&mut core, now) {
                     eprintln!("[anyremote-client-macos] input_bridge poll error: {err:#}");
                 }
-                drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                let _ = input_bridge.sync_ime(&mut core, now);
+                drain_effects!(&mut core, "session disconnected");
+                publish_ime_ctx!(&core);
                 publish!(&core);
             }
             Some(reason) = disconnect_rx.recv() => {
@@ -1578,19 +1929,43 @@ async fn run_client_loop(
                 let _ = local_input.set_system_key_grab(false);
                 mic_input.stop_capture();
                 audio_receiver.clear_streams();
+                let _ = video_tx.try_send(VideoIngress::ResetAll);
+                clipboard_enabled.store(false, Ordering::Release);
+                server_clipboard_sync = false;
                 session_audio_generation = None;
                 session_audio_start_req = None;
                 session_audio_retry_on_ready = false;
+                session_audio_retry_attempts = 0;
+                session_mic_capturing = false;
+                session_mic_demanded = false;
+                session_mic_generation = None;
+                session_mic_start_req = None;
                 if let Some(task) = active_conn_task.take() {
                     task.abort();
                 }
                 pending_target = None;
                 deferred_window_resize = None;
+                pending_focus_attachment = None;
+                for (_, tx) in pending_assets.drain() {
+                    let _ = tx.send(Err(anyhow::anyhow!("disconnected: {reason}")));
+                }
+                for (_, tx) in pending_launcher_icons.drain() {
+                    let _ = tx.send(Err(anyhow::anyhow!("disconnected: {reason}")));
+                }
+                for (_, tx) in pending_searches.drain() {
+                    let _ = tx.send(Err(anyhow::anyhow!("disconnected: {reason}")));
+                }
                 active_ctrl_tx = None;
                 active_input_tx = None;
                 active_mic_tx = None;
                 input_bridge.reset();
+                publish_ime_ctx!(&core);
                 let _ = core.on_disconnected(&reason);
+                if config.auto_reconnect && want_connected {
+                    let delay = reconnect_backoff_delay(reconnect_attempt);
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    reconnect_at = Some(tokio::time::Instant::now() + delay);
+                }
                 publish!(&core);
                 on_event(MacEmbeddedEvent::Disconnected(reason));
             }

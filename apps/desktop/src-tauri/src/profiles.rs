@@ -505,3 +505,230 @@ impl ProfileStore {
         self.write(profiles)
     }
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PairProfileDraft {
+    #[serde(default)]
+    pub name: String,
+    pub pairing_input: String,
+    #[serde(default)]
+    pub pairing_code: String,
+    #[serde(default = "auto_connect_default")]
+    pub auto_connect: bool,
+    #[serde(default = "auto_connect_default")]
+    pub allow_microphone: bool,
+    #[serde(default)]
+    pub appearance: Option<RemoteAppearance>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InspectedCredential {
+    pub path: PathBuf,
+    pub is_bundle: bool,
+    pub suggested_name: Option<String>,
+    pub suggested_address: Option<String>,
+}
+
+pub(crate) fn inspect_credential_file(path: PathBuf) -> Result<InspectedCredential, String> {
+    match anyremote_session::ImportedCredential::load(&path) {
+        Ok(anyremote_session::ImportedCredential::Bundle(bundle)) => Ok(InspectedCredential {
+            path,
+            is_bundle: true,
+            suggested_name: Some(bundle.name),
+            suggested_address: bundle.addresses.into_iter().next(),
+        }),
+        Ok(anyremote_session::ImportedCredential::Identity(_)) => Ok(InspectedCredential {
+            path,
+            is_bundle: false,
+            suggested_name: None,
+            suggested_address: None,
+        }),
+        Err(error) => Err(format!("无法读取该文件：{error}")),
+    }
+}
+
+pub(crate) fn apply_bundle_defaults(
+    draft: &mut ProfileDraft,
+    store_identity: impl FnOnce(&anyremote_session::Identity) -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    if let Ok(anyremote_session::ImportedCredential::Bundle(bundle)) =
+        anyremote_session::ImportedCredential::load(&draft.identity_path)
+    {
+        if draft.name.trim().is_empty() {
+            draft.name = bundle.name;
+        }
+        if draft.address.trim().is_empty()
+            && let Some(first_addr) = bundle.addresses.first()
+        {
+            draft.address = first_addr.clone();
+        }
+        draft.identity_path = store_identity(&bundle.identity)?;
+    }
+    Ok(())
+}
+
+pub(crate) struct ResolvedPairingTarget {
+    pub address: SocketAddr,
+    pub expected_fingerprint: Option<String>,
+    pub code: String,
+    pub uri_name: Option<String>,
+}
+
+pub(crate) fn parse_pairing_target(
+    draft: &PairProfileDraft,
+) -> Result<ResolvedPairingTarget, String> {
+    let input = draft.pairing_input.trim();
+    if input.to_ascii_lowercase().starts_with("anyremote://pair?") {
+        let parsed = anyremote_session::parse_pairing_uri(input).map_err(|e| e.to_string())?;
+        Ok(ResolvedPairingTarget {
+            address: parsed.address,
+            expected_fingerprint: parsed.server_fingerprint,
+            code: parsed.code,
+            uri_name: parsed.name,
+        })
+    } else {
+        let address: SocketAddr = input
+            .parse()
+            .ok()
+            .filter(|addr: &SocketAddr| addr.port() != 0)
+            .ok_or("请输入有效的连接地址（例如 192.168.1.10:24946）或粘贴 anyremote://pair?... 配对链接。")?;
+        let code = if !draft.pairing_code.trim().is_empty() {
+            draft.pairing_code.trim().to_owned()
+        } else {
+            return Err("请输入被控端显示的 12 位一次性配对码。".into());
+        };
+        Ok(ResolvedPairingTarget {
+            address,
+            expected_fingerprint: None,
+            code,
+            uri_name: None,
+        })
+    }
+}
+
+pub(crate) fn format_pairing_error(error: impl std::fmt::Display) -> String {
+    let detail = format!("{error:#}");
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("protocol version mismatch")
+        || lower.contains("no application protocol")
+        || lower.contains("peer doesn't support any known protocol")
+        || lower.contains("error 120")
+    {
+        "与宿主机配对协议版本不兼容，请将客户端与宿主机升级到一致版本后重试。".to_owned()
+    } else {
+        detail
+    }
+}
+
+pub(crate) fn choose_paired_profile_name(
+    draft_name: &str,
+    uri_name: Option<String>,
+    server_name: String,
+    address: SocketAddr,
+) -> String {
+    if !draft_name.trim().is_empty() {
+        draft_name.trim().to_owned()
+    } else if let Some(name) = uri_name.filter(|s| !s.trim().is_empty()) {
+        name
+    } else if !server_name.trim().is_empty() {
+        server_name
+    } else {
+        address.to_string()
+    }
+}
+
+/// Parses the trailing numeric wire ID (`display_id` or `window_id`) from a
+/// Windows launcher token (`r{attempt}-{d|w}-{session}-{connection}-{id}`) or
+/// a shared projection ID (`{backend}-{disp|win}-{id}`).
+fn parse_remote_target_numeric_id(ui_id: &str, kind: char) -> Option<u64> {
+    if let Some((scope, rest)) = ui_id.strip_prefix('r').and_then(|s| s.split_once('-'))
+        && scope.parse::<u64>().is_ok_and(|attempt| attempt > 0)
+        && !scope.starts_with('0')
+        && let Some((tag, ids)) = rest.split_once('-')
+        && tag.len() == 1
+        && tag.starts_with(kind)
+    {
+        let mut parts = ids.split('-');
+        let _session: u64 = parts.next()?.parse().ok()?;
+        let _connection: u64 = parts.next()?.parse().ok()?;
+        let raw_id: u64 = parts.next()?.parse().ok()?;
+        if parts.next().is_none() {
+            return Some(raw_id);
+        }
+    }
+    match kind {
+        'd' => anyremote_client_core::directory_projection::parse_display_ui_id(ui_id)
+            .map(|(_, id)| id),
+        'w' => {
+            anyremote_client_core::directory_projection::parse_window_ui_id(ui_id).map(|(_, id)| id)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a backend's live display UI token from `snapshot` for
+/// `switch_remote_view_mode`, matching Windows `r{attempt}-d-{session}-{conn}-{id}`
+/// tokens (and shared projection tokens) instead of guessing synthetic strings.
+pub(crate) fn resolve_remote_display_id(
+    snapshot: &crate::model::Directory,
+    backend_id: &str,
+    target_id: Option<u64>,
+) -> Result<String, String> {
+    let mut backend_displays = snapshot
+        .displays
+        .iter()
+        .filter(|d| d.backend_id == backend_id);
+    if let Some(raw) = target_id {
+        backend_displays
+            .find(|d| parse_remote_target_numeric_id(&d.id, 'd') == Some(raw))
+            .map(|d| d.id.clone())
+            .ok_or_else(|| format!("当前远端未找到目标显示器 #{raw}。"))
+    } else {
+        snapshot
+            .displays
+            .iter()
+            .filter(|d| d.backend_id == backend_id)
+            .find(|d| d.primary)
+            .or_else(|| {
+                snapshot
+                    .displays
+                    .iter()
+                    .find(|d| d.backend_id == backend_id)
+            })
+            .map(|d| d.id.clone())
+            .ok_or_else(|| "当前远端没有可用的显示器。".to_owned())
+    }
+}
+
+/// Resolves a backend's live window UI token from `snapshot` for
+/// `switch_remote_view_mode`, matching windows owned by `backend_id`'s
+/// applications rather than assuming a `{backend_id}:` prefix.
+pub(crate) fn resolve_remote_window_id(
+    snapshot: &crate::model::Directory,
+    backend_id: &str,
+    target_id: Option<u64>,
+) -> Result<String, String> {
+    let app_ids: HashSet<&str> = snapshot
+        .applications
+        .iter()
+        .filter(|app| app.backend_id == backend_id)
+        .map(|app| app.id.as_str())
+        .collect();
+    let mut backend_windows = snapshot
+        .windows
+        .iter()
+        .filter(|w| app_ids.contains(w.application_id.as_str()));
+    if let Some(raw) = target_id {
+        backend_windows
+            .find(|w| parse_remote_target_numeric_id(&w.id, 'w') == Some(raw))
+            .map(|w| w.id.clone())
+            .ok_or_else(|| format!("当前远端未找到目标窗口 #{raw}。"))
+    } else {
+        backend_windows
+            .next()
+            .map(|w| w.id.clone())
+            .ok_or_else(|| "当前远端没有可见窗口。".to_owned())
+    }
+}

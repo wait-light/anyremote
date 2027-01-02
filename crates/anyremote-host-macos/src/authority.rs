@@ -113,11 +113,11 @@ impl SessionAuthority for MacSessionAuthority {
     }
 
     fn launch_application(&mut self, req: &LaunchRequest) -> Result<LaunchedApp, HostError> {
-        let mut cmd = if req
+        let is_bundle = req
             .executable
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        {
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        let mut cmd = if is_bundle {
             let mut c = Command::new("/usr/bin/open");
             c.arg("-a").arg(&req.executable);
             if !req.args.is_empty() {
@@ -129,11 +129,20 @@ impl SessionAuthority for MacSessionAuthority {
             c.args(&req.args);
             c
         };
-        let child = cmd.spawn().map_err(HostError::native)?;
+        let mut child = cmd.spawn().map_err(HostError::native)?;
+        let pid = child.id();
+        if is_bundle {
+            let status = child.wait().map_err(HostError::native)?;
+            if !status.success() {
+                return Err(HostError::native(std::io::Error::other(format!(
+                    "/usr/bin/open exited with status {status}"
+                ))));
+            }
+        }
         self.next_app_id = self.next_app_id.saturating_add(1);
         Ok(LaunchedApp {
             app_id: self.next_app_id,
-            process_id: child.id(),
+            process_id: pid,
         })
     }
 }
