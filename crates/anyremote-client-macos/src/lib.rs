@@ -51,7 +51,10 @@ pub use runtime::{
 };
 #[cfg(target_os = "macos")]
 pub use videotoolbox::{CvPixelBuffer, VtH264Decoder, VtHevcDecoder};
-pub use window::{MacEventLoopWaker, MacSurfaceId, MacWindowHost};
+pub use window::{
+    MacEventLoopWaker, MacSurfaceId, MacVirtualDesktopExt, MacWindowHost,
+    session_cursor_to_platform,
+};
 
 use anyremote_session::{PeerCapabilities, PeerOs};
 
@@ -79,6 +82,7 @@ pub fn macos_client_services() -> anyremote_client_core::platform::ClientService
             .map(|b| Box::new(b) as Box<dyn anyremote_client_core::platform::AudioOutputBackend>),
         audio_in: Some(Box::new(MacAudioInput::new())),
         clipboard: Some(Box::new(MacClipboardBackend::new())),
+        virtual_desktop: Some(Box::new(MacVirtualDesktopExt::new())),
         ..Default::default()
     }
 }

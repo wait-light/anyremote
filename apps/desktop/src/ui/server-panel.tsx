@@ -313,33 +313,71 @@ export function ServerPanel({
               </p>
             )}
 
-          {needsMacPermissions && localServer.openPrivacySettings && (
-            <div role="status" className="server-banner">
-              <span>{snapshot.statusDetail}</span>
-              <div className="server-hero-actions">
-                <button
-                  type="button"
-                  className="launcher-footer-button launcher-primary"
-                  disabled={working}
-                  onClick={() =>
-                    void localServer.openPrivacySettings?.('screenCapture')
-                  }
-                >
-                  屏幕录制权限
-                </button>
-                <button
-                  type="button"
-                  className="launcher-footer-button"
-                  disabled={working}
-                  onClick={() =>
-                    void localServer.openPrivacySettings?.('accessibility')
-                  }
-                >
-                  辅助功能权限
-                </button>
+          {(needsMacPermissions ||
+            (snapshot?.macosPermissions &&
+              !snapshot.macosPermissions.inputMonitoring)) &&
+            localServer.openPrivacySettings && (
+              <div role="status" className="server-banner">
+                <span>
+                  {needsMacPermissions
+                    ? snapshot.statusDetail
+                    : '未授予「输入监控」权限：整桌面模式下的 Cmd+Tab / Spotlight 系统快捷键拦截需要开启此权限。'}
+                </span>
+                <div className="server-hero-actions">
+                  {(!snapshot?.macosPermissions ||
+                    !snapshot.macosPermissions.screenCapture) && (
+                    <button
+                      type="button"
+                      className="launcher-footer-button launcher-primary"
+                      disabled={working}
+                      onClick={() =>
+                        void localServer.openPrivacySettings?.('screenCapture')
+                      }
+                    >
+                      屏幕录制权限
+                    </button>
+                  )}
+                  {(!snapshot?.macosPermissions ||
+                    !snapshot.macosPermissions.accessibility) && (
+                    <button
+                      type="button"
+                      className="launcher-footer-button"
+                      disabled={working}
+                      onClick={() =>
+                        void localServer.openPrivacySettings?.('accessibility')
+                      }
+                    >
+                      辅助功能权限
+                    </button>
+                  )}
+                  {snapshot?.macosPermissions &&
+                    !snapshot.macosPermissions.inputMonitoring && (
+                      <button
+                        type="button"
+                        className="launcher-footer-button"
+                        disabled={working}
+                        onClick={() =>
+                          void localServer.openPrivacySettings?.(
+                            'inputMonitoring',
+                          )
+                        }
+                      >
+                        输入监控权限
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    className="launcher-footer-button"
+                    disabled={working}
+                    onClick={() =>
+                      void localServer.openPrivacySettings?.('microphone')
+                    }
+                  >
+                    麦克风权限
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
           {snapshot?.macosVirtualHid &&
             !snapshot.macosVirtualHid.pointingReady &&

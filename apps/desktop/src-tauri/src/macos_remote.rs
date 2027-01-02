@@ -21,6 +21,7 @@ use anyremote_client_core::{
 use anyremote_client_macos::{
     MacClientConfig, MacDecodedFrame, MacEmbeddedClient, MacEmbeddedDirectory, MacEmbeddedEvent,
     MacGraphicsPipeline, MacSurfaceId, MacVideoPresenter, MacWindowHost, ModifierPolicy,
+    session_cursor_to_platform,
 };
 use anyremote_session::{ImportedCredential, pair_online, parse_pairing_uri};
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,24 @@ thread_local! {
     static MAIN_VIEWER: RefCell<Option<MainThreadViewer>> = const { RefCell::new(None) };
 }
 
+fn apply_cursor_on_main_thread(profile_id: &str, shape: &anyremote_session::CursorShape) {
+    let platform_cursor = session_cursor_to_platform(shape);
+    MAIN_VIEWER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(viewer) = slot.as_mut() else {
+            return;
+        };
+        let target_surfaces: Vec<MacSurfaceId> = viewer
+            .surfaces
+            .iter()
+            .filter_map(|((pid, _), &sid)| (pid == profile_id).then_some(sid))
+            .collect();
+        for sid in target_surfaces {
+            viewer.host.set_cursor(sid, &platform_cursor);
+        }
+    });
+}
+
 fn present_on_main_thread(
     profile_id: String,
     decoded: MacDecodedFrame,
@@ -138,6 +157,10 @@ fn present_on_main_thread(
                     .get(&surface)
                     .cloned()
                 {
+                    if let anyremote_client_macos::MacViewEvent::FocusChanged { focused, .. } = ev {
+                        let grab = focused && target.snapshot().mapped_display.is_some();
+                        let _ = target.set_system_key_grab(grab);
+                    }
                     let _ = target.send_view_event(ev);
                 }
             });
@@ -455,7 +478,43 @@ impl MacRemotes {
                         });
                     }
                 }
-                MacEmbeddedEvent::ClipboardOffer(_) => {}
+                MacEmbeddedEvent::ClipboardOffer(offer) => {
+                    diagnostic!(
+                        "macOS remote {} clipboard offer: gen={} formats={:?} files={}",
+                        profile_id,
+                        offer.generation,
+                        offer.formats,
+                        offer.files.len()
+                    );
+                    let _ = app_handle.emit(
+                        "anyremote://macos-clipboard-offer",
+                        serde_json::json!({
+                            "profileId": profile_id,
+                            "generation": offer.generation,
+                            "formatCount": offer.formats.len(),
+                            "fileCount": offer.files.len(),
+                        }),
+                    );
+                }
+                MacEmbeddedEvent::CursorChanged(shape) => {
+                    let pid = profile_id.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        apply_cursor_on_main_thread(&pid, &shape);
+                    });
+                }
+                MacEmbeddedEvent::DragFeedback {
+                    attachment,
+                    visible,
+                } => {
+                    let _ = app_handle.emit(
+                        "anyremote://macos-drag-feedback",
+                        serde_json::json!({
+                            "profileId": profile_id,
+                            "attachment": attachment,
+                            "visible": visible,
+                        }),
+                    );
+                }
                 MacEmbeddedEvent::Disconnected(reason) => {
                     diagnostic!("macOS remote {} disconnected: {}", profile_id, reason);
                     let pid_close = profile_id.clone();

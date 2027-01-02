@@ -3,15 +3,22 @@
 #![cfg(target_os = "macos")]
 
 use anyremote_client_core::platform::{ClipboardBackend, ClipboardChunkReader, PlatformError};
-use anyremote_session::clipboard_sync::{ClipboardFormat, ClipboardOffer, OfferMessage};
+use anyremote_session::{
+    clipboard_sync::{
+        ClipboardFormat, ClipboardOffer, MAX_VIRTUAL_FILE_BYTES, MAX_VIRTUAL_FILES, OfferMessage,
+        VirtualFileEntry,
+    },
+    exchange::valid_relative_path,
+};
 use bytes::Bytes;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{CStr, c_char, c_void},
-    fs::File,
+    fs::{self, File},
     io::Read,
     mem::transmute,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 type Id = *mut c_void;
@@ -119,6 +126,7 @@ pub struct MacClipboardBackend {
     last_seen_change_count: isize,
     suppressed_change_count: Option<isize>,
     cached_local_formats: HashMap<ClipboardFormat, Bytes>,
+    cached_local_files: Vec<PathBuf>,
 }
 
 impl Default for MacClipboardBackend {
@@ -136,6 +144,7 @@ impl MacClipboardBackend {
             last_seen_change_count: 0,
             suppressed_change_count: None,
             cached_local_formats: HashMap::new(),
+            cached_local_files: Vec::new(),
         };
         backend.last_seen_change_count = backend.change_count();
         backend
@@ -237,8 +246,103 @@ impl MacClipboardBackend {
         Ok(new_count)
     }
 
+    /// Reads local file paths copied in Finder from `NSFilenamesPboardType`.
+    pub fn read_local_file_paths(&self) -> Vec<PathBuf> {
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Standard `NSPasteboard` `propertyListForType:@"NSFilenamesPboardType"` read.
+        unsafe {
+            let pb = msg_0(cls(c"NSPasteboard") as Id, sel(c"generalPasteboard"));
+            if pb.is_null() {
+                return Vec::new();
+            }
+            let ns_type = nsstring_owned("NSFilenamesPboardType");
+            let plist = msg_1_id(pb, sel(c"propertyListForType:"), ns_type);
+            objc_release(ns_type);
+            if plist.is_null() {
+                return Vec::new();
+            }
+            let is_kind_fn: unsafe extern "C" fn(Id, Sel, Class) -> u8 =
+                transmute(objc_msgSend as *const ());
+            if is_kind_fn(plist, sel(c"isKindOfClass:"), cls(c"NSArray")) == 0 {
+                return Vec::new();
+            }
+            let count_fn: unsafe extern "C" fn(Id, Sel) -> NSUInteger =
+                transmute(objc_msgSend as *const ());
+            let item_fn: unsafe extern "C" fn(Id, Sel, NSUInteger) -> Id =
+                transmute(objc_msgSend as *const ());
+            let utf8_fn: unsafe extern "C" fn(Id, Sel) -> *const c_char =
+                transmute(objc_msgSend as *const ());
+
+            let count = count_fn(plist, sel(c"count"));
+            let mut paths = Vec::with_capacity(count.min(MAX_VIRTUAL_FILES));
+            for i in 0..count.min(MAX_VIRTUAL_FILES) {
+                let item = item_fn(plist, sel(c"objectAtIndex:"), i);
+                if item.is_null() {
+                    continue;
+                }
+                let cstr = utf8_fn(item, sel(c"UTF8String"));
+                if cstr.is_null() {
+                    continue;
+                }
+                if let Ok(s) = CStr::from_ptr(cstr).to_str()
+                    && !s.is_empty()
+                {
+                    paths.push(PathBuf::from(s));
+                }
+            }
+            paths
+        }
+    }
+
+    /// Writes downloaded file URLs to `[NSPasteboard generalPasteboard]` and
+    /// suppresses the resulting `changeCount` bump to prevent echo loops.
+    pub fn write_local_file_paths(&mut self, paths: &[PathBuf]) -> Result<isize, PlatformError> {
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Standard `NSPasteboard` `clearContents` + `writeObjects:` with `NSURL`s.
+        let new_count = unsafe {
+            let pb = msg_0(cls(c"NSPasteboard") as Id, sel(c"generalPasteboard"));
+            if pb.is_null() {
+                return Err(PlatformError::Native(
+                    "NSPasteboard generalPasteboard returned null".into(),
+                ));
+            }
+            let clear_fn: unsafe extern "C" fn(Id, Sel) -> isize =
+                transmute(objc_msgSend as *const ());
+            let _ = clear_fn(pb, sel(c"clearContents"));
+
+            let arr = msg_0(cls(c"NSMutableArray") as Id, sel(c"array"));
+            let add_fn: unsafe extern "C" fn(Id, Sel, Id) = transmute(objc_msgSend as *const ());
+            let url_cls = cls(c"NSURL") as Id;
+            for path in paths {
+                let Some(s) = path.to_str() else {
+                    continue;
+                };
+                let ns_str = nsstring_owned(s);
+                let ns_url = msg_1_id(url_cls, sel(c"fileURLWithPath:"), ns_str);
+                objc_release(ns_str);
+                if !ns_url.is_null() {
+                    add_fn(arr, sel(c"addObject:"), ns_url);
+                }
+            }
+            let write_fn: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
+                transmute(objc_msgSend as *const ());
+            let ok = write_fn(pb, sel(c"writeObjects:"), arr) != 0;
+            if !ok {
+                return Err(PlatformError::Native(
+                    "NSPasteboard writeObjects: failed".into(),
+                ));
+            }
+            let count_fn: unsafe extern "C" fn(Id, Sel) -> isize =
+                transmute(objc_msgSend as *const ());
+            count_fn(pb, sel(c"changeCount"))
+        };
+        self.last_seen_change_count = new_count;
+        self.suppressed_change_count = Some(new_count);
+        Ok(new_count)
+    }
+
     /// Checks whether the local client pasteboard changed since the last observation,
-    /// suppressing changes written by [`Self::write_local_format`].
+    /// suppressing changes written by [`Self::write_local_format`] / [`Self::write_local_file_paths`].
     pub fn poll_local_offer(&mut self) -> Option<OfferMessage> {
         let count = self.change_count();
         if count == self.last_seen_change_count {
@@ -249,6 +353,22 @@ impl MacClipboardBackend {
             self.suppressed_change_count = None;
             return None;
         }
+
+        let file_paths = self.read_local_file_paths();
+        if !file_paths.is_empty() {
+            let (entries, local_paths) = build_virtual_file_entries(&file_paths);
+            if !entries.is_empty() {
+                self.cached_local_formats.clear();
+                self.cached_local_files = local_paths;
+                self.local_generation += 1;
+                return Some(OfferMessage::Offer(ClipboardOffer {
+                    generation: self.local_generation,
+                    formats: Vec::new(),
+                    files: entries,
+                }));
+            }
+        }
+
         let mut cached = HashMap::new();
         let mut formats = Vec::new();
         for fmt in self.available_formats() {
@@ -260,6 +380,7 @@ impl MacClipboardBackend {
             }
         }
         self.cached_local_formats = cached;
+        self.cached_local_files.clear();
         if formats.is_empty() {
             Some(OfferMessage::Clear)
         } else {
@@ -281,10 +402,120 @@ impl MacClipboardBackend {
         }
     }
 
+    /// Returns the local path for `generation` and `index` when serving host `FetchFile`.
+    pub fn cached_local_file(&self, generation: u64, index: u32) -> Option<PathBuf> {
+        if generation != 0 && generation == self.local_generation {
+            self.cached_local_files.get(index as usize).cloned()
+        } else {
+            None
+        }
+    }
+
     /// Writes UTF-8 text directly to `[NSPasteboard generalPasteboard]`.
     pub fn write_local_text(&mut self, text: &str) -> Result<(), PlatformError> {
         self.write_local_format(ClipboardFormat::Text, text.as_bytes())
             .map(|_| ())
+    }
+}
+
+fn system_time_to_filetime(time: std::time::SystemTime) -> u64 {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| (d.as_secs().saturating_add(EPOCH_DIFF_SECS)).saturating_mul(10_000_000))
+        .unwrap_or(0)
+}
+
+/// Builds validated `ARC1` virtual file descriptors and matching local paths
+/// from a list of copied filesystem paths (files and/or directories).
+pub fn build_virtual_file_entries(paths: &[PathBuf]) -> (Vec<VirtualFileEntry>, Vec<PathBuf>) {
+    let mut entries = Vec::new();
+    let mut local_paths = Vec::new();
+    let mut seen_upper = HashSet::new();
+
+    for root in paths {
+        if entries.len() >= MAX_VIRTUAL_FILES {
+            break;
+        }
+        let Ok(meta) = fs::metadata(root) else {
+            continue;
+        };
+        let Some(name) = root.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let rel = name.replace('\\', "/");
+        collect_entry(
+            root,
+            &rel,
+            &meta,
+            &mut seen_upper,
+            &mut entries,
+            &mut local_paths,
+        );
+    }
+    (entries, local_paths)
+}
+
+fn collect_entry(
+    path: &Path,
+    rel: &str,
+    meta: &fs::Metadata,
+    seen_upper: &mut HashSet<String>,
+    entries: &mut Vec<VirtualFileEntry>,
+    local_paths: &mut Vec<PathBuf>,
+) {
+    if entries.len() >= MAX_VIRTUAL_FILES {
+        return;
+    }
+    if !valid_relative_path(rel) || rel.encode_utf16().count() >= 260 {
+        return;
+    }
+    let upper = rel.to_uppercase();
+    if !seen_upper.insert(upper) {
+        return;
+    }
+    let modified_filetime = meta.modified().map(system_time_to_filetime).unwrap_or(0);
+    if meta.is_dir() {
+        entries.push(VirtualFileEntry {
+            rel_path: rel.to_owned(),
+            is_dir: true,
+            size: 0,
+            modified_filetime,
+            attributes: 0x10,
+        });
+        local_paths.push(path.to_path_buf());
+        if let Ok(rd) = fs::read_dir(path) {
+            for child in rd.flatten() {
+                if entries.len() >= MAX_VIRTUAL_FILES {
+                    break;
+                }
+                let child_path = child.path();
+                let Ok(child_meta) = fs::metadata(&child_path) else {
+                    continue;
+                };
+                let Some(child_name) = child_path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let child_rel = format!("{rel}/{}", child_name.replace('\\', "/"));
+                collect_entry(
+                    &child_path,
+                    &child_rel,
+                    &child_meta,
+                    seen_upper,
+                    entries,
+                    local_paths,
+                );
+            }
+        }
+    } else if meta.is_file() && meta.len() <= MAX_VIRTUAL_FILE_BYTES {
+        entries.push(VirtualFileEntry {
+            rel_path: rel.to_owned(),
+            is_dir: false,
+            size: meta.len(),
+            modified_filetime,
+            attributes: 0x20,
+        });
+        local_paths.push(path.to_path_buf());
     }
 }
 

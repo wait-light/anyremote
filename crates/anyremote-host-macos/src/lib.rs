@@ -5,6 +5,7 @@ pub mod authority;
 pub mod clipboard;
 pub mod hid_broker;
 pub mod input;
+pub mod launchers;
 pub mod media;
 pub mod observer;
 pub mod runtime;
@@ -36,7 +37,7 @@ pub const fn macos_host_capabilities() -> PeerCapabilities {
         hid_physical_keys: true,
         precise_scroll: true,
         inline_ime_composition: false,
-        clipboard_virtual_files: false,
+        clipboard_virtual_files: true,
         passkey_ms_rdpewa: false,
         secure_desktop_events: false,
         per_app_audio: true,

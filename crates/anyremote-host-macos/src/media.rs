@@ -960,13 +960,68 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                     client: self.resolved_bounds,
                     capture_origin: [self.resolved_bounds[0], self.resolved_bounds[1]],
                 };
-                let surface = SurfaceMapping {
+                let capture_ts = (self.sequence + 1) as i64 * 166_667;
+                let mut surfaces = vec![SurfaceMapping {
                     window_id: *root_window_id,
                     geometry: geom.clone(),
                     enabled: true,
                     foreground: true,
-                    capture_timestamp_100ns: (self.sequence + 1) as i64 * 166_667,
-                };
+                    capture_timestamp_100ns: capture_ts,
+                }];
+                // Attach any live same-PID elevated popups/menus/sheets that overlap
+                // the captured root canvas so the client stays aware of the window family
+                // without shrinking or distorting the anchored root sourceRect.
+                if let Some(owner_pid) =
+                    crate::observer::MacDesktopObserver::window_owner_pid(*root_window_id)
+                {
+                    let root_w_px = (self.resolved_bounds[2] - self.resolved_bounds[0]).max(1);
+                    let root_h_px = (self.resolved_bounds[3] - self.resolved_bounds[1]).max(1);
+                    for (popup_wid, pb) in
+                        crate::observer::MacDesktopObserver::popup_windows_for_pid(
+                            owner_pid,
+                            *root_window_id,
+                        )
+                    {
+                        if surfaces.len() >= 16 {
+                            break;
+                        }
+                        let clipped = [
+                            pb[0].clamp(
+                                self.resolved_bounds[0],
+                                self.resolved_bounds[0] + root_w_px,
+                            ),
+                            pb[1].clamp(
+                                self.resolved_bounds[1],
+                                self.resolved_bounds[1] + root_h_px,
+                            ),
+                            pb[2].clamp(
+                                self.resolved_bounds[0],
+                                self.resolved_bounds[0] + root_w_px,
+                            ),
+                            pb[3].clamp(
+                                self.resolved_bounds[1],
+                                self.resolved_bounds[1] + root_h_px,
+                            ),
+                        ];
+                        if clipped[2] > clipped[0] && clipped[3] > clipped[1] {
+                            let pgeom = Geometry {
+                                position_revision: rev,
+                                layout_revision: rev,
+                                input_revision: rev,
+                                window: clipped,
+                                client: clipped,
+                                capture_origin: [self.resolved_bounds[0], self.resolved_bounds[1]],
+                            };
+                            surfaces.push(SurfaceMapping {
+                                window_id: popup_wid,
+                                geometry: pgeom,
+                                enabled: true,
+                                foreground: true,
+                                capture_timestamp_100ns: capture_ts,
+                            });
+                        }
+                    }
+                }
                 (
                     *attachment,
                     0u32,
@@ -974,7 +1029,7 @@ impl HostMediaPipeline for MacHostMediaPipeline {
                     ViewMapping::Window {
                         window_id: *root_window_id,
                         geometry: geom,
-                        surfaces: vec![surface],
+                        surfaces,
                     },
                     *codec,
                     *tier,

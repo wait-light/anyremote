@@ -2,9 +2,21 @@
 //! `anyremote-session::clipboard_sync` (`ARC1`).
 
 use anyremote_host_core::HostError;
-use anyremote_session::clipboard_sync::{ClipboardFormat, ClipboardOffer, OfferMessage};
+use anyremote_session::{
+    clipboard_sync::{
+        ClipboardFormat, ClipboardOffer, MAX_VIRTUAL_FILE_BYTES, MAX_VIRTUAL_FILES, OfferMessage,
+        VirtualFileEntry,
+    },
+    exchange::valid_relative_path,
+};
 use bytes::Bytes;
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::UNIX_EPOCH,
+};
 
 /// Abstraction over the host OS pasteboard so production uses `NSPasteboard`
 /// while tests can run without mutating the developer's macOS clipboard.
@@ -13,6 +25,12 @@ pub trait HostPasteboard: Send + Sync + 'static {
     fn available_formats(&self) -> Vec<ClipboardFormat>;
     fn read_format(&self, format: ClipboardFormat) -> Result<Bytes, HostError>;
     fn write_format(&self, format: ClipboardFormat, bytes: &[u8]) -> Result<isize, HostError>;
+    fn read_file_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn write_file_paths(&self, _paths: &[PathBuf]) -> Result<isize, HostError> {
+        Ok(self.change_count())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -230,6 +248,96 @@ mod native_pasteboard {
                 Ok(count_fn(pb, sel(c"changeCount")))
             }
         }
+
+        fn read_file_paths(&self) -> Vec<PathBuf> {
+            let _pool = AutoreleasePool::push();
+            // SAFETY: Standard `NSPasteboard` `propertyListForType:@"NSFilenamesPboardType"` read.
+            unsafe {
+                let pb = msg_0(cls(c"NSPasteboard") as Id, sel(c"generalPasteboard"));
+                if pb.is_null() {
+                    return Vec::new();
+                }
+                let ns_type = nsstring_owned("NSFilenamesPboardType");
+                let plist = msg_1_id(pb, sel(c"propertyListForType:"), ns_type);
+                objc_release(ns_type);
+                if plist.is_null() {
+                    return Vec::new();
+                }
+                let is_kind_fn: unsafe extern "C" fn(Id, Sel, Class) -> u8 =
+                    transmute(objc_msgSend as *const ());
+                if is_kind_fn(plist, sel(c"isKindOfClass:"), cls(c"NSArray")) == 0 {
+                    return Vec::new();
+                }
+                let count_fn: unsafe extern "C" fn(Id, Sel) -> NSUInteger =
+                    transmute(objc_msgSend as *const ());
+                let item_fn: unsafe extern "C" fn(Id, Sel, NSUInteger) -> Id =
+                    transmute(objc_msgSend as *const ());
+                let utf8_fn: unsafe extern "C" fn(Id, Sel) -> *const c_char =
+                    transmute(objc_msgSend as *const ());
+
+                let count = count_fn(plist, sel(c"count"));
+                let mut paths = Vec::with_capacity(count.min(MAX_VIRTUAL_FILES));
+                for i in 0..count.min(MAX_VIRTUAL_FILES) {
+                    let item = item_fn(plist, sel(c"objectAtIndex:"), i);
+                    if item.is_null() {
+                        continue;
+                    }
+                    let cstr = utf8_fn(item, sel(c"UTF8String"));
+                    if cstr.is_null() {
+                        continue;
+                    }
+                    if let Ok(s) = CStr::from_ptr(cstr).to_str()
+                        && !s.is_empty()
+                    {
+                        paths.push(PathBuf::from(s));
+                    }
+                }
+                paths
+            }
+        }
+
+        fn write_file_paths(&self, paths: &[PathBuf]) -> Result<isize, HostError> {
+            let _pool = AutoreleasePool::push();
+            // SAFETY: Standard `NSPasteboard` `clearContents` + `writeObjects:` with `NSURL`s.
+            unsafe {
+                let pb = msg_0(cls(c"NSPasteboard") as Id, sel(c"generalPasteboard"));
+                if pb.is_null() {
+                    return Err(HostError::Native(
+                        "NSPasteboard generalPasteboard returned null".into(),
+                    ));
+                }
+                let clear_fn: unsafe extern "C" fn(Id, Sel) -> isize =
+                    transmute(objc_msgSend as *const ());
+                let _ = clear_fn(pb, sel(c"clearContents"));
+
+                let arr = msg_0(cls(c"NSMutableArray") as Id, sel(c"array"));
+                let add_fn: unsafe extern "C" fn(Id, Sel, Id) =
+                    transmute(objc_msgSend as *const ());
+                let url_cls = cls(c"NSURL") as Id;
+                for path in paths {
+                    let Some(s) = path.to_str() else {
+                        continue;
+                    };
+                    let ns_str = nsstring_owned(s);
+                    let ns_url = msg_1_id(url_cls, sel(c"fileURLWithPath:"), ns_str);
+                    objc_release(ns_str);
+                    if !ns_url.is_null() {
+                        add_fn(arr, sel(c"addObject:"), ns_url);
+                    }
+                }
+                let write_fn: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
+                    transmute(objc_msgSend as *const ());
+                let ok = write_fn(pb, sel(c"writeObjects:"), arr) != 0;
+                if !ok {
+                    return Err(HostError::Native(
+                        "NSPasteboard writeObjects: failed".into(),
+                    ));
+                }
+                let count_fn: unsafe extern "C" fn(Id, Sel) -> isize =
+                    transmute(objc_msgSend as *const ());
+                Ok(count_fn(pb, sel(c"changeCount")))
+            }
+        }
     }
 }
 
@@ -263,11 +371,114 @@ impl HostPasteboard for MacHostClipboard {
     }
 }
 
+/// Converts a local filesystem `SystemTime` into a Windows `FILETIME` (100-ns since 1601).
+fn system_time_to_filetime(time: std::time::SystemTime) -> u64 {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| (d.as_secs().saturating_add(EPOCH_DIFF_SECS)).saturating_mul(10_000_000))
+        .unwrap_or(0)
+}
+
+/// Builds validated `ARC1` virtual file descriptors and matching local paths
+/// from a list of copied filesystem paths (files and/or directories).
+pub fn build_virtual_file_entries(paths: &[PathBuf]) -> (Vec<VirtualFileEntry>, Vec<PathBuf>) {
+    let mut entries = Vec::new();
+    let mut local_paths = Vec::new();
+    let mut seen_upper = HashSet::new();
+
+    for root in paths {
+        if entries.len() >= MAX_VIRTUAL_FILES {
+            break;
+        }
+        let Ok(meta) = fs::metadata(root) else {
+            continue;
+        };
+        let Some(name) = root.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let rel = name.replace('\\', "/");
+        collect_entry(
+            root,
+            &rel,
+            &meta,
+            &mut seen_upper,
+            &mut entries,
+            &mut local_paths,
+        );
+    }
+    (entries, local_paths)
+}
+
+fn collect_entry(
+    path: &Path,
+    rel: &str,
+    meta: &fs::Metadata,
+    seen_upper: &mut HashSet<String>,
+    entries: &mut Vec<VirtualFileEntry>,
+    local_paths: &mut Vec<PathBuf>,
+) {
+    if entries.len() >= MAX_VIRTUAL_FILES {
+        return;
+    }
+    if !valid_relative_path(rel) || rel.encode_utf16().count() >= 260 {
+        return;
+    }
+    let upper = rel.to_uppercase();
+    if !seen_upper.insert(upper) {
+        return;
+    }
+    let modified_filetime = meta.modified().map(system_time_to_filetime).unwrap_or(0);
+    if meta.is_dir() {
+        entries.push(VirtualFileEntry {
+            rel_path: rel.to_owned(),
+            is_dir: true,
+            size: 0,
+            modified_filetime,
+            attributes: 0x10,
+        });
+        local_paths.push(path.to_path_buf());
+        if let Ok(rd) = fs::read_dir(path) {
+            for child in rd.flatten() {
+                if entries.len() >= MAX_VIRTUAL_FILES {
+                    break;
+                }
+                let child_path = child.path();
+                let Ok(child_meta) = fs::metadata(&child_path) else {
+                    continue;
+                };
+                let Some(child_name) = child_path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let child_rel = format!("{rel}/{}", child_name.replace('\\', "/"));
+                collect_entry(
+                    &child_path,
+                    &child_rel,
+                    &child_meta,
+                    seen_upper,
+                    entries,
+                    local_paths,
+                );
+            }
+        }
+    } else if meta.is_file() && meta.len() <= MAX_VIRTUAL_FILE_BYTES {
+        entries.push(VirtualFileEntry {
+            rel_path: rel.to_owned(),
+            is_dir: false,
+            size: meta.len(),
+            modified_filetime,
+            attributes: 0x20,
+        });
+        local_paths.push(path.to_path_buf());
+    }
+}
+
 struct SyncInner {
     local_generation: u64,
     last_seen_change_count: isize,
     suppressed_change_count: Option<isize>,
     cached_formats: HashMap<ClipboardFormat, Bytes>,
+    cached_files: Vec<PathBuf>,
 }
 
 /// Echo-safe bidirectional clipboard sync coordinator for a single host connection.
@@ -286,12 +497,13 @@ impl ClipboardSyncState {
                 last_seen_change_count: initial_count,
                 suppressed_change_count: None,
                 cached_formats: HashMap::new(),
+                cached_files: Vec::new(),
             }),
         }
     }
 
     /// Checks whether the local host pasteboard changed since the last observation.
-    /// Suppresses changes written by [`Self::apply_remote_format`] to prevent echo loops.
+    /// Suppresses changes written by [`Self::apply_remote_format`] / [`Self::apply_remote_files`].
     pub fn poll_local_change(&self) -> Option<OfferMessage> {
         let count = self.pasteboard.change_count();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -302,6 +514,21 @@ impl ClipboardSyncState {
         if guard.suppressed_change_count == Some(count) {
             guard.suppressed_change_count = None;
             return None;
+        }
+
+        let file_paths = self.pasteboard.read_file_paths();
+        if !file_paths.is_empty() {
+            let (entries, local_paths) = build_virtual_file_entries(&file_paths);
+            if !entries.is_empty() {
+                guard.cached_formats.clear();
+                guard.cached_files = local_paths;
+                guard.local_generation += 1;
+                return Some(OfferMessage::Offer(ClipboardOffer {
+                    generation: guard.local_generation,
+                    formats: Vec::new(),
+                    files: entries,
+                }));
+            }
         }
 
         let mut cached = HashMap::new();
@@ -315,6 +542,7 @@ impl ClipboardSyncState {
             }
         }
         guard.cached_formats = cached;
+        guard.cached_files.clear();
         if formats.is_empty() {
             Some(OfferMessage::Clear)
         } else {
@@ -336,6 +564,15 @@ impl ClipboardSyncState {
         guard.cached_formats.get(&format).cloned()
     }
 
+    /// Returns the local filesystem path for `generation` and file entry `index` on `FetchFile`.
+    pub fn fetch_local_file(&self, generation: u64, index: u32) -> Option<PathBuf> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if generation == 0 || generation != guard.local_generation {
+            return None;
+        }
+        guard.cached_files.get(index as usize).cloned()
+    }
+
     /// Applies a remotely fetched format into the host pasteboard and suppresses
     /// the resulting local `changeCount` bump so it is not echoed back.
     pub fn apply_remote_format(
@@ -344,6 +581,15 @@ impl ClipboardSyncState {
         bytes: &[u8],
     ) -> Result<(), HostError> {
         let new_count = self.pasteboard.write_format(format, bytes)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_seen_change_count = new_count;
+        guard.suppressed_change_count = Some(new_count);
+        Ok(())
+    }
+
+    /// Applies remotely downloaded file URLs into the host pasteboard and suppresses echo.
+    pub fn apply_remote_files(&self, paths: &[PathBuf]) -> Result<(), HostError> {
+        let new_count = self.pasteboard.write_file_paths(paths)?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.last_seen_change_count = new_count;
         guard.suppressed_change_count = Some(new_count);

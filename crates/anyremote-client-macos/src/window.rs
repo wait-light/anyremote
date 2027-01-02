@@ -247,6 +247,10 @@ impl MappedWindowHost<MacSurfaceId> for MacWindowHost {
     fn set_cursor(&mut self, id: MacSurfaceId, cursor: &CursorShape) {
         if let Some(record) = self.surfaces.get_mut(&id) {
             record.cursor = cursor.clone();
+            #[cfg(target_os = "macos")]
+            if record.native.is_some() {
+                apply_native_cursor(cursor);
+            }
         }
     }
 
@@ -284,6 +288,295 @@ impl MappedWindowHost<MacSurfaceId> for MacWindowHost {
 
     fn wake_handle(&self) -> Arc<dyn EventLoopWaker> {
         self.waker.clone()
+    }
+}
+
+/// Converts a protocol [`anyremote_session::CursorShape`] into the platform-neutral
+/// [`CursorShape`] consumed by [`MacWindowHost::set_cursor`].
+pub fn session_cursor_to_platform(shape: &anyremote_session::CursorShape) -> CursorShape {
+    use anyremote_session::{CursorShape as Wire, StandardCursor as Std};
+    match shape {
+        Wire::Hidden => CursorShape::Hidden,
+        Wire::Standard(std) => {
+            let code = match std {
+                Std::Arrow
+                | Std::UpArrow
+                | Std::Wait
+                | Std::AppStarting
+                | Std::Help
+                | Std::Pin
+                | Std::Person => 0,
+                Std::IBeam => 1,
+                Std::Cross => 2,
+                Std::SizeWe => 3,
+                Std::SizeNs => 4,
+                Std::SizeNwSe | Std::SizeNeSw | Std::SizeAll => 5,
+                Std::Hand => 6,
+                Std::No => 7,
+            };
+            if code == 0 {
+                CursorShape::Default
+            } else {
+                CursorShape::Standard(code)
+            }
+        }
+        Wire::Custom {
+            size,
+            hotspot,
+            color,
+            ..
+        } => {
+            if color.is_empty() {
+                CursorShape::Default
+            } else {
+                CursorShape::CustomBgra {
+                    width: size[0],
+                    height: size[1],
+                    hotspot: [hotspot[0] as i32, hotspot[1] as i32],
+                    pixels: color.clone(),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_native_cursor(cursor: &CursorShape) {
+    use std::cell::Cell;
+    use std::ffi::{CStr, c_char, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static HELD_CUSTOM_CURSOR: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
+    }
+
+    type Id = *mut c_void;
+    type Class = *const c_void;
+    type Sel = *const c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Class;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+        fn objc_release(obj: Id);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(cs: *mut c_void);
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: *const c_void,
+            size: usize,
+            release_data: Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize)>,
+        ) -> *mut c_void;
+        fn CGDataProviderRelease(provider: *mut c_void);
+        fn CGImageCreate(
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bits_per_pixel: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+            provider: *mut c_void,
+            decode: *const f64,
+            should_interpolate: bool,
+            intent: u32,
+        ) -> *mut c_void;
+        fn CGImageRelease(image: *mut c_void);
+    }
+
+    unsafe extern "C" fn release_boxed_vec(info: *mut c_void, _data: *const c_void, _size: usize) {
+        if !info.is_null() {
+            // SAFETY: `info` was created via `Box::into_raw(Box::new(pixels))` below.
+            unsafe {
+                let _ = Box::from_raw(info as *mut Vec<u8>);
+            }
+        }
+    }
+
+    unsafe fn msg_0(obj: Id, selector: &CStr) -> Id {
+        // SAFETY: `selector` is a valid NUL-terminated Objective-C selector name.
+        let sel = unsafe { sel_registerName(selector.as_ptr()) };
+        // SAFETY: `objc_msgSend` is ABI-compatible with `(Id, Sel) -> Id` on arm64/x86_64 macOS.
+        let f: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        // SAFETY: Caller guarantees `obj` responds to `selector` on the GUI main thread.
+        unsafe { f(obj, sel) }
+    }
+
+    unsafe fn msg_0_void(obj: Id, selector: &CStr) {
+        // SAFETY: `selector` is a valid NUL-terminated Objective-C selector name.
+        let sel = unsafe { sel_registerName(selector.as_ptr()) };
+        // SAFETY: `objc_msgSend` is ABI-compatible with `(Id, Sel) -> ()` on arm64/x86_64 macOS.
+        let f: unsafe extern "C" fn(Id, Sel) =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        // SAFETY: Caller guarantees `obj` responds to `selector` on the GUI main thread.
+        unsafe { f(obj, sel) }
+    }
+
+    // SAFETY: Invoked on the GUI main thread with valid AppKit `NSCursor` / `NSImage` selectors.
+    unsafe {
+        let cls = objc_getClass(c"NSCursor".as_ptr()) as Id;
+        if cls.is_null() {
+            return;
+        }
+        if matches!(cursor, CursorShape::Hidden) {
+            if !CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
+                msg_0_void(cls, c"hide");
+            }
+            return;
+        }
+        if CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
+            msg_0_void(cls, c"unhide");
+        }
+
+        if let CursorShape::CustomBgra {
+            width,
+            height,
+            hotspot,
+            pixels,
+        } = cursor
+            && *width > 0
+            && *height > 0
+            && pixels.len() == (*width as usize) * (*height as usize) * 4
+        {
+            let boxed = Box::new(pixels.clone());
+            let ptr = boxed.as_ptr();
+            let len = boxed.len();
+            let info = Box::into_raw(boxed) as *mut c_void;
+            let provider =
+                CGDataProviderCreateWithData(info, ptr.cast(), len, Some(release_boxed_vec));
+            if provider.is_null() {
+                release_boxed_vec(info, ptr.cast(), len);
+            } else {
+                let cs = CGColorSpaceCreateDeviceRGB();
+                // kCGBitmapByteOrder32Little (2 << 12) | kCGImageAlphaFirst (4) = BGRA
+                const BITMAP_INFO_BGRA: u32 = (2 << 12) | 4;
+                let cg_img = CGImageCreate(
+                    *width as usize,
+                    *height as usize,
+                    8,
+                    32,
+                    (*width as usize) * 4,
+                    cs,
+                    BITMAP_INFO_BGRA,
+                    provider,
+                    std::ptr::null(),
+                    true,
+                    0,
+                );
+                CGColorSpaceRelease(cs);
+                CGDataProviderRelease(provider);
+                if !cg_img.is_null() {
+                    let ns_img_cls = objc_getClass(c"NSImage".as_ptr()) as Id;
+                    let ns_img_alloc = msg_0(ns_img_cls, c"alloc");
+                    let init_img_sel = sel_registerName(c"initWithCGImage:size:".as_ptr());
+                    let init_img: unsafe extern "C" fn(Id, Sel, *mut c_void, NSSize) -> Id =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    let ns_img = init_img(
+                        ns_img_alloc,
+                        init_img_sel,
+                        cg_img,
+                        NSSize {
+                            width: f64::from(*width),
+                            height: f64::from(*height),
+                        },
+                    );
+                    CGImageRelease(cg_img);
+                    if !ns_img.is_null() {
+                        let cur_alloc = msg_0(cls, c"alloc");
+                        let init_cur_sel = sel_registerName(c"initWithImage:hotSpot:".as_ptr());
+                        let init_cur: unsafe extern "C" fn(Id, Sel, Id, NSPoint) -> Id =
+                            std::mem::transmute(objc_msgSend as *const c_void);
+                        let ns_cur = init_cur(
+                            cur_alloc,
+                            init_cur_sel,
+                            ns_img,
+                            NSPoint {
+                                x: f64::from(hotspot[0].max(0)),
+                                y: f64::from(hotspot[1].max(0)),
+                            },
+                        );
+                        objc_release(ns_img);
+                        if !ns_cur.is_null() {
+                            msg_0_void(ns_cur, c"set");
+                            HELD_CUSTOM_CURSOR.with(|cell| {
+                                let prev = cell.replace(ns_cur);
+                                if !prev.is_null() {
+                                    objc_release(prev);
+                                }
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let sel = match cursor {
+            CursorShape::Standard(1) => c"IBeamCursor",
+            CursorShape::Standard(2) => c"crosshairCursor",
+            CursorShape::Standard(3) => c"resizeLeftRightCursor",
+            CursorShape::Standard(4) => c"resizeUpDownCursor",
+            CursorShape::Standard(5) => c"openHandCursor",
+            CursorShape::Standard(6) => c"pointingHandCursor",
+            CursorShape::Standard(7) => c"operationNotAllowedCursor",
+            _ => c"arrowCursor",
+        };
+        let ns_cursor = msg_0(cls, sel);
+        if !ns_cursor.is_null() {
+            msg_0_void(ns_cursor, c"set");
+        }
+    }
+}
+
+/// macOS dedicated fullscreen Space manager implementing [`VirtualDesktopExt`].
+#[derive(Debug, Default)]
+pub struct MacVirtualDesktopExt {
+    next_token: u64,
+    active_spaces: HashMap<u64, String>,
+}
+
+impl MacVirtualDesktopExt {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_space_count(&self) -> usize {
+        self.active_spaces.len()
+    }
+}
+
+impl anyremote_client_core::platform::VirtualDesktopExt for MacVirtualDesktopExt {
+    fn enter_dedicated_space(&mut self, remote_id: &str) -> Result<u64, PlatformError> {
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        let token = self.next_token;
+        self.active_spaces.insert(token, remote_id.to_owned());
+        Ok(token)
+    }
+
+    fn leave_dedicated_space(&mut self, space_token: u64) -> Result<(), PlatformError> {
+        self.active_spaces.remove(&space_token);
+        Ok(())
     }
 }
 

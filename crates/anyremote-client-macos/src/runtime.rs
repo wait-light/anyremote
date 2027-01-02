@@ -117,6 +117,8 @@ pub enum MacEmbeddedEvent {
     Directory(Box<MacEmbeddedDirectory>),
     DecodedFrame(Box<MacDecodedFrame>),
     ClipboardOffer(ClipboardOffer),
+    CursorChanged(anyremote_session::CursorShape),
+    DragFeedback { attachment: u64, visible: bool },
     Disconnected(String),
 }
 
@@ -130,6 +132,7 @@ enum RuntimeIntent {
     ViewEvent(MacViewEvent),
     PublishClipboard(ClipboardOffer),
     SetMicrophone(bool),
+    SetSystemKeyGrab(bool),
     Shutdown,
 }
 
@@ -232,6 +235,11 @@ impl MacEmbeddedClient {
         self.send(RuntimeIntent::SetMicrophone(enabled))
     }
 
+    /// Enables or disables `CGEventTap` system-shortcut grabbing (for focused full-desktop views).
+    pub fn set_system_key_grab(&self, enabled: bool) -> Result<()> {
+        self.send(RuntimeIntent::SetSystemKeyGrab(enabled))
+    }
+
     pub fn snapshot(&self) -> MacEmbeddedDirectory {
         self.directory
             .lock()
@@ -308,6 +316,118 @@ fn spawn_decode_worker(
         .expect("spawn VideoToolbox decode worker")
 }
 
+const MAX_AUTO_STAGED_CLIPBOARD_BYTES: u64 = 512 * 1024 * 1024;
+
+async fn serve_local_clipboard_file(
+    stream: &mut clipboard_sync::Stream,
+    path: &std::path::Path,
+    offset: u64,
+) -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _};
+
+    let meta = std::fs::metadata(path)?;
+    anyhow::ensure!(meta.is_file(), "requested clipboard entry is not a file");
+    let total = meta.len();
+    anyhow::ensure!(offset <= total, "requested offset exceeds file size");
+    let remaining = total - offset;
+
+    let mut file = std::fs::File::open(path)?;
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset))?;
+    }
+    write_message(stream.send_mut(), &FetchReply::Ok { size: remaining }).await?;
+    let mut buf = vec![0u8; clipboard_sync::CHUNK_BYTES];
+    let mut left = remaining;
+    while left > 0 {
+        let to_read = (left as usize).min(buf.len());
+        let n = file.read(&mut buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        stream.send_mut().write_all(&buf[..n]).await?;
+        left -= n as u64;
+    }
+    let _ = stream.send_mut().finish();
+    Ok(())
+}
+
+async fn fetch_remote_clipboard_files(
+    conn: &quinn::Connection,
+    offer: &ClipboardOffer,
+) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    use anyremote_session::exchange::valid_relative_path;
+    use std::io::Write as _;
+
+    let total_bytes: u64 = offer
+        .files
+        .iter()
+        .filter(|e| !e.is_dir)
+        .try_fold(0u64, |acc, e| acc.checked_add(e.size))
+        .unwrap_or(u64::MAX);
+    anyhow::ensure!(
+        total_bytes <= MAX_AUTO_STAGED_CLIPBOARD_BYTES,
+        "remote clipboard file batch exceeds auto-stage limit"
+    );
+
+    let stage_root = std::env::temp_dir().join(format!(
+        "anyremote-macos-client-clip-{}-g{}",
+        std::process::id(),
+        offer.generation
+    ));
+    let _ = std::fs::remove_dir_all(&stage_root);
+    std::fs::create_dir_all(&stage_root)?;
+
+    let mut top_level = Vec::new();
+    let mut seen_top = std::collections::HashSet::new();
+
+    for (idx, entry) in offer.files.iter().enumerate() {
+        if !valid_relative_path(&entry.rel_path) {
+            continue;
+        }
+        let dest = stage_root.join(&entry.rel_path);
+        if let Some(first) = entry.rel_path.split('/').next()
+            && seen_top.insert(first.to_owned())
+        {
+            top_level.push(stage_root.join(first));
+        }
+        if entry.is_dir {
+            std::fs::create_dir_all(&dest)?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let open = StreamOpen::FetchFile {
+            generation: offer.generation,
+            index: idx as u32,
+            offset: 0,
+        };
+        let mut fetch = clipboard_sync::Stream::open(conn, &open).await?;
+        let FetchReply::Ok { size } = read_message::<_, FetchReply>(fetch.recv_mut()).await? else {
+            continue;
+        };
+        anyhow::ensure!(
+            size <= MAX_AUTO_STAGED_CLIPBOARD_BYTES,
+            "remote clipboard file exceeds limit"
+        );
+        let mut out = std::fs::File::create(&dest)?;
+        let mut buf = vec![0u8; clipboard_sync::CHUNK_BYTES];
+        let mut left = size;
+        while left > 0 {
+            let want = (left as usize).min(buf.len());
+            let n = fetch.recv_mut().read(&mut buf[..want]).await?.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+        out.flush()?;
+        fetch.complete();
+    }
+    Ok(top_level)
+}
+
 fn spawn_client_server_stream_task(
     connection: quinn::Connection,
     video_tx: mpsc::Sender<VideoFrame>,
@@ -336,6 +456,22 @@ fn spawn_client_server_stream_task(
             let rx_task = tokio::spawn(async move {
                 while let Ok(msg) = read_message::<_, OfferMessage>(&mut offer_recv).await {
                     if let OfferMessage::Offer(offer) = msg {
+                        if !offer.files.is_empty() {
+                            if let Ok(paths) = fetch_remote_clipboard_files(&conn_rx, &offer).await
+                                && !paths.is_empty()
+                            {
+                                let _ = cb_rx
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .write_local_file_paths(&paths);
+                            }
+                            let _ = cb_rx
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .publish_remote_offer(offer.clone());
+                            ev_rx(MacEmbeddedEvent::ClipboardOffer(offer));
+                            continue;
+                        }
                         let preferred = [
                             ClipboardFormat::Text,
                             ClipboardFormat::Image,
@@ -445,6 +581,29 @@ fn spawn_client_server_stream_task(
                                     stream.complete();
                                 }
                             }
+                            StreamOpen::FetchFile {
+                                generation,
+                                index,
+                                offset,
+                            } => {
+                                let path = cb_srv
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .cached_local_file(generation, index);
+                                if let Some(path) = path
+                                    && serve_local_clipboard_file(&mut stream, &path, offset)
+                                        .await
+                                        .is_ok()
+                                {
+                                    stream.complete();
+                                } else {
+                                    let _ =
+                                        write_message(stream.send_mut(), &FetchReply::Unavailable)
+                                            .await;
+                                    let _ = stream.send_mut().finish();
+                                    stream.complete();
+                                }
+                            }
                             _ => {
                                 let _ = write_message(stream.send_mut(), &FetchReply::Unavailable)
                                     .await;
@@ -486,6 +645,7 @@ async fn run_client_loop(
     let mut audio_out = MacAudioOutput::new().ok();
     let mut opus_dec = MacOpusDecoder::new().ok();
     let mut clipboard = MacClipboardBackend::new();
+    let mut local_input = crate::input::MacInputAdapter::new(config.modifier_policy);
     let _ = mic_tx;
 
     let (server_ev_tx, mut server_ev_rx) = mpsc::channel::<ServerEvent>(128);
@@ -540,6 +700,7 @@ async fn run_client_loop(
                         let v_tx = video_tx.clone();
                         let a_tx = audio_tx.clone();
                         let on_ev_clip = on_event.clone();
+                        let on_ev_drag = on_event.clone();
                         let (c_tx, mut c_rx) = mpsc::channel::<ControlRequest>(64);
                         let (i_tx, mut i_rx) = mpsc::channel::<InputRequest>(128);
                         let (m_tx, mut m_rx) = mpsc::channel::<AudioPacket>(16);
@@ -620,7 +781,13 @@ async fn run_client_loop(
                                         MediaPacket::Audio(audio_pkt) => {
                                             let _ = a_tx.try_send(audio_pkt);
                                         }
-                                        MediaPacket::DragFeedback(_) => {}
+                                        MediaPacket::DragFeedback(packet) => {
+                                            on_ev_drag(MacEmbeddedEvent::DragFeedback {
+                                                attachment: packet.header.attachment,
+                                                visible: packet.header.cursor.is_some()
+                                                    || !packet.compressed.is_empty(),
+                                            });
+                                        }
                                     }
                                 }
                             });
@@ -638,6 +805,8 @@ async fn run_client_loop(
                         }));
                     }
                     RuntimeIntent::Disconnect => {
+                        use anyremote_client_core::platform::LocalInputAdapter as _;
+                        let _ = local_input.set_system_key_grab(false);
                         mic_input.stop_capture();
                         if let Some(task) = active_conn_task.take() {
                             task.abort();
@@ -762,6 +931,14 @@ async fn run_client_loop(
                             }
                         }
                     }
+                    RuntimeIntent::SetSystemKeyGrab(enabled) => {
+                        use anyremote_client_core::platform::LocalInputAdapter as _;
+                        if let Err(err) = local_input.set_system_key_grab(enabled) {
+                            eprintln!(
+                                "[anyremote-client-macos] set_system_key_grab({enabled}) failed: {err:?}"
+                            );
+                        }
+                    }
                 }
             }
             Some(()) = connected_rx.recv() => {
@@ -773,31 +950,45 @@ async fn run_client_loop(
                 if !core.connected() {
                     core.on_connected();
                 }
-                // Auto-start session-wide Opus10 audio on Welcome (HEVC codec
-                // negotiation is handled automatically by `ClientCore` via `local_hevc_decoder`).
+                // Auto-start session-wide Opus10 audio and cursor shape sync on Welcome.
                 if let ServerEvent::Welcome {
                     session_audio,
                     app_audio_opus10,
+                    cursor_shape,
                     ..
                 } = event
-                    && session_audio
                     && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
                 {
-                    let id = next_req_id;
-                    next_req_id += 1;
-                    if let Some(req_id) = RequestId::new(id) {
-                        let _ = ctrl_tx.try_send(ControlRequest {
-                            id: req_id,
-                            command: Command::StartAppAudio {
-                                attachment: SESSION_AUDIO_ATTACHMENT,
-                                profile: if app_audio_opus10 {
-                                    AudioProfile::Opus10
-                                } else {
-                                    AudioProfile::Pcm
+                    if session_audio {
+                        let id = next_req_id;
+                        next_req_id += 1;
+                        if let Some(req_id) = RequestId::new(id) {
+                            let _ = ctrl_tx.try_send(ControlRequest {
+                                id: req_id,
+                                command: Command::StartAppAudio {
+                                    attachment: SESSION_AUDIO_ATTACHMENT,
+                                    profile: if app_audio_opus10 {
+                                        AudioProfile::Opus10
+                                    } else {
+                                        AudioProfile::Pcm
+                                    },
                                 },
-                            },
-                        });
+                            });
+                        }
                     }
+                    if cursor_shape {
+                        let id = next_req_id;
+                        next_req_id += 1;
+                        if let Some(req_id) = RequestId::new(id) {
+                            let _ = ctrl_tx.try_send(ControlRequest {
+                                id: req_id,
+                                command: Command::SetCursorWatch { enabled: true },
+                            });
+                        }
+                    }
+                }
+                if let ServerEvent::CursorChanged { ref shape, .. } = event {
+                    on_event(MacEmbeddedEvent::CursorChanged(shape.clone()));
                 }
                 let ev_diag = event.diagnostic();
                 let now = Instant::now();
@@ -811,6 +1002,8 @@ async fn run_client_loop(
                 publish(&core);
             }
             Some(reason) = disconnect_rx.recv() => {
+                use anyremote_client_core::platform::LocalInputAdapter as _;
+                let _ = local_input.set_system_key_grab(false);
                 mic_input.stop_capture();
                 if let Some(task) = active_conn_task.take() {
                     task.abort();

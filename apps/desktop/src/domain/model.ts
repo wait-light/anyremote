@@ -158,6 +158,14 @@ export const macosVirtualHidSchema = z.object({
 });
 export type MacosVirtualHidStatus = z.infer<typeof macosVirtualHidSchema>;
 
+export const macosPermissionsSchema = z.object({
+  screenCapture: z.boolean(),
+  accessibility: z.boolean(),
+  inputMonitoring: z.boolean(),
+  virtualMicDevice: z.string().nullable().optional(),
+});
+export type MacosPermissionsStatus = z.infer<typeof macosPermissionsSchema>;
+
 export const localServerSnapshotSchema = z.object({
   config: serverConfigSchema,
   defaultServerName: z.string().optional(),
@@ -173,6 +181,7 @@ export const localServerSnapshotSchema = z.object({
   authorizedClients: z.array(authorizedClientViewSchema),
   exclusiveReadiness: exclusiveReadinessSchema,
   macosVirtualHid: macosVirtualHidSchema.optional(),
+  macosPermissions: macosPermissionsSchema.optional(),
 });
 export type LocalServerSnapshot = z.infer<typeof localServerSnapshotSchema>;
 

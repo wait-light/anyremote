@@ -64,7 +64,9 @@ export interface LocalServerGateway {
   ): Promise<LocalServerSnapshot>;
   setupService(draft: SetupServiceDraft): Promise<LocalServerSnapshot>;
   resetService?(): Promise<LocalServerSnapshot>;
-  openPrivacySettings?(pane: 'screenCapture' | 'accessibility'): Promise<void>;
+  openPrivacySettings?(
+    pane: 'screenCapture' | 'accessibility' | 'inputMonitoring' | 'microphone',
+  ): Promise<void>;
   installVirtualHid?(): Promise<LocalServerSnapshot>;
   subscribeOpen?(listener: () => void): Promise<() => void>;
   subscribeChanged?(listener: () => void): Promise<() => void>;

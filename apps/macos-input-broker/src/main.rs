@@ -336,7 +336,12 @@ fn main() -> Result<()> {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                handle_client(stream, &state);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    handle_client(stream, &state);
+                });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));

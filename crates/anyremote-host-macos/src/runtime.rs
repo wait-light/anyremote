@@ -319,6 +319,8 @@ async fn serve_link_session(
 
     let media_sender = link.media_sender();
     let audio_sender = link.audio_sender();
+    let mut media_receiver = link.media_receiver();
+    let has_virtual_mic = crate::audio::detect_virtual_mic_device().is_some();
     let mut ctrl_send = link.control.send;
     let mut ctrl_recv = link.control.recv;
     let mut input_send = link.input.send;
@@ -333,9 +335,9 @@ async fn serve_link_session(
         app_audio_opus10: true,
         session_audio: true,
         microphone: false,
-        microphone_session: false,
-        window_mode_control: false,
-        window_close: false,
+        microphone_session: has_virtual_mic,
+        window_mode_control: true,
+        window_close: true,
         desktop_text: false,
         mapped_pointer_gestures: false,
         mapped_window_layout: false,
@@ -344,7 +346,7 @@ async fn serve_link_session(
         exclusive_session: false,
         tray_icons: false,
         hover_pointer: true,
-        cursor_shape: false,
+        cursor_shape: true,
         clipboard_sync: true,
         notifications: false,
         media_controls: false,
@@ -432,6 +434,8 @@ async fn serve_link_session(
     let input_keyframes = attachment_keyframes.clone();
 
     // Spawn dedicated input channel handler preserving key/button ownership.
+    let cursor_probe_notify = Arc::new(tokio::sync::Notify::new());
+    let cursor_probe_notify_input = cursor_probe_notify.clone();
     let input_task = tokio::spawn(async move {
         let mut kb_receiver = KeyboardReceiver::new(MacInputInjector::new());
         let mut pointer_injector = MacInputInjector::new();
@@ -573,6 +577,15 @@ async fn serve_link_session(
             if write_message(&mut input_send, &reply).await.is_err() {
                 break;
             }
+            if matches!(
+                &req.command,
+                InputCommand::PointerMove { .. }
+                    | InputCommand::Hover { .. }
+                    | InputCommand::BeginClick { .. }
+                    | InputCommand::Button { .. }
+            ) {
+                cursor_probe_notify_input.notify_one();
+            }
         }
 
         // Always attempt explicit release of remotely owned keys/buttons on disconnect.
@@ -582,18 +595,65 @@ async fn serve_link_session(
 
     let mut next_attachment_id = 1u64;
     let mut next_audio_generation = 1u64;
+    let mut next_mic_generation = 1u64;
     let mut active_codec = VideoCodec::H264;
     let mut persistent_video = false;
     let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
     let mut active_audio: Option<ActiveAudioStream> = None;
+    let active_virtual_mic: Arc<Mutex<Option<(u64, crate::audio::MacVirtualMicSink)>>> =
+        Arc::new(Mutex::new(None));
+    let mic_rx_sink = active_virtual_mic.clone();
+    let mic_rx_task = tokio::spawn(async move {
+        while let Ok(packet) = media_receiver.recv_packet().await {
+            if let anyremote_session::MediaPacket::Audio(audio_pkt) = packet {
+                let is_session_mic = match &audio_pkt {
+                    AudioPacket::Pcm(f) => {
+                        f.header.attachment
+                            == anyremote_session::audio::SESSION_MICROPHONE_ATTACHMENT
+                    }
+                    AudioPacket::Opus { header, .. } => {
+                        header.attachment == anyremote_session::audio::SESSION_MICROPHONE_ATTACHMENT
+                    }
+                };
+                if is_session_mic
+                    && let Ok(mut guard) = mic_rx_sink.lock()
+                    && let Some((_, sink)) = guard.as_mut()
+                {
+                    let _ = sink.push_packet(&audio_pkt);
+                }
+            }
+        }
+    });
     let mut attachment_pids: HashMap<u64, u32> = HashMap::new();
     let mut attachment_windows: HashMap<u64, WindowInfo> = HashMap::new();
     let mut attachment_viewports: HashMap<u64, (WindowOutputOverride, u32)> = HashMap::new();
+    let mut cursor_watch = false;
+    let mut last_cursor_hash: Option<u64> = None;
     let mut directory_tick = tokio::time::interval(Duration::from_secs(2));
     directory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let req = tokio::select! {
+            _ = cursor_probe_notify.notified(), if cursor_watch => {
+                if let Some((hash, shape)) = crate::launchers::read_current_cursor()
+                    && last_cursor_hash != Some(hash)
+                {
+                    last_cursor_hash = Some(hash);
+                    if write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::CursorChanged {
+                            request_id: None,
+                            shape,
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
             _ = directory_tick.tick() => {
                 let cur_displays: Vec<_> = observer
                     .snapshot_displays()
@@ -806,17 +866,233 @@ async fn serve_link_session(
                 .await;
             }
             Command::ListLaunchers => {
+                let catalog = crate::launchers::MacLauncherCatalog::discover_default();
                 let _ = write_message(
                     &mut ctrl_send,
                     &ServerEvent::Launchers {
                         request_id: req.id,
-                        launchers: Vec::new(),
-                        launcher_icons: false,
-                        app_search: false,
+                        launchers: catalog.list_infos(),
+                        launcher_icons: true,
+                        app_search: true,
                         launch_by_path: false,
                     },
                 )
                 .await;
+            }
+            Command::SearchApplications { query } => {
+                let catalog = crate::launchers::MacLauncherCatalog::discover_default();
+                let (applications, truncated) = catalog.search(&query);
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::ApplicationSearchResults {
+                        request_id: req.id,
+                        applications,
+                        truncated,
+                    },
+                )
+                .await;
+            }
+            Command::ReadLauncherIcon { launcher_id } => {
+                let catalog = crate::launchers::MacLauncherCatalog::discover_default();
+                let image = catalog.render_icon(&launcher_id);
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::LauncherIcon {
+                        request_id: req.id,
+                        launcher_id,
+                        image,
+                    },
+                )
+                .await;
+            }
+            Command::LaunchApp { launcher_id, .. } => {
+                let catalog = crate::launchers::MacLauncherCatalog::discover_default();
+                match catalog.launch(&launcher_id) {
+                    Ok(entry) => {
+                        let app_id = next_attachment_id;
+                        next_attachment_id += 1;
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::AppLaunched {
+                                request_id: req.id,
+                                app: AppInfo {
+                                    app_id,
+                                    launcher_id: Some(entry.id),
+                                    label: entry.label,
+                                    process_id: None,
+                                    state: AppState::Running,
+                                },
+                                workspace_origin: [0, 0],
+                            },
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::Error {
+                                request_id: req.id,
+                                attachment: None,
+                                error: Failure {
+                                    code: ErrorCode::InvalidRequest,
+                                    message: err.to_string(),
+                                },
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            Command::RequestWindowClose { attachment } => {
+                let target = attachment_windows.get(&attachment).cloned();
+                if let Some(win) = target {
+                    let _ = crate::launchers::ax_close_window(win.process_id, win.geometry.window);
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::WindowCloseRequested {
+                            request_id: req.id,
+                            attachment,
+                        },
+                    )
+                    .await;
+                } else {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Error {
+                            request_id: req.id,
+                            attachment: Some(attachment),
+                            error: Failure {
+                                code: ErrorCode::SourceClosed,
+                                message: format!("unknown attachment {attachment}"),
+                            },
+                        },
+                    )
+                    .await;
+                }
+            }
+            Command::CloseWindow { window_id } => {
+                let win = observer
+                    .snapshot_windows()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|w| w.info.window_id == window_id);
+                if let Some(w) = win {
+                    let _ = crate::launchers::ax_close_window(
+                        w.info.process_id,
+                        w.info.geometry.window,
+                    );
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::CatalogWindowCloseRequested {
+                            request_id: req.id,
+                            window_id,
+                        },
+                    )
+                    .await;
+                } else {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Error {
+                            request_id: req.id,
+                            attachment: None,
+                            error: Failure {
+                                code: ErrorCode::SourceClosed,
+                                message: format!("unknown window {window_id}"),
+                            },
+                        },
+                    )
+                    .await;
+                }
+            }
+            Command::CloseApp { app_id } => {
+                let app_win = observer
+                    .snapshot_windows()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|w| w.info.app_id == app_id);
+                if let Some(w) = app_win {
+                    let _ = crate::launchers::terminate_app_pid(w.info.process_id);
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::AppCloseRequested {
+                            request_id: req.id,
+                            app: AppInfo {
+                                app_id,
+                                launcher_id: Some(format!("macos-pid-{}", w.info.process_id)),
+                                label: w
+                                    .info
+                                    .app_name
+                                    .clone()
+                                    .unwrap_or_else(|| w.info.title.clone()),
+                                process_id: Some(w.info.process_id),
+                                state: AppState::Running,
+                            },
+                        },
+                    )
+                    .await;
+                } else {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Error {
+                            request_id: req.id,
+                            attachment: None,
+                            error: Failure {
+                                code: ErrorCode::SourceClosed,
+                                message: format!("unknown app {app_id}"),
+                            },
+                        },
+                    )
+                    .await;
+                }
+            }
+            Command::SetWindowMode {
+                attachment,
+                generation,
+                action,
+            } => {
+                let target = attachment_windows.get(&attachment).cloned();
+                if let Some(win) = target {
+                    let (ax_mode, resulting_mode) = match action {
+                        anyremote_session::WindowModeAction::Minimize => {
+                            (1, anyremote_session::WindowMode::Minimized)
+                        }
+                        anyremote_session::WindowModeAction::Maximize => {
+                            (2, anyremote_session::WindowMode::Maximized)
+                        }
+                        anyremote_session::WindowModeAction::Restore
+                        | anyremote_session::WindowModeAction::ShowNormal => {
+                            (0, anyremote_session::WindowMode::Normal)
+                        }
+                    };
+                    let _ = crate::launchers::ax_set_window_mode(
+                        win.process_id,
+                        win.geometry.window,
+                        ax_mode,
+                    );
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::WindowModeResult {
+                            request_id: req.id,
+                            attachment,
+                            generation,
+                            mode: resulting_mode,
+                        },
+                    )
+                    .await;
+                } else {
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::Error {
+                            request_id: req.id,
+                            attachment: Some(attachment),
+                            error: Failure {
+                                code: ErrorCode::SourceClosed,
+                                message: format!("unknown attachment {attachment}"),
+                            },
+                        },
+                    )
+                    .await;
+                }
             }
             Command::SelectView { attachment } => {
                 let _ = write_message(
@@ -1010,12 +1286,31 @@ async fn serve_link_session(
                 active_streams.insert(att_id, stream);
             }
             Command::ReadWindowAsset { window_id, kind } => {
+                let asset = if kind == anyremote_session::WindowAssetKind::Icon {
+                    let pid = attachment_windows
+                        .values()
+                        .find(|w| w.window_id == window_id)
+                        .map(|w| w.process_id)
+                        .or_else(|| {
+                            observer
+                                .snapshot_windows()
+                                .ok()?
+                                .into_iter()
+                                .find(|w| w.info.window_id == window_id)
+                                .map(|w| w.info.process_id)
+                        });
+                    pid.and_then(crate::launchers::render_pid_icon_bitmap)
+                        .map(anyremote_session::WindowAsset::Icon)
+                        .unwrap_or(anyremote_session::WindowAsset::Unavailable(kind))
+                } else {
+                    anyremote_session::WindowAsset::Unavailable(kind)
+                };
                 let _ = write_message(
                     &mut ctrl_send,
                     &ServerEvent::WindowAsset {
                         request_id: req.id,
                         window_id,
-                        asset: anyremote_session::WindowAsset::Unavailable(kind),
+                        asset,
                     },
                 )
                 .await;
@@ -1224,10 +1519,22 @@ async fn serve_link_session(
                 point,
                 ..
             } => {
-                let window_id = attachment_windows
-                    .get(&attachment)
-                    .map(|w| w.window_id)
-                    .unwrap_or(attachment);
+                let win = attachment_windows.get(&attachment);
+                let window_id = win.map(|w| w.window_id).unwrap_or(attachment);
+                let scale = win
+                    .map(|w| (f64::from(w.dpi.max(96)) / 96.0).clamp(1.0, 4.0))
+                    .unwrap_or(2.0);
+                // Standard macOS title bar height is 28pt; exclude the left traffic-light
+                // button strip (~76pt) so clicks on close/min/zoom remain normal client clicks.
+                let titlebar_px = (28.0 * scale).round() as i32;
+                let traffic_lights_px = (76.0 * scale).round() as i32;
+                let is_caption =
+                    point[1] >= 0 && point[1] < titlebar_px && point[0] >= traffic_lights_px;
+                let hit = if is_caption {
+                    WindowHit::Caption
+                } else {
+                    WindowHit::Client
+                };
                 let _ = write_message(
                     &mut ctrl_send,
                     &ServerEvent::WindowHitTest {
@@ -1236,17 +1543,49 @@ async fn serve_link_session(
                         mapping_id,
                         window_id,
                         point,
-                        hit: WindowHit::Client,
+                        hit,
                         supports_root_drag: false,
                         supports_ordered_release: false,
                         supports_source_landing: false,
                         layout_generation: None,
                         presented_landings: false,
                         preserves_drag_modifiers: false,
-                        caption_menu: false,
+                        caption_menu: is_caption,
                     },
                 )
                 .await;
+            }
+            Command::SetCursorWatch { enabled } => {
+                cursor_watch = enabled;
+                if enabled {
+                    let (hash, shape) = crate::launchers::read_current_cursor().unwrap_or((
+                        1,
+                        anyremote_session::CursorShape::Standard(
+                            anyremote_session::StandardCursor::Arrow,
+                        ),
+                    ));
+                    last_cursor_hash = Some(hash);
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::CursorChanged {
+                            request_id: Some(req.id),
+                            shape,
+                        },
+                    )
+                    .await;
+                } else {
+                    last_cursor_hash = None;
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::CursorChanged {
+                            request_id: Some(req.id),
+                            shape: anyremote_session::CursorShape::Standard(
+                                anyremote_session::StandardCursor::Arrow,
+                            ),
+                        },
+                    )
+                    .await;
+                }
             }
             Command::SetWindowOcclusion { .. } => {
                 let _ = write_message(
@@ -1339,6 +1678,59 @@ async fn serve_link_session(
                     }
                 }
             }
+            Command::StartSessionMicrophone { profile } => {
+                match crate::audio::MacVirtualMicSink::open_detected() {
+                    Ok(sink) => {
+                        let generation = next_mic_generation;
+                        next_mic_generation += 1;
+                        *active_virtual_mic.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((generation, sink));
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::SessionMicrophoneStarted {
+                                request_id: req.id,
+                                generation,
+                                profile,
+                            },
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &ServerEvent::Error {
+                                request_id: req.id,
+                                attachment: None,
+                                error: Failure {
+                                    code: ErrorCode::Unavailable,
+                                    message: format!("virtual microphone unavailable: {err:?}"),
+                                },
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            Command::StopSessionMicrophone { generation } => {
+                {
+                    let mut guard = active_virtual_mic.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .as_ref()
+                        .is_some_and(|(g, _)| generation == 0 || *g == generation)
+                    {
+                        *guard = None;
+                    }
+                }
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &ServerEvent::SessionMicrophoneStopped {
+                        request_id: Some(req.id),
+                        generation,
+                        reason: None,
+                    },
+                )
+                .await;
+            }
             Command::StopAppAudio {
                 attachment,
                 generation,
@@ -1386,6 +1778,8 @@ async fn serve_link_session(
     for (_, stream) in active_streams.drain() {
         stream.shutdown();
     }
+    *active_virtual_mic.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    mic_rx_task.abort();
     clipboard_task.abort();
     input_task.abort();
     Ok(())
@@ -1415,6 +1809,15 @@ fn spawn_clipboard_sync_task(connection: quinn::Connection) -> tokio::task::Join
                                 read_message::<_, OfferMessage>(&mut offer_recv).await
                             {
                                 if let OfferMessage::Offer(offer) = msg {
+                                    if !offer.files.is_empty() {
+                                        if let Ok(paths) =
+                                            fetch_remote_clipboard_files(&conn_rx, &offer).await
+                                            && !paths.is_empty()
+                                        {
+                                            let _ = state_rx.apply_remote_files(&paths);
+                                        }
+                                        continue;
+                                    }
                                     // Prefer Text > Image > Html > Rtf for direct pasteboard hydration.
                                     let preferred = [
                                         ClipboardFormat::Text,
@@ -1480,10 +1883,23 @@ fn spawn_clipboard_sync_task(connection: quinn::Connection) -> tokio::task::Join
                             stream.complete();
                         }
                     }
-                    StreamOpen::FetchFile { .. } => {
-                        let _ = write_message(stream.send_mut(), &FetchReply::Unavailable).await;
-                        let _ = stream.send_mut().finish();
-                        stream.complete();
+                    StreamOpen::FetchFile {
+                        generation,
+                        index,
+                        offset,
+                    } => {
+                        if let Some(path) = state_cl.fetch_local_file(generation, index)
+                            && serve_local_clipboard_file(&mut stream, &path, offset)
+                                .await
+                                .is_ok()
+                        {
+                            stream.complete();
+                        } else {
+                            let _ =
+                                write_message(stream.send_mut(), &FetchReply::Unavailable).await;
+                            let _ = stream.send_mut().finish();
+                            stream.complete();
+                        }
                     }
                 }
             }));
@@ -1492,6 +1908,118 @@ fn spawn_clipboard_sync_task(connection: quinn::Connection) -> tokio::task::Join
             t.abort();
         }
     })
+}
+
+const MAX_AUTO_STAGED_CLIPBOARD_BYTES: u64 = 512 * 1024 * 1024;
+
+async fn serve_local_clipboard_file(
+    stream: &mut clipboard_sync::Stream,
+    path: &std::path::Path,
+    offset: u64,
+) -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _};
+
+    let meta = std::fs::metadata(path)?;
+    anyhow::ensure!(meta.is_file(), "requested clipboard entry is not a file");
+    let total = meta.len();
+    anyhow::ensure!(offset <= total, "requested offset exceeds file size");
+    let remaining = total - offset;
+
+    let mut file = std::fs::File::open(path)?;
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset))?;
+    }
+    write_message(stream.send_mut(), &FetchReply::Ok { size: remaining }).await?;
+    let mut buf = vec![0u8; clipboard_sync::CHUNK_BYTES];
+    let mut left = remaining;
+    while left > 0 {
+        let to_read = (left as usize).min(buf.len());
+        let n = file.read(&mut buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        stream.send_mut().write_all(&buf[..n]).await?;
+        left -= n as u64;
+    }
+    let _ = stream.send_mut().finish();
+    Ok(())
+}
+
+async fn fetch_remote_clipboard_files(
+    conn: &quinn::Connection,
+    offer: &anyremote_session::clipboard_sync::ClipboardOffer,
+) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    use anyremote_session::exchange::valid_relative_path;
+    use std::io::Write as _;
+
+    let total_bytes: u64 = offer
+        .files
+        .iter()
+        .filter(|e| !e.is_dir)
+        .try_fold(0u64, |acc, e| acc.checked_add(e.size))
+        .unwrap_or(u64::MAX);
+    anyhow::ensure!(
+        total_bytes <= MAX_AUTO_STAGED_CLIPBOARD_BYTES,
+        "remote clipboard file batch exceeds auto-stage limit"
+    );
+
+    let stage_root = std::env::temp_dir().join(format!(
+        "anyremote-macos-host-clip-{}-g{}",
+        std::process::id(),
+        offer.generation
+    ));
+    let _ = std::fs::remove_dir_all(&stage_root);
+    std::fs::create_dir_all(&stage_root)?;
+
+    let mut top_level = Vec::new();
+    let mut seen_top = std::collections::HashSet::new();
+
+    for (idx, entry) in offer.files.iter().enumerate() {
+        if !valid_relative_path(&entry.rel_path) {
+            continue;
+        }
+        let dest = stage_root.join(&entry.rel_path);
+        if let Some(first) = entry.rel_path.split('/').next()
+            && seen_top.insert(first.to_owned())
+        {
+            top_level.push(stage_root.join(first));
+        }
+        if entry.is_dir {
+            std::fs::create_dir_all(&dest)?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let open = StreamOpen::FetchFile {
+            generation: offer.generation,
+            index: idx as u32,
+            offset: 0,
+        };
+        let mut fetch = clipboard_sync::Stream::open(conn, &open).await?;
+        let FetchReply::Ok { size } = read_message::<_, FetchReply>(fetch.recv_mut()).await? else {
+            continue;
+        };
+        anyhow::ensure!(
+            size <= MAX_AUTO_STAGED_CLIPBOARD_BYTES,
+            "remote clipboard file exceeds limit"
+        );
+        let mut out = std::fs::File::create(&dest)?;
+        let mut buf = vec![0u8; clipboard_sync::CHUNK_BYTES];
+        let mut left = size;
+        while left > 0 {
+            let want = (left as usize).min(buf.len());
+            let n = fetch.recv_mut().read(&mut buf[..want]).await?.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+        out.flush()?;
+        fetch.complete();
+    }
+    Ok(top_level)
 }
 
 fn start_audio_stream(

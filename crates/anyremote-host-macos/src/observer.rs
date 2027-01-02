@@ -267,6 +267,90 @@ mod native {
         }
     }
 
+    pub(super) fn window_owner_pid(window_id: u64) -> Option<u32> {
+        let wid = u32::try_from(window_id).ok()?;
+        // SAFETY: Queries CoreGraphics metadata for a single window ID.
+        let list = unsafe { CGWindowListCopyWindowInfo(WINDOW_LIST_INCLUDING_WINDOW, wid) };
+        if list.is_null() {
+            return None;
+        }
+        let mut pid_out = None;
+        // SAFETY: `list` is a valid CFArray of CFDictionary entries.
+        unsafe {
+            if CFArrayGetCount(list) > 0 {
+                let dict = CFArrayGetValueAtIndex(list, 0);
+                if !dict.is_null()
+                    && let Some(pid) = dict_i64(dict, c"kCGWindowOwnerPID")
+                    && pid > 0
+                {
+                    pid_out = Some(pid as u32);
+                }
+            }
+            CFRelease(list);
+        }
+        pid_out
+    }
+
+    /// Lists visible on-screen popup/menu/panel windows owned by `pid` other than
+    /// `root_window_id` (front-to-back, up to 15 surfaces).
+    pub(super) fn popup_windows_for_pid(pid: u32, root_window_id: u64) -> Vec<(u64, [i32; 4])> {
+        // kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
+        const ON_SCREEN_EXCLUDING_DESKTOP: u32 = 17;
+        // SAFETY: Read-only CoreGraphics on-screen window list query.
+        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_EXCLUDING_DESKTOP, 0) };
+        if list.is_null() {
+            return Vec::new();
+        }
+        let mut popups = Vec::new();
+        // SAFETY: Iterate valid CFDictionary entries in `list`.
+        unsafe {
+            let count = CFArrayGetCount(list);
+            for i in 0..count {
+                if popups.len() >= 15 {
+                    break;
+                }
+                let dict = CFArrayGetValueAtIndex(list, i);
+                if dict.is_null() {
+                    continue;
+                }
+                let Some(owner_pid) = dict_i64(dict, c"kCGWindowOwnerPID") else {
+                    continue;
+                };
+                if owner_pid as u32 != pid {
+                    continue;
+                }
+                let Some(wid) = dict_i64(dict, c"kCGWindowNumber") else {
+                    continue;
+                };
+                if wid <= 0 || wid as u64 == root_window_id {
+                    continue;
+                }
+                let layer = dict_i64(dict, c"kCGWindowLayer").unwrap_or(0);
+                // Focus on elevated menus, popovers, sheets, tooltips, and utility panels.
+                if layer <= 0 || layer >= 1000 {
+                    continue;
+                }
+                let alpha = dict_f64(dict, c"kCGWindowAlpha").unwrap_or(1.0);
+                if alpha <= 0.01 {
+                    continue;
+                }
+                let Some(rect) = dict_rect(dict, c"kCGWindowBounds") else {
+                    continue;
+                };
+                if rect.size.width < 2.0 || rect.size.height < 2.0 {
+                    continue;
+                }
+                let l = rect.origin.x.round() as i32;
+                let t = rect.origin.y.round() as i32;
+                let r = (rect.origin.x + rect.size.width).round() as i32;
+                let b = (rect.origin.y + rect.size.height).round() as i32;
+                popups.push((wid as u64, [l, t, r, b]));
+            }
+            CFRelease(list);
+        }
+        popups
+    }
+
     unsafe fn dict_string(dict: CFDictionaryRef, key: &CStr) -> Option<String> {
         let k = cf_str(key);
         // SAFETY: `dict` is a valid CFDictionary; `k` is released immediately after lookup.
@@ -533,6 +617,32 @@ impl MacDesktopObserver {
         {
             let _ = window_id;
             true
+        }
+    }
+
+    /// Returns the owning PID of a macOS `CGWindowID`, if found.
+    pub fn window_owner_pid(window_id: u64) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        {
+            native::window_owner_pid(window_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window_id;
+            None
+        }
+    }
+
+    /// Lists visible elevated popup/menu/sheet windows belonging to `pid` (front-to-back).
+    pub fn popup_windows_for_pid(pid: u32, root_window_id: u64) -> Vec<(u64, [i32; 4])> {
+        #[cfg(target_os = "macos")]
+        {
+            native::popup_windows_for_pid(pid, root_window_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (pid, root_window_id);
+            Vec::new()
         }
     }
 }

@@ -190,6 +190,15 @@ pub struct MacosVirtualHidStatus {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MacosPermissionsStatus {
+    pub screen_capture: bool,
+    pub accessibility: bool,
+    pub input_monitoring: bool,
+    pub virtual_mic_device: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalServerSnapshot {
     pub config: ServerConfig,
     pub default_server_name: String,
@@ -205,6 +214,7 @@ pub struct LocalServerSnapshot {
     pub authorized_clients: Vec<AuthorizedClientView>,
     pub exclusive_readiness: ExclusiveReadiness,
     pub macos_virtual_hid: MacosVirtualHidStatus,
+    pub macos_permissions: MacosPermissionsStatus,
 }
 
 struct RunningHost {
@@ -536,6 +546,7 @@ impl MacLocalServer {
                 bundled_app_version: env!("CARGO_PKG_VERSION").to_owned(),
             },
             macos_virtual_hid: probe_macos_virtual_hid(),
+            macos_permissions: probe_macos_permissions(&perms),
             config,
         })
     }
@@ -958,9 +969,15 @@ pub(crate) async fn open_macos_privacy_settings(
             }
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         }
+        "microphone" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        }
+        "inputMonitoring" | "input_monitoring" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        }
         other => {
             return Err(format!(
-                "unsupported macOS privacy pane '{other}' (expected 'screenCapture' or 'accessibility')"
+                "unsupported macOS privacy pane '{other}' (expected 'screenCapture', 'accessibility', 'microphone', or 'inputMonitoring')"
             ));
         }
     };
@@ -969,6 +986,25 @@ pub(crate) async fn open_macos_privacy_settings(
         .spawn()
         .map_err(|e| format!("failed to open macOS System Settings: {e}"))?;
     Ok(())
+}
+
+fn probe_macos_permissions(
+    perms: &anyremote_host_core::HostPermissionReport,
+) -> MacosPermissionsStatus {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightListenEventAccess() -> bool;
+    }
+    // SAFETY: Read-only CoreGraphics Input Monitoring TCC preflight query.
+    let input_monitoring = unsafe { CGPreflightListenEventAccess() };
+    let virtual_mic_device =
+        anyremote_host_macos::audio::detect_virtual_mic_device().map(|(name, _)| name);
+    MacosPermissionsStatus {
+        screen_capture: perms.screen_capture_granted,
+        accessibility: perms.input_injection_granted,
+        input_monitoring,
+        virtual_mic_device,
+    }
 }
 
 fn probe_macos_virtual_hid() -> MacosVirtualHidStatus {

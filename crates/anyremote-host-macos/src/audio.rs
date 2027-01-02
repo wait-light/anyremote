@@ -352,4 +352,525 @@ mod tests {
         backend.stop();
         assert!(!backend.is_capturing());
     }
+
+    #[test]
+    fn virtual_mic_device_probe_and_matcher_work_safely() {
+        assert!(is_virtual_audio_device_name("BlackHole 2ch"));
+        assert!(is_virtual_audio_device_name("AnyRemote Virtual Audio"));
+        assert!(is_virtual_audio_device_name("VB-Cable"));
+        assert!(!is_virtual_audio_device_name("MacBook Pro Speakers"));
+        let _ = detect_virtual_mic_device();
+    }
+}
+
+/// Returns `true` if a CoreAudio device name looks like a virtual audio loopback driver.
+pub fn is_virtual_audio_device_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("blackhole")
+        || lower.contains("vb-cable")
+        || lower.contains("anyremote virtual")
+        || lower.contains("loopback")
+        || lower.contains("soundflower")
+}
+
+/// Probes macOS CoreAudio for an installed virtual audio loopback device
+/// (e.g. `BlackHole 2ch`, `VB-Cable`, `AnyRemote Virtual Audio`) and returns
+/// its `(name, uid)` pair if found.
+pub fn detect_virtual_mic_device() -> Option<(String, String)> {
+    #[cfg(target_os = "macos")]
+    {
+        virtual_mic::detect_virtual_device()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Renders remote client microphone uplink audio (`Opus` or `Pcm`) into an
+/// installed macOS virtual audio device so macOS apps can select it as a mic.
+pub struct MacVirtualMicSink {
+    opus_dec: opus::Decoder,
+    #[cfg(target_os = "macos")]
+    queue: virtual_mic::VirtualMicAudioQueue,
+    device_name: String,
+}
+
+impl MacVirtualMicSink {
+    /// Opens a virtual microphone audio sink bound to the first detected virtual
+    /// audio loopback device (e.g. `BlackHole 2ch`).
+    pub fn open_detected() -> Result<Self, HostError> {
+        let (device_name, device_uid) = detect_virtual_mic_device()
+            .ok_or(HostError::Unsupported("macos_virtual_microphone_driver"))?;
+        let opus_dec = opus::Decoder::new(48_000, opus::Channels::Stereo)
+            .map_err(|e| HostError::Native(format!("opus decoder init: {e}").into()))?;
+        #[cfg(target_os = "macos")]
+        let queue = virtual_mic::VirtualMicAudioQueue::open(&device_uid)?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = device_uid;
+        Ok(Self {
+            opus_dec,
+            #[cfg(target_os = "macos")]
+            queue,
+            device_name,
+        })
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    /// Decodes an incoming client microphone `AudioPacket` and pushes PCM16 to
+    /// the virtual audio device.
+    pub fn push_packet(&mut self, packet: &AudioPacket) -> Result<(), HostError> {
+        match packet {
+            AudioPacket::Pcm(frame) => {
+                let mut pcm = Vec::with_capacity(frame.pcm.len() / 2);
+                for chunk in frame.pcm.chunks_exact(2) {
+                    pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                }
+                self.write_pcm(&pcm)
+            }
+            AudioPacket::Opus { payload, .. } => {
+                let mut pcm = vec![0i16; OPUS_FRAMES as usize * 2];
+                let decoded_frames = self
+                    .opus_dec
+                    .decode(payload, &mut pcm, false)
+                    .map_err(|e| HostError::Native(format!("opus decode mic: {e}").into()))?;
+                pcm.truncate(decoded_frames * 2);
+                self.write_pcm(&pcm)
+            }
+        }
+    }
+
+    fn write_pcm(&mut self, pcm: &[i16]) -> Result<(), HostError> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.queue.write_pcm(pcm)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pcm;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod virtual_mic {
+    use super::*;
+    use std::{
+        ffi::{CStr, CString, c_char, c_void},
+        ptr,
+        sync::{Arc, Mutex},
+    };
+
+    type OSStatus = i32;
+    type AudioObjectID = u32;
+    type AudioQueueRef = *mut c_void;
+    type AudioQueueBufferRef = *mut AudioQueueBuffer;
+    type CFStringRef = *const c_void;
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: AudioObjectID = 1;
+    const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
+    const K_AUDIO_DEVICE_PROPERTY_DEVICE_NAME_CFSTRING: u32 = u32::from_be_bytes(*b"lnam");
+    const K_AUDIO_DEVICE_PROPERTY_DEVICE_UID: u32 = u32::from_be_bytes(*b"uid ");
+    const K_AUDIO_DEVICE_PROPERTY_STREAMS: u32 = u32::from_be_bytes(*b"stm#");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: u32 = u32::from_be_bytes(*b"outp");
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+    const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
+    const K_LINEAR_PCM_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
+    const K_LINEAR_PCM_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
+    const K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE: u32 = u32::from_be_bytes(*b"aqcd");
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    const BUFFER_COUNT: usize = 6;
+    const BUFFER_BYTES: u32 = OPUS_FRAMES * 2 * 2 * 2;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioStreamBasicDescription {
+        sample_rate: f64,
+        format_id: u32,
+        format_flags: u32,
+        bytes_per_packet: u32,
+        frames_per_packet: u32,
+        bytes_per_frame: u32,
+        channels_per_frame: u32,
+        bits_per_channel: u32,
+        reserved: u32,
+    }
+
+    #[repr(C)]
+    struct AudioQueueBuffer {
+        audio_data_bytes_capacity: u32,
+        audio_data: *mut c_void,
+        audio_data_byte_size: u32,
+        user_data: *mut c_void,
+        packet_description_capacity: u32,
+        packet_descriptions: *mut c_void,
+        packet_description_count: u32,
+    }
+
+    type AudioQueueOutputCallback = unsafe extern "C" fn(
+        in_user_data: *mut c_void,
+        in_aq: AudioQueueRef,
+        in_buf: AudioQueueBufferRef,
+    );
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyDataSize(
+            in_object_id: AudioObjectID,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            out_data_size: *mut u32,
+        ) -> OSStatus;
+        fn AudioObjectGetPropertyData(
+            in_object_id: AudioObjectID,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> OSStatus;
+    }
+
+    #[link(name = "AudioToolbox", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioQueueNewOutput(
+            in_format: *const AudioStreamBasicDescription,
+            in_callback_proc: AudioQueueOutputCallback,
+            in_user_data: *mut c_void,
+            in_callback_run_loop: *const c_void,
+            in_callback_run_loop_mode: *const c_void,
+            in_flags: u32,
+            out_aq: *mut AudioQueueRef,
+        ) -> OSStatus;
+        fn AudioQueueSetProperty(
+            in_aq: AudioQueueRef,
+            in_id: u32,
+            in_data: *const c_void,
+            in_data_size: u32,
+        ) -> OSStatus;
+        fn AudioQueueAllocateBuffer(
+            in_aq: AudioQueueRef,
+            in_buffer_byte_size: u32,
+            out_buffer: *mut AudioQueueBufferRef,
+        ) -> OSStatus;
+        fn AudioQueueEnqueueBuffer(
+            in_aq: AudioQueueRef,
+            in_buffer: AudioQueueBufferRef,
+            in_num_packet_descs: u32,
+            in_packet_descs: *const c_void,
+        ) -> OSStatus;
+        fn AudioQueueStart(in_aq: AudioQueueRef, in_start_time: *const c_void) -> OSStatus;
+        fn AudioQueueStop(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
+        fn AudioQueueDispose(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    fn get_cf_string_prop(device: AudioObjectID, selector: u32) -> Option<String> {
+        let addr = AudioObjectPropertyAddress {
+            selector,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut cf_str: CFStringRef = ptr::null();
+        let mut size = std::mem::size_of::<CFStringRef>() as u32;
+        // SAFETY: Standard CoreAudio CFString property lookup.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                device,
+                &addr,
+                0,
+                ptr::null(),
+                &mut size,
+                (&mut cf_str as *mut CFStringRef).cast(),
+            )
+        };
+        if status != 0 || cf_str.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        // SAFETY: Copies UTF-8 bytes from valid CFString and releases it.
+        let ok = unsafe {
+            let res = CFStringGetCString(
+                cf_str,
+                buf.as_mut_ptr().cast(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            CFRelease(cf_str);
+            res
+        };
+        if ok == 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        CStr::from_bytes_with_nul(&buf[..=nul.min(buf.len() - 1)])
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .map(ToOwned::to_owned)
+    }
+
+    fn has_output_streams(device: AudioObjectID) -> bool {
+        let addr = AudioObjectPropertyAddress {
+            selector: K_AUDIO_DEVICE_PROPERTY_STREAMS,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut size = 0u32;
+        // SAFETY: Read-only CoreAudio output stream count check.
+        let status =
+            unsafe { AudioObjectGetPropertyDataSize(device, &addr, 0, ptr::null(), &mut size) };
+        status == 0 && size > 0
+    }
+
+    pub(super) fn detect_virtual_device() -> Option<(String, String)> {
+        let addr = AudioObjectPropertyAddress {
+            selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut size = 0u32;
+        // SAFETY: Read-only CoreAudio device enumeration size query.
+        if unsafe {
+            AudioObjectGetPropertyDataSize(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                ptr::null(),
+                &mut size,
+            )
+        } != 0
+            || size == 0
+        {
+            return None;
+        }
+        let count = (size as usize) / std::mem::size_of::<AudioObjectID>();
+        let mut devices = vec![0 as AudioObjectID; count];
+        // SAFETY: `devices` holds `count` `AudioObjectID` elements matching `size`.
+        if unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                ptr::null(),
+                &mut size,
+                devices.as_mut_ptr().cast(),
+            )
+        } != 0
+        {
+            return None;
+        }
+        for dev in devices {
+            if !has_output_streams(dev) {
+                continue;
+            }
+            if let Some(name) =
+                get_cf_string_prop(dev, K_AUDIO_DEVICE_PROPERTY_DEVICE_NAME_CFSTRING)
+                && is_virtual_audio_device_name(&name)
+                && let Some(uid) = get_cf_string_prop(dev, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID)
+            {
+                return Some((name, uid));
+            }
+        }
+        None
+    }
+
+    struct SendBuf(AudioQueueBufferRef);
+    // SAFETY: Ownership of free buffers moves exclusively between callback and producer via Mutex.
+    unsafe impl Send for SendBuf {}
+
+    struct QueuePool {
+        free: Mutex<Vec<SendBuf>>,
+    }
+
+    unsafe extern "C" fn output_callback(
+        user_data: *mut c_void,
+        _aq: AudioQueueRef,
+        buf: AudioQueueBufferRef,
+    ) {
+        if user_data.is_null() || buf.is_null() {
+            return;
+        }
+        // SAFETY: `user_data` points to the pinned `Arc<QueuePool>` alive until `AudioQueueDispose`.
+        let pool = unsafe { &*(user_data as *const QueuePool) };
+        if let Ok(mut guard) = pool.free.lock() {
+            guard.push(SendBuf(buf));
+        }
+    }
+
+    pub(super) struct VirtualMicAudioQueue {
+        queue: AudioQueueRef,
+        pool: Arc<QueuePool>,
+    }
+
+    // SAFETY: `AudioQueueRef` is accessed exclusively via `&mut self` and disposed on `Drop`.
+    unsafe impl Send for VirtualMicAudioQueue {}
+
+    impl VirtualMicAudioQueue {
+        pub(super) fn open(device_uid: &str) -> Result<Self, HostError> {
+            let fmt = AudioStreamBasicDescription {
+                sample_rate: 48_000.0,
+                format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+                format_flags: K_LINEAR_PCM_FORMAT_FLAG_IS_SIGNED_INTEGER
+                    | K_LINEAR_PCM_FORMAT_FLAG_IS_PACKED,
+                bytes_per_packet: 4,
+                frames_per_packet: 1,
+                bytes_per_frame: 4,
+                channels_per_frame: 2,
+                bits_per_channel: 16,
+                reserved: 0,
+            };
+            let pool = Arc::new(QueuePool {
+                free: Mutex::new(Vec::with_capacity(BUFFER_COUNT)),
+            });
+            let mut queue: AudioQueueRef = ptr::null_mut();
+            // SAFETY: Creates an AudioQueue output with our callback and pinned `Arc` pointer.
+            let status = unsafe {
+                AudioQueueNewOutput(
+                    &fmt,
+                    output_callback,
+                    Arc::as_ptr(&pool) as *mut c_void,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    &mut queue,
+                )
+            };
+            if status != 0 || queue.is_null() {
+                return Err(HostError::Native(
+                    format!("AudioQueueNewOutput failed with OSStatus {status}").into(),
+                ));
+            }
+            let c_uid = CString::new(device_uid)
+                .map_err(|e| HostError::Native(format!("invalid device uid: {e}").into()))?;
+            // SAFETY: Binds the AudioQueue strictly to the virtual loopback device UID.
+            let bind_status = unsafe {
+                let cf_uid = CFStringCreateWithCString(
+                    ptr::null(),
+                    c_uid.as_ptr(),
+                    K_CF_STRING_ENCODING_UTF8,
+                );
+                let s = AudioQueueSetProperty(
+                    queue,
+                    K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE,
+                    (&cf_uid as *const CFStringRef).cast(),
+                    std::mem::size_of::<CFStringRef>() as u32,
+                );
+                if !cf_uid.is_null() {
+                    CFRelease(cf_uid);
+                }
+                s
+            };
+            if bind_status != 0 {
+                // SAFETY: Clean up created queue on device bind failure.
+                unsafe { AudioQueueDispose(queue, 1) };
+                return Err(HostError::Native(
+                    format!("AudioQueueSetProperty(CurrentDevice) failed: {bind_status}").into(),
+                ));
+            }
+            for _ in 0..BUFFER_COUNT {
+                let mut buf: AudioQueueBufferRef = ptr::null_mut();
+                // SAFETY: Allocates bounded buffer owned by `queue`.
+                let alloc_status =
+                    unsafe { AudioQueueAllocateBuffer(queue, BUFFER_BYTES, &mut buf) };
+                if alloc_status != 0 || buf.is_null() {
+                    // SAFETY: Clean up queue on allocation failure.
+                    unsafe { AudioQueueDispose(queue, 1) };
+                    return Err(HostError::Native(
+                        format!("AudioQueueAllocateBuffer failed: {alloc_status}").into(),
+                    ));
+                }
+                pool.free
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(SendBuf(buf));
+            }
+            // SAFETY: Starts playback into the virtual audio device.
+            let start_status = unsafe { AudioQueueStart(queue, ptr::null()) };
+            if start_status != 0 {
+                // SAFETY: Clean up queue on start failure.
+                unsafe { AudioQueueDispose(queue, 1) };
+                return Err(HostError::Native(
+                    format!("AudioQueueStart failed: {start_status}").into(),
+                ));
+            }
+            Ok(Self { queue, pool })
+        }
+
+        pub(super) fn write_pcm(&mut self, pcm: &[i16]) -> Result<(), HostError> {
+            let byte_len = std::mem::size_of_val(pcm).min(BUFFER_BYTES as usize);
+            let Some(SendBuf(buf)) = self
+                .pool
+                .free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+            else {
+                return Ok(());
+            };
+            // SAFETY: `buf` is popped from our free pool and `byte_len <= BUFFER_BYTES`.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    pcm.as_ptr().cast::<u8>(),
+                    (*buf).audio_data.cast::<u8>(),
+                    byte_len,
+                );
+                (*buf).audio_data_byte_size = byte_len as u32;
+                let status = AudioQueueEnqueueBuffer(self.queue, buf, 0, ptr::null());
+                if status != 0 {
+                    self.pool
+                        .free
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(SendBuf(buf));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for VirtualMicAudioQueue {
+        fn drop(&mut self) {
+            if !self.queue.is_null() {
+                // SAFETY: Stops and disposes the queue synchronously before `self.pool` drops.
+                unsafe {
+                    AudioQueueStop(self.queue, 1);
+                    AudioQueueDispose(self.queue, 1);
+                }
+                self.queue = ptr::null_mut();
+            }
+        }
+    }
 }
