@@ -1,0 +1,465 @@
+use super::*;
+use anyremote_session::audio::{
+    AudioProfile, OPUS_RED_MAGIC, PcmFrame, SESSION_AUDIO_ATTACHMENT, decode_opus_datagram_batch,
+};
+use std::time::Duration;
+
+#[derive(Default)]
+struct RecordingSink {
+    samples: Vec<i16>,
+    muted: bool,
+    resets: u32,
+}
+
+impl AudioOutputBackend for RecordingSink {
+    fn write_pcm(&mut self, interleaved_s16: &[i16]) -> Result<(), PlatformError> {
+        if !self.muted {
+            self.samples.extend_from_slice(interleaved_s16);
+        }
+        Ok(())
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+}
+
+impl AudioPlaybackSink for RecordingSink {
+    fn reset_buffer(&mut self) {
+        self.resets += 1;
+    }
+}
+
+fn sine_sample(frame: u64) -> i16 {
+    (10_000.0 * (frame as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin()) as i16
+}
+
+fn encode_opus_stream(count: u64, attachment: u64, generation: u64) -> Vec<AudioPacket> {
+    let mut enc =
+        opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::LowDelay).unwrap();
+    enc.set_bitrate(opus::Bitrate::Bits(192_000)).unwrap();
+    enc.set_vbr(false).unwrap();
+    let mut packets = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let base = idx * u64::from(OPUS_FRAMES);
+        let mut pcm = Vec::with_capacity(OPUS_FRAMES as usize * 2);
+        for f in 0..u64::from(OPUS_FRAMES) {
+            let s = sine_sample(base + f);
+            pcm.push(s);
+            pcm.push(s);
+        }
+        let payload = enc.encode_vec(&pcm, OPUS_BYTES).unwrap();
+        assert_eq!(payload.len(), OPUS_BYTES);
+        packets.push(AudioPacket::Opus {
+            header: PcmHeader {
+                attachment,
+                generation,
+                sequence: idx + 1,
+                frames: OPUS_FRAMES,
+                device_position: 0, // Matches Windows WASAPI Process Loopback.
+                qpc_100ns: (idx + 1) * 100_000,
+                timestamp_valid: true,
+                discontinuity: idx == 0,
+                silent: false,
+            },
+            payload,
+        });
+    }
+    packets
+}
+
+/// Builds wire-identical `ARO2` redundant datagrams (`N-3`, `N-1`, `N`) just
+/// like `anyremote_session::transport::media_io::AudioRedundancyHistory`.
+fn build_aro2_datagram(packets: &[AudioPacket], idx: usize) -> Vec<u8> {
+    let AudioPacket::Opus { header, payload } = &packets[idx] else {
+        panic!("expected Opus packet");
+    };
+    let mut copies: Vec<(u8, &PcmHeader, &[u8])> = Vec::new();
+    for delta in [3usize, 1usize] {
+        if idx >= delta {
+            let AudioPacket::Opus {
+                header: prev_h,
+                payload: prev_p,
+            } = &packets[idx - delta]
+            else {
+                panic!("expected Opus packet");
+            };
+            copies.push((delta as u8, prev_h, prev_p.as_slice()));
+        }
+    }
+    let header_bytes = serde_json::to_vec(header).unwrap();
+    if copies.is_empty() {
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(&anyremote_session::audio::OPUS_MAGIC);
+        encoded.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(&header_bytes);
+        encoded.extend_from_slice(payload);
+        return encoded;
+    }
+    let mut encoded = Vec::new();
+    encoded.extend_from_slice(&OPUS_RED_MAGIC);
+    encoded.push(copies.len() as u8);
+    encoded.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    encoded.extend_from_slice(&header_bytes);
+    encoded.extend_from_slice(payload);
+    for (delta, prev_h, prev_p) in copies {
+        let flags = u8::from(prev_h.discontinuity) | (u8::from(prev_h.silent) << 1);
+        encoded.push(delta);
+        encoded.push(flags);
+        encoded.extend_from_slice(prev_p);
+    }
+    encoded
+}
+
+fn measure_sine_snr_db(interleaved_s16: &[i16], start_frame: usize, end_frame: usize) -> f64 {
+    // Opus LowDelay at 48 kHz adds 120 frames of algorithmic lookahead.
+    const LOOKAHEAD: usize = 120;
+    let mut signal = 0.0f64;
+    let mut error = 0.0f64;
+    for f in start_frame..end_frame {
+        let ideal = f64::from(sine_sample(f as u64));
+        let actual = f64::from(interleaved_s16[(f + LOOKAHEAD) * 2]);
+        signal += ideal * ideal;
+        error += (actual - ideal).powi(2);
+    }
+    10.0 * (signal / error.max(1e-9)).log10()
+}
+
+#[test]
+fn opus_decoder_round_trips_48k_stereo_10ms_frame() {
+    let mut enc = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio)
+        .expect("Opus encoder");
+    let pcm_in = vec![0i16; 480 * 2];
+    let mut encoded = vec![0u8; 512];
+    let n = enc.encode(&pcm_in, &mut encoded).expect("Opus encode");
+    assert!(n > 0);
+
+    let mut dec = MacOpusDecoder::new().expect("MacOpusDecoder");
+    let pcm_out = dec.decode_packet(&encoded[..n]).expect("Opus decode");
+    assert_eq!(pcm_out.len(), 480 * 2);
+    let plc = dec.decode_plc().expect("Opus PLC");
+    assert_eq!(plc.len(), 480 * 2);
+}
+
+#[test]
+fn mac_audio_output_starts_accepts_bounded_pcm_and_disposes_cleanly() {
+    let mut out = MacAudioOutput::new().expect("macOS AudioQueue output initialized");
+    out.set_muted(true);
+    let silence = vec![0i16; 960];
+    for _ in 0..20 {
+        out.write_pcm(&silence).unwrap();
+    }
+    assert!(out.ring.buffer.lock().unwrap().queue.frames() <= CAPACITY_FRAMES);
+}
+
+#[test]
+fn mac_audio_input_lists_default_device() {
+    let input = MacAudioInput::new();
+    let devices = input.list_input_devices().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert!(devices[0].is_default);
+}
+
+#[test]
+fn aro2_redundant_datagrams_deduplicate_and_preserve_clean_tone() {
+    let packets = encode_opus_stream(30, SESSION_AUDIO_ATTACHMENT, 1);
+    let receiver = MacAudioReceiver::new(Some(RecordingSink::default()));
+    receiver
+        .start_stream(SESSION_AUDIO_ATTACHMENT, 1, AudioProfile::Opus10)
+        .unwrap();
+
+    let mut total_unpacked = 0usize;
+    for idx in 0..packets.len() {
+        let datagram = build_aro2_datagram(&packets, idx);
+        let batch = decode_opus_datagram_batch(&datagram).unwrap();
+        total_unpacked += batch.len();
+        for pkt in batch {
+            receiver.push_packet(pkt);
+        }
+    }
+    // ARO2 emits ~3x packets (N-3, N-1, N); receiver must play exact 1x PCM.
+    assert!(total_unpacked > packets.len() * 2);
+
+    let (seq, plc, resets, skipped) = receiver.stream_stats(SESSION_AUDIO_ATTACHMENT).unwrap();
+    assert_eq!(seq, 30);
+    assert_eq!(plc, 0);
+    assert_eq!(resets, 0);
+    assert_eq!(skipped, 0);
+
+    receiver.with_sink(|sink| {
+        let sink = sink.unwrap();
+        assert_eq!(sink.samples.len(), 30 * OPUS_FRAMES as usize * 2);
+        let snr = measure_sine_snr_db(&sink.samples, 480, 30 * 480 - 240);
+        assert!(
+            snr > 20.0,
+            "ARO2 deduplicated playback SNR too low: {snr:.2} dB"
+        );
+    });
+}
+
+#[test]
+fn aro2_recovers_three_consecutive_dropped_datagrams_without_plc() {
+    let packets = encode_opus_stream(30, SESSION_AUDIO_ATTACHMENT, 2);
+    let receiver = MacAudioReceiver::new(Some(RecordingSink::default()));
+    receiver
+        .start_stream(SESSION_AUDIO_ATTACHMENT, 2, AudioProfile::Opus10)
+        .unwrap();
+
+    for idx in 0..packets.len() {
+        // Drop a 3-datagram Wi-Fi burst (indices 10, 11, 12).
+        if matches!(idx, 10..=12) {
+            continue;
+        }
+        let datagram = build_aro2_datagram(&packets, idx);
+        for pkt in decode_opus_datagram_batch(&datagram).unwrap() {
+            receiver.push_packet(pkt);
+        }
+    }
+
+    let (seq, plc, resets, skipped) = receiver.stream_stats(SESSION_AUDIO_ATTACHMENT).unwrap();
+    assert_eq!(seq, 30);
+    assert_eq!(plc, 0, "3-packet burst must recover bit-exactly via ARO2");
+    assert_eq!(resets, 0);
+    assert_eq!(skipped, 0);
+
+    receiver.with_sink(|sink| {
+        let sink = sink.unwrap();
+        assert_eq!(sink.samples.len(), 30 * OPUS_FRAMES as usize * 2);
+        let snr = measure_sine_snr_db(&sink.samples, 480, 30 * 480 - 240);
+        assert!(
+            snr > 20.0,
+            "ARO2 burst-recovered playback SNR too low: {snr:.2} dB"
+        );
+    });
+}
+
+#[test]
+fn extended_loss_uses_opus_plc_and_blackout_resets_with_fade_in() {
+    let packets = encode_opus_stream(28, SESSION_AUDIO_ATTACHMENT, 3);
+    let receiver = MacAudioReceiver::new(Some(RecordingSink::default()));
+    receiver
+        .start_stream(SESSION_AUDIO_ATTACHMENT, 3, AudioProfile::Opus10)
+        .unwrap();
+
+    // Feed packets 0..5, drop 5..7 (2 packets -> PLC), then feed 7..12,
+    // drop 12..20 (8 packets > MAX_PLC -> decoder reset + 2 ms fade-in), feed 20..28.
+    for (idx, pkt) in packets.into_iter().enumerate() {
+        if matches!(idx, 5..=6 | 12..=19) {
+            continue;
+        }
+        receiver.push_packet(pkt);
+    }
+
+    let (seq, plc, resets, skipped) = receiver.stream_stats(SESSION_AUDIO_ATTACHMENT).unwrap();
+    assert_eq!(seq, 28);
+    assert_eq!(plc, 2);
+    assert_eq!(resets, 1);
+    assert_eq!(skipped, 10);
+
+    receiver.with_sink(|sink| {
+        let sink = sink.unwrap();
+        // 18 delivered frames (28 - 2 - 8) + 2 PLC frames = 20 x 480 stereo frames.
+        assert_eq!(sink.samples.len(), 20 * OPUS_FRAMES as usize * 2);
+        // First sample after blackout reset (5 + 2 PLC + 5 = frame index 12 * 480)
+        // must start at 0 (2 ms fade-in).
+        let blackout_resume_offset = 12 * OPUS_FRAMES as usize * 2;
+        assert_eq!(sink.samples[blackout_resume_offset], 0);
+        assert_eq!(sink.samples[blackout_resume_offset + 1], 0);
+    });
+}
+
+#[test]
+fn early_datagrams_stage_until_app_audio_started_and_stale_generation_drops() {
+    let gen1 = encode_opus_stream(6, SESSION_AUDIO_ATTACHMENT, 1);
+    let gen2 = encode_opus_stream(6, SESSION_AUDIO_ATTACHMENT, 2);
+    let receiver = MacAudioReceiver::new(Some(RecordingSink::default()));
+
+    // First 3 datagrams overtake AppAudioStarted.
+    for idx in 0..3 {
+        for pkt in decode_opus_datagram_batch(&build_aro2_datagram(&gen1, idx)).unwrap() {
+            receiver.push_packet(pkt);
+        }
+    }
+    receiver.with_sink(|sink| assert!(sink.unwrap().samples.is_empty()));
+
+    receiver
+        .start_stream(SESSION_AUDIO_ATTACHMENT, 1, AudioProfile::Opus10)
+        .unwrap();
+    receiver.with_sink(|sink| {
+        assert_eq!(sink.unwrap().samples.len(), 3 * OPUS_FRAMES as usize * 2);
+    });
+
+    // Switch to generation 2 -> buffer resets and old generation 1 packets are dropped.
+    receiver
+        .start_stream(SESSION_AUDIO_ATTACHMENT, 2, AudioProfile::Opus10)
+        .unwrap();
+    for pkt in &gen1[3..] {
+        receiver.push_packet(pkt.clone());
+    }
+    receiver.with_sink(|sink| {
+        let sink = sink.unwrap();
+        assert_eq!(sink.resets, 1);
+        assert_eq!(sink.samples.len(), 3 * OPUS_FRAMES as usize * 2);
+    });
+    for pkt in &gen2 {
+        receiver.push_packet(pkt.clone());
+    }
+    assert_eq!(
+        receiver.stream_stats(SESSION_AUDIO_ATTACHMENT).unwrap().0,
+        6
+    );
+}
+
+#[test]
+fn discontinuity_and_silent_flag_flush_immediately_without_click() {
+    let mut packets = encode_opus_stream(12, SESSION_AUDIO_ATTACHMENT, 4);
+    packets[8].mark_discontinuity();
+    if let AudioPacket::Opus { header, .. } = &mut packets[9] {
+        header.silent = true;
+    }
+
+    let receiver = MacAudioReceiver::new(Some(RecordingSink::default()));
+    receiver
+        .start_stream(SESSION_AUDIO_ATTACHMENT, 4, AudioProfile::Opus10)
+        .unwrap();
+
+    for pkt in &packets[..4] {
+        receiver.push_packet(pkt.clone());
+    }
+    // Skip sequences 5..8 (silence pause on host) and resume with discontinuity at seq 9.
+    receiver.push_packet(packets[8].clone());
+    assert_eq!(
+        receiver.stream_stats(SESSION_AUDIO_ATTACHMENT).unwrap().0,
+        9,
+        "discontinuity must flush immediately without waiting on reorder window"
+    );
+    receiver.push_packet(packets[9].clone());
+
+    receiver.with_sink(|sink| {
+        let sink = sink.unwrap();
+        // 4 pre-pause + 1 resumed + 1 silent = 6 frames.
+        assert_eq!(sink.samples.len(), 6 * OPUS_FRAMES as usize * 2);
+        // Resumed frame starts with 2 ms fade-in from 0.
+        let resumed_start = 4 * OPUS_FRAMES as usize * 2;
+        assert_eq!(sink.samples[resumed_start], 0);
+        // Silent frame is exact zeros.
+        let silent_start = 5 * OPUS_FRAMES as usize * 2;
+        assert!(sink.samples[silent_start..].iter().all(|&s| s == 0));
+    });
+}
+
+#[test]
+fn pcm_profile_deduplicates_and_respects_silence() {
+    let receiver = MacAudioReceiver::new(Some(RecordingSink::default()));
+    receiver
+        .start_stream(SESSION_AUDIO_ATTACHMENT, 1, AudioProfile::Pcm)
+        .unwrap();
+    let make_pcm = |seq: u64, sample: i16, silent: bool| {
+        let val = if silent { 0 } else { sample };
+        let pcm: Vec<u8> = (0..480)
+            .flat_map(|_| [val, val].into_iter().flat_map(i16::to_le_bytes))
+            .collect();
+        AudioPacket::Pcm(PcmFrame {
+            header: PcmHeader {
+                attachment: SESSION_AUDIO_ATTACHMENT,
+                generation: 1,
+                sequence: seq,
+                frames: 480,
+                device_position: (seq - 1) * 480,
+                qpc_100ns: seq * 100_000,
+                timestamp_valid: true,
+                discontinuity: seq == 1,
+                silent,
+            },
+            pcm,
+        })
+    };
+    receiver.push_packet(make_pcm(1, 500, false));
+    receiver.push_packet(make_pcm(1, 500, false)); // duplicate
+    receiver.push_packet(make_pcm(2, 0, true));
+    receiver.with_sink(|sink| {
+        let sink = sink.unwrap();
+        assert_eq!(sink.samples.len(), 2 * 480 * 2);
+        assert!(sink.samples[..480 * 2].iter().all(|&s| s == 500));
+        assert!(sink.samples[480 * 2..].iter().all(|&s| s == 0));
+    });
+}
+
+#[test]
+fn output_buffer_prebuffers_cold_start_and_fades_on_underrun() {
+    let mut buf = OutputBuffer::new();
+    let t0 = Instant::now();
+    let tone: Vec<i16> = (0..480)
+        .flat_map(|i| {
+            let s = sine_sample(i);
+            [s, s]
+        })
+        .collect();
+
+    // Push 30 ms (< 40 ms cold-start prebuffer): callback must output silence while priming.
+    for i in 0..3u64 {
+        buf.push_interleaved(&tone, t0 + Duration::from_millis(i * 10));
+    }
+    let out_priming = buf.fill_next_quantum(false, t0 + Duration::from_millis(25));
+    assert!(out_priming.iter().all(|&f| f == [0, 0]));
+    assert!(buf.cold_starting);
+
+    // 4th packet hits 40 ms -> playback begins smoothly without underruns.
+    buf.push_interleaved(&tone, t0 + Duration::from_millis(30));
+    let has_sound = buf
+        .fill_next_quantum(false, t0 + Duration::from_millis(30))
+        .iter()
+        .any(|&f| f != [0, 0]);
+    assert!(has_sound);
+    assert!(!buf.cold_starting);
+    assert_eq!(buf.pacer.underruns(), 0);
+
+    // Drain queue during active tone to simulate sudden blackout -> underrun triggers
+    // smooth rebuffering + target cushion bump (no hard click).
+    let mut tick_ms = 40u64;
+    for _ in 0..10 {
+        let _ = buf.fill_next_quantum(false, t0 + Duration::from_millis(tick_ms));
+        tick_ms += 10;
+    }
+    assert!(buf.pacer.underruns() >= 1);
+    assert!(buf.pacer.is_rebuffering());
+    assert!(buf.pacer.target_ms() > pacer::MIN_TARGET_MS);
+}
+
+#[test]
+fn output_buffer_sustained_stream_with_jitter_has_zero_underruns() {
+    let mut buf = OutputBuffer::new();
+    let t0 = Instant::now();
+    let mut frame_cursor = 0u64;
+    let mut next_chunk = || {
+        let mut pcm = Vec::with_capacity(480 * 2);
+        for _ in 0..480 {
+            let s = sine_sample(frame_cursor);
+            frame_cursor += 1;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        pcm
+    };
+
+    // Simulate 1.5 seconds of 10 ms packets with periodic 20 ms jitter spikes.
+    let mut buffered_in_net: Vec<Vec<i16>> = Vec::new();
+    for tick in 0..150u64 {
+        let now = t0 + Duration::from_millis(tick * 10);
+        buffered_in_net.push(next_chunk());
+        // Hold packets briefly every 250 ms to simulate 20 ms Wi-Fi jitter.
+        let stalled = (tick % 25) == 10 || (tick % 25) == 11;
+        if !stalled {
+            for pkt in buffered_in_net.drain(..) {
+                buf.push_interleaved(&pkt, now);
+            }
+        }
+        let _ = buf.fill_next_quantum(false, now);
+    }
+
+    assert_eq!(
+        buf.pacer.underruns(),
+        0,
+        "adaptive WSOLA buffer must absorb routine 20 ms jitter with zero underruns"
+    );
+}

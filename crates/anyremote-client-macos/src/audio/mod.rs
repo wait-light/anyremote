@@ -1,7 +1,13 @@
 //! macOS `AudioOutputBackend` and `AudioInputBackend` backed by CoreAudio /
-//! `AudioToolbox` (`AudioQueue`) with bounded non-blocking 48 kHz stereo PCM ring buffering.
+//! `AudioToolbox` (`AudioQueue`) with adaptive WSOLA jitter pacing, `ARO2`
+//! deduplication/reordering, and Opus10 PLC decoding.
 
 #![cfg(target_os = "macos")]
+
+mod pacer;
+pub mod pipeline;
+
+pub use pipeline::{AudioPlaybackSink, AudioReorder, AudioStreamDecoder, MacAudioReceiver};
 
 use anyremote_client_core::platform::{
     AudioDeviceInfo, AudioInputBackend, AudioOutputBackend, PcmCaptureSink, PlatformError,
@@ -9,6 +15,7 @@ use anyremote_client_core::platform::{
 use anyremote_session::audio::{
     AudioPacket, OPUS_BYTES, OPUS_FRAMES, PcmHeader, SESSION_MICROPHONE_ATTACHMENT,
 };
+use pacer::{AdaptivePacer, CAPACITY_FRAMES, PcmQueue, apply_tail_fade_out};
 use std::{
     collections::VecDeque,
     ffi::c_void,
@@ -17,6 +24,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 type OSStatus = i32;
@@ -26,12 +34,12 @@ const SAMPLE_RATE: f64 = 48_000.0;
 const CHANNELS: u32 = 2;
 const BITS_PER_CHANNEL: u32 = 16;
 const BYTES_PER_FRAME: u32 = 4;
-/// 10 ms at 48 kHz stereo S16LE = 480 frames = 960 i16 samples = 1920 bytes.
-const QUEUE_BUFFER_SAMPLES: usize = 480 * 2;
-const QUEUE_BUFFER_BYTES: u32 = (QUEUE_BUFFER_SAMPLES * 2) as u32;
+/// 10 ms at 48 kHz stereo S16LE = 480 stereo frames = 960 i16 samples = 1920 bytes.
+const QUEUE_BUFFER_FRAMES: usize = 480;
+const QUEUE_BUFFER_BYTES: u32 = (QUEUE_BUFFER_FRAMES * BYTES_PER_FRAME as usize) as u32;
 const NUM_QUEUE_BUFFERS: usize = 4;
-/// Maximum ~120 ms buffered in the ring to keep latency strictly bounded.
-const MAX_RING_SAMPLES: usize = 48_000 * 2 * 120 / 1000;
+/// 3 buffers remain queued in CoreAudio whenever the 4th buffer's callback runs (~30 ms).
+const AUDIO_QUEUE_PADDING_FRAMES: u32 = ((NUM_QUEUE_BUFFERS - 1) * QUEUE_BUFFER_FRAMES) as u32;
 
 const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 // kLinearPCMFormatFlagIsSignedInteger (4) | kLinearPCMFormatFlagIsPacked (8)
@@ -133,8 +141,93 @@ fn check_audio(op: &'static str, status: OSStatus) -> Result<(), PlatformError> 
     }
 }
 
+struct OutputBuffer {
+    queue: PcmQueue,
+    pacer: AdaptivePacer,
+    cold_starting: bool,
+    scratch: [[i16; 2]; QUEUE_BUFFER_FRAMES],
+}
+
+impl OutputBuffer {
+    fn new() -> Self {
+        Self {
+            queue: PcmQueue::default(),
+            pacer: AdaptivePacer::default(),
+            cold_starting: true,
+            scratch: [[0, 0]; QUEUE_BUFFER_FRAMES],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.queue.clear();
+        self.pacer.reset();
+        self.cold_starting = true;
+    }
+
+    fn push_interleaved(&mut self, interleaved_s16: &[i16], now: Instant) {
+        if interleaved_s16.len() < 2 {
+            return;
+        }
+        self.pacer.observe_arrival(now);
+        self.queue.push_interleaved(interleaved_s16);
+    }
+
+    fn fill_next_quantum(&mut self, muted: bool, now: Instant) -> &[[i16; 2]; QUEUE_BUFFER_FRAMES] {
+        if muted {
+            self.scratch.fill([0, 0]);
+            if self.queue.frames() > 0 || self.pacer.pending_frames() > 0 {
+                self.reset();
+            }
+            return &self.scratch;
+        }
+
+        if self.cold_starting || self.pacer.is_rebuffering() {
+            let queued = self
+                .queue
+                .frames()
+                .saturating_add(self.pacer.pending_frames());
+            if self
+                .pacer
+                .check_prebuffer(queued, CAPACITY_FRAMES, now)
+                .is_err()
+            {
+                self.scratch.fill([0, 0]);
+                return &self.scratch;
+            }
+            self.cold_starting = false;
+        }
+
+        let produced = self.pacer.pull_into(
+            &mut self.queue,
+            AUDIO_QUEUE_PADDING_FRAMES,
+            &mut self.scratch,
+        );
+        if produced == QUEUE_BUFFER_FRAMES {
+            return &self.scratch;
+        }
+        if produced > 0 {
+            if !self.pacer.is_in_silent_tail() {
+                apply_tail_fade_out(&mut self.scratch[..produced]);
+            }
+            self.scratch[produced..].fill([0, 0]);
+        } else {
+            self.scratch.fill([0, 0]);
+        }
+
+        if !self.pacer.on_empty_ring()
+            && self.queue.frames() == 0
+            && self.pacer.pending_frames() == 0
+        {
+            // Stream drained cleanly after trailing silence; re-arm cold start
+            // prebuffer so the next sound burst accumulates 40 ms cleanly.
+            self.cold_starting = true;
+        }
+        &self.scratch
+    }
+}
+
 struct SharedRing {
-    pcm: Mutex<VecDeque<i16>>,
+    buffer: Mutex<OutputBuffer>,
     muted: AtomicBool,
     stopping: AtomicBool,
 }
@@ -153,24 +246,26 @@ unsafe extern "C" fn audio_output_callback(
         return;
     }
 
-    // SAFETY: `buffer` is an owned AudioQueueBuffer with capacity `QUEUE_BUFFER_BYTES`.
+    let muted = ring.muted.load(Ordering::Acquire);
+    let mut state = ring.buffer.lock().unwrap_or_else(|e| e.into_inner());
+    let frames = state.fill_next_quantum(muted, Instant::now());
+
+    // SAFETY: `buffer` is an owned AudioQueueBuffer with capacity `QUEUE_BUFFER_BYTES`
+    // and `frames` is a contiguous 480-frame little-endian stereo S16 array (1920 bytes).
     unsafe {
-        let out = std::slice::from_raw_parts_mut(
-            (*buffer).m_audio_data as *mut i16,
-            QUEUE_BUFFER_SAMPLES,
+        ptr::copy_nonoverlapping(
+            frames.as_ptr().cast::<u8>(),
+            (*buffer).m_audio_data.cast::<u8>(),
+            QUEUE_BUFFER_BYTES as usize,
         );
-        let muted = ring.muted.load(Ordering::Acquire);
-        let mut q = ring.pcm.lock().unwrap_or_else(|e| e.into_inner());
-        for sample in out.iter_mut() {
-            let val = q.pop_front().unwrap_or(0);
-            *sample = if muted { 0 } else { val };
-        }
         (*buffer).m_audio_data_byte_size = QUEUE_BUFFER_BYTES;
+        drop(state);
         let _ = AudioQueueEnqueueBuffer(queue, buffer, 0, ptr::null());
     }
 }
 
-/// Real macOS 48 kHz stereo S16LE non-blocking audio playback backend via `AudioQueue`.
+/// Real macOS 48 kHz stereo S16LE non-blocking audio playback backend via `AudioQueue`
+/// with adaptive WSOLA jitter pacing and zero-click underrun recovery.
 pub struct MacAudioOutput {
     queue: AudioQueueRef,
     ring: Arc<SharedRing>,
@@ -194,7 +289,7 @@ impl MacAudioOutput {
             m_reserved: 0,
         };
         let ring = Arc::new(SharedRing {
-            pcm: Mutex::new(VecDeque::with_capacity(MAX_RING_SAMPLES)),
+            buffer: Mutex::new(OutputBuffer::new()),
             muted: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
         });
@@ -254,25 +349,32 @@ impl MacAudioOutput {
             user_data_ptr,
         })
     }
+
+    /// Clears queued audio and re-arms cold-start prebuffering cleanly.
+    pub fn reset(&mut self) {
+        let mut state = self.ring.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        state.reset();
+    }
 }
 
 impl AudioOutputBackend for MacAudioOutput {
     fn write_pcm(&mut self, interleaved_s16: &[i16]) -> Result<(), PlatformError> {
-        let mut q = self.ring.pcm.lock().unwrap_or_else(|e| e.into_inner());
-        let overflow = q
-            .len()
-            .saturating_add(interleaved_s16.len())
-            .saturating_sub(MAX_RING_SAMPLES);
-        if overflow > 0 {
-            let drop_count = overflow.min(q.len());
-            q.drain(..drop_count);
-        }
-        q.extend(interleaved_s16.iter().copied());
+        let mut state = self.ring.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        state.push_interleaved(interleaved_s16, Instant::now());
         Ok(())
     }
 
     fn set_muted(&mut self, muted: bool) {
         self.ring.muted.store(muted, Ordering::Release);
+        if muted {
+            self.reset();
+        }
+    }
+}
+
+impl AudioPlaybackSink for MacAudioOutput {
+    fn reset_buffer(&mut self) {
+        self.reset();
     }
 }
 
@@ -472,6 +574,13 @@ impl MacOpusDecoder {
         })
     }
 
+    /// Resets internal Opus prediction state (e.g. across stream discontinuities).
+    pub fn reset_state(&mut self) -> Result<(), PlatformError> {
+        self.decoder
+            .reset_state()
+            .map_err(|e| PlatformError::Native(Box::new(e)))
+    }
+
     /// Decodes one Opus packet into interleaved 48 kHz stereo S16LE PCM samples.
     pub fn decode_packet(&mut self, payload: &[u8]) -> Result<&[i16], PlatformError> {
         let frames = self
@@ -565,41 +674,4 @@ impl MacOpusEncoder {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn opus_decoder_round_trips_48k_stereo_10ms_frame() {
-        let mut enc = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio)
-            .expect("Opus encoder");
-        let pcm_in = vec![0i16; 480 * 2];
-        let mut encoded = vec![0u8; 512];
-        let n = enc.encode(&pcm_in, &mut encoded).expect("Opus encode");
-        assert!(n > 0);
-
-        let mut dec = MacOpusDecoder::new().expect("MacOpusDecoder");
-        let pcm_out = dec.decode_packet(&encoded[..n]).expect("Opus decode");
-        assert_eq!(pcm_out.len(), 480 * 2);
-        let plc = dec.decode_plc().expect("Opus PLC");
-        assert_eq!(plc.len(), 480 * 2);
-    }
-
-    #[test]
-    fn mac_audio_output_starts_accepts_bounded_pcm_and_disposes_cleanly() {
-        let mut out = MacAudioOutput::new().expect("macOS AudioQueue output initialized");
-        out.set_muted(true);
-        let silence = vec![0i16; 960];
-        for _ in 0..20 {
-            out.write_pcm(&silence).unwrap();
-        }
-        assert!(out.ring.pcm.lock().unwrap().len() <= MAX_RING_SAMPLES);
-    }
-
-    #[test]
-    fn mac_audio_input_lists_default_device() {
-        let input = MacAudioInput::new();
-        let devices = input.list_input_devices().unwrap();
-        assert_eq!(devices.len(), 1);
-        assert!(devices[0].is_default);
-    }
-}
+mod tests;

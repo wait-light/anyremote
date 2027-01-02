@@ -140,16 +140,28 @@ pub fn play_audio_packet(
     match packet {
         AudioPacket::Pcm(frame) => {
             let mut samples = Vec::with_capacity(frame.pcm.len() / 2);
-            for chunk in frame.pcm.chunks_exact(2) {
-                samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            if frame.header.silent {
+                samples.resize(frame.pcm.len() / 2, 0);
+            } else {
+                for chunk in frame.pcm.chunks_exact(2) {
+                    samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                }
             }
             let _ = audio.write_pcm(&samples);
         }
-        AudioPacket::Opus { payload, .. } => {
-            if let Some(dec) = opus_dec
-                && let Ok(pcm) = dec.decode_packet(payload)
-            {
-                let _ = audio.write_pcm(pcm);
+        AudioPacket::Opus { header, payload } => {
+            if let Some(dec) = opus_dec {
+                if header.discontinuity {
+                    let _ = dec.reset_state();
+                }
+                if let Ok(pcm) = dec.decode_packet(payload) {
+                    if header.silent {
+                        let silence = vec![0i16; pcm.len()];
+                        let _ = audio.write_pcm(&silence);
+                    } else {
+                        let _ = audio.write_pcm(pcm);
+                    }
+                }
             }
         }
     }
