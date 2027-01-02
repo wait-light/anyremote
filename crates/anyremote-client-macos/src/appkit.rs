@@ -181,6 +181,36 @@ unsafe extern "C" fn imp_window_did_change_backing_properties(
     unsafe { emit_resize_from_notification(this, notification) };
 }
 
+unsafe extern "C" fn imp_window_did_become_key(this: Id, _cmd: Sel, _notification: Id) {
+    // SAFETY: `this` is a live `AnyRemoteWindowDelegate` while installed on `AppKitWindow`.
+    unsafe {
+        let ptr = *delegate_state_slot(this);
+        if let Some(state) = ptr.as_mut() {
+            state
+                .queue
+                .push(crate::appkit_view::MacViewEvent::FocusChanged {
+                    surface: state.surface,
+                    focused: true,
+                });
+        }
+    }
+}
+
+unsafe extern "C" fn imp_window_did_resign_key(this: Id, _cmd: Sel, _notification: Id) {
+    // SAFETY: `this` is a live `AnyRemoteWindowDelegate` while installed on `AppKitWindow`.
+    unsafe {
+        let ptr = *delegate_state_slot(this);
+        if let Some(state) = ptr.as_mut() {
+            state
+                .queue
+                .push(crate::appkit_view::MacViewEvent::FocusChanged {
+                    surface: state.surface,
+                    focused: false,
+                });
+        }
+    }
+}
+
 fn anyremote_window_delegate_class() -> Class {
     static CLASS: OnceLock<usize> = OnceLock::new();
     let raw = *CLASS.get_or_init(|| {
@@ -222,6 +252,18 @@ fn anyremote_window_delegate_class() -> Class {
                 cls,
                 sel(c"windowDidChangeBackingProperties:"),
                 imp_window_did_change_backing_properties as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"windowDidBecomeKey:"),
+                imp_window_did_become_key as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"windowDidResignKey:"),
+                imp_window_did_resign_key as *const c_void,
                 c"v@:@".as_ptr(),
             );
             objc_registerClassPair(cls);
@@ -912,7 +954,7 @@ mod tests {
         let queue = MacEventQueue::default();
         let surface = MacSurfaceId::new(42);
         // SAFETY: Allocate our delegate on the test thread, invoke `windowShouldClose:`,
-        // verify it returns `0` (`NO`) and emits `CloseRequested`, then clean up.
+        // `windowDidBecomeKey:`, and `windowDidResignKey:`, verify emitted events, then clean up.
         unsafe {
             let delegate =
                 create_window_delegate(surface, queue.clone()).expect("delegate created");
@@ -924,6 +966,16 @@ mod tests {
                 ptr::null_mut(),
             );
             assert_eq!(res, 0);
+            msg_void_1_id(
+                delegate.as_ptr(),
+                sel(c"windowDidBecomeKey:"),
+                ptr::null_mut(),
+            );
+            msg_void_1_id(
+                delegate.as_ptr(),
+                sel(c"windowDidResignKey:"),
+                ptr::null_mut(),
+            );
             detach_window_delegate_state(delegate.as_ptr());
             objc_release(delegate.as_ptr());
         }
@@ -932,7 +984,17 @@ mod tests {
         queue.drain(&mut events);
         assert_eq!(
             events,
-            vec![crate::appkit_view::MacViewEvent::CloseRequested { surface }]
+            vec![
+                crate::appkit_view::MacViewEvent::CloseRequested { surface },
+                crate::appkit_view::MacViewEvent::FocusChanged {
+                    surface,
+                    focused: true,
+                },
+                crate::appkit_view::MacViewEvent::FocusChanged {
+                    surface,
+                    focused: false,
+                },
+            ]
         );
     }
 

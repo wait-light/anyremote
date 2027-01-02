@@ -10,7 +10,7 @@ use crate::{
 use anyhow::Result;
 use anyremote_input::{Button, RawKey};
 use anyremote_session::{Command, InputCommand, TextCommand, media::VideoHeader};
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 /// Normalized platform-neutral view input event fed into [`ClientInputBridge`].
 #[derive(Clone, Debug, PartialEq)]
@@ -50,8 +50,9 @@ pub enum ViewInputEvent {
 /// platform window backend.
 #[derive(Debug)]
 pub struct ClientInputBridge {
-    latest_header: Option<VideoHeader>,
-    last_view_size: Option<[u32; 2]>,
+    active_attachment: Option<u64>,
+    headers: HashMap<u64, VideoHeader>,
+    view_sizes: HashMap<u64, [u32; 2]>,
     last_viewport_sent: Option<(u64, [u32; 2], u32)>,
     focused: bool,
     next_id: u64,
@@ -66,32 +67,79 @@ impl Default for ClientInputBridge {
 impl ClientInputBridge {
     pub fn new() -> Self {
         Self {
-            latest_header: None,
-            last_view_size: None,
+            active_attachment: None,
+            headers: HashMap::new(),
+            view_sizes: HashMap::new(),
             last_viewport_sent: None,
             focused: false,
             next_id: 2_000_000,
         }
     }
 
-    /// Resets transient view state on disconnect or attachment switch.
+    /// Resets transient view state on disconnect or full session teardown.
     pub fn reset(&mut self) {
-        self.latest_header = None;
-        self.last_view_size = None;
+        self.active_attachment = None;
+        self.headers.clear();
+        self.view_sizes.clear();
         self.last_viewport_sent = None;
         self.focused = false;
     }
 
-    /// Returns the most recently presented video frame's `mapping_id`, if any.
-    pub fn latest_mapping_id(&self) -> u64 {
-        self.latest_header
-            .as_ref()
-            .map_or(0, |header| header.mapping_id)
+    /// Synchronizes cached per-attachment headers, view sizes, and focus state
+    /// with `core`'s live active and retained attachments. Prevents a stale
+    /// Desktop `VideoHeader` (and its high `mapping_id` / monitor bounds) from
+    /// leaking into a newly opened Window attachment.
+    pub fn sync_attachment(&mut self, core: &ClientCore) {
+        let current = core.attachment.as_ref().map(|a| a.id);
+        self.headers
+            .retain(|id, _| current == Some(*id) || core.retained.contains_key(id));
+        self.view_sizes
+            .retain(|id, _| current == Some(*id) || core.retained.contains_key(id));
+        if self.active_attachment != current {
+            self.active_attachment = current;
+            // Require an explicit focus/click/key on the newly active attachment
+            // rather than carrying over a prior Desktop/Window focus bit.
+            self.focused = false;
+            if self
+                .last_viewport_sent
+                .is_some_and(|(att, _, _)| Some(att) != current)
+            {
+                self.last_viewport_sent = None;
+            }
+        }
     }
 
-    /// Returns the most recently presented video frame header, if any.
+    /// Returns the most recently presented video frame's `mapping_id` for the
+    /// active attachment, if any.
+    pub fn latest_mapping_id(&self) -> u64 {
+        self.latest_header().map_or(0, |header| header.mapping_id)
+    }
+
+    /// Returns the most recently presented video frame header for the active
+    /// attachment, if any.
     pub fn latest_header(&self) -> Option<&VideoHeader> {
-        self.latest_header.as_ref()
+        self.active_attachment.and_then(|id| self.headers.get(&id))
+    }
+
+    fn active_header(&self, core: &ClientCore) -> Option<VideoHeader> {
+        let att = core.attachment.as_ref()?;
+        self.headers
+            .get(&att.id)
+            .filter(|h| h.attachment == att.id && h.mapping.matches_target(att.target))
+            .cloned()
+    }
+
+    fn active_view_size(&self, core: &ClientCore) -> Option<[u32; 2]> {
+        let att = core.attachment.as_ref()?;
+        self.view_sizes.get(&att.id).copied()
+    }
+
+    fn record_view_size(&mut self, core: &ClientCore, view_size: Option<[u32; 2]>) {
+        if let Some(att) = core.attachment.as_ref()
+            && let Some(vs) = view_size.filter(|s| s[0] > 0 && s[1] > 0)
+        {
+            self.view_sizes.insert(att.id, vs);
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -102,17 +150,33 @@ impl ClientInputBridge {
 
     /// Feeds each newly presented video frame header into `ClientCore`, advancing
     /// pending activation / desktop-focus barriers and flushing queued clicks.
+    /// Stale frames belonging to retired or mismatched attachments are ignored.
     pub fn on_frame(
         &mut self,
         core: &mut ClientCore,
         header: VideoHeader,
         now: Instant,
     ) -> Result<()> {
-        self.latest_header = Some(header);
-        if !core.remote_allowed() || core.attachment.is_none() {
+        self.sync_attachment(core);
+        let owner_target = core
+            .attachment
+            .as_ref()
+            .filter(|a| a.id == header.attachment)
+            .or_else(|| core.retained.get(&header.attachment))
+            .map(|a| a.target);
+        let Some(target) = owner_target else {
+            return Ok(());
+        };
+        if !header.mapping.matches_target(target) {
             return Ok(());
         }
-        let _ = core.resume_input(self.latest_header.as_ref(), now);
+        let att_id = header.attachment;
+        self.headers.insert(att_id, header);
+        if !core.remote_allowed() || core.attachment.as_ref().is_none_or(|a| a.id != att_id) {
+            return Ok(());
+        }
+        let active_hdr = self.headers.get(&att_id).cloned();
+        let _ = core.resume_input(active_hdr.as_ref(), now);
         if self.focused
             && !core.input.synchronized()
             && !core.input.arming()
@@ -131,6 +195,7 @@ impl ClientInputBridge {
         event: ViewInputEvent,
         now: Instant,
     ) -> Result<()> {
+        self.sync_attachment(core);
         match event {
             ViewInputEvent::FocusChanged { focused: true } => {
                 self.focused = true;
@@ -169,17 +234,15 @@ impl ClientInputBridge {
                 point,
                 view_size,
             } => {
-                if let Some(vs) = view_size.filter(|s| s[0] > 0 && s[1] > 0) {
-                    self.last_view_size = Some(vs);
-                }
+                self.record_view_size(core, view_size);
                 if !core.remote_allowed() || core.attachment.is_none() {
                     return Ok(());
                 }
-                let Some(header) = self.latest_header.clone() else {
+                let Some(header) = self.active_header(core) else {
                     return Ok(());
                 };
                 let crop = crate::viewport::Crop::for_frame(&header, true);
-                let effective_view = view_size.or(self.last_view_size);
+                let effective_view = view_size.or_else(|| self.active_view_size(core));
                 if down {
                     // Per client design, letterbox/pillarbox margins have no landing:
                     // ignore presses outside the aspect-fitted remote video rect.
@@ -259,17 +322,15 @@ impl ClientInputBridge {
                 }
             }
             ViewInputEvent::PointerMove { point, view_size } => {
-                if let Some(vs) = view_size.filter(|s| s[0] > 0 && s[1] > 0) {
-                    self.last_view_size = Some(vs);
-                }
+                self.record_view_size(core, view_size);
                 if !core.remote_allowed() || core.attachment.is_none() {
                     return Ok(());
                 }
-                let Some(header) = self.latest_header.clone() else {
+                let Some(header) = self.active_header(core) else {
                     return Ok(());
                 };
                 let crop = crate::viewport::Crop::for_frame(&header, true);
-                let effective_view = view_size.or(self.last_view_size);
+                let effective_view = view_size.or_else(|| self.active_view_size(core));
                 if core.input.arming() {
                     if core.input.has_pressed_buttons() {
                         let point = map_point_to_crop(point, effective_view, crop);
@@ -308,19 +369,19 @@ impl ClientInputBridge {
                 delta_x,
                 delta_y,
             } => {
-                if let Some(vs) = view_size.filter(|s| s[0] > 0 && s[1] > 0) {
-                    self.last_view_size = Some(vs);
-                }
+                self.record_view_size(core, view_size);
                 if !core.remote_allowed() || core.attachment.is_none() {
                     return Ok(());
                 }
-                let Some(header) = self.latest_header.clone() else {
+                let Some(header) = self.active_header(core) else {
                     return Ok(());
                 };
                 let crop = crate::viewport::Crop::for_frame(&header, true);
-                let Some(point) =
-                    map_point_to_crop_strict(point, view_size.or(self.last_view_size), crop)
-                else {
+                let Some(point) = map_point_to_crop_strict(
+                    point,
+                    view_size.or_else(|| self.active_view_size(core)),
+                    crop,
+                ) else {
                     return Ok(());
                 };
                 let send_axis =
@@ -376,9 +437,7 @@ impl ClientInputBridge {
                 let _ = core.send_input(vec![id], cmd, now);
             }
             ViewInputEvent::Resize { size, dpi } => {
-                if size[0] > 0 && size[1] > 0 {
-                    self.last_view_size = Some(size);
-                }
+                self.record_view_size(core, Some(size));
                 if !core.remote_allowed()
                     || core.is_desktop()
                     || core.switching.busy()
@@ -412,7 +471,7 @@ impl ClientInputBridge {
     }
 
     fn ensure_focused_handshake(&mut self, core: &mut ClientCore, now: Instant) -> Result<()> {
-        let Some(header) = self.latest_header.clone() else {
+        let Some(header) = self.active_header(core) else {
             return Ok(());
         };
         let id = self.alloc_id();
@@ -425,7 +484,8 @@ impl ClientInputBridge {
 
     /// Polls `ClientCore::input` for ready queued pointer/activation effects and submits them.
     pub fn poll_pointer_effects(&mut self, core: &mut ClientCore, now: Instant) -> Result<()> {
-        let Some(header) = self.latest_header.clone() else {
+        self.sync_attachment(core);
+        let Some(header) = self.active_header(core) else {
             return Ok(());
         };
         let effects = core
@@ -1012,6 +1072,241 @@ mod tests {
                         ..
                     }
                 )
+        )));
+    }
+
+    #[test]
+    fn desktop_to_window_switch_discards_stale_desktop_header_and_activates_with_window_mapping() {
+        let (mut core, desktop_att, now) = connected_core_with_attachment(true);
+        let win = crate::test_support::window(false, 1);
+        core.server(
+            ServerEvent::Windows {
+                request_id: RequestId::new(3).unwrap(),
+                windows: vec![win.clone()],
+            },
+            now,
+        )
+        .unwrap();
+        let _ = core.take_effects();
+
+        let mut bridge = ClientInputBridge::new();
+        // Desktop mode runs for many frames so its mapping_id is high (500).
+        bridge
+            .on_frame(
+                &mut core,
+                make_header(desktop_att, true, 500, [1920, 1080]),
+                now,
+            )
+            .unwrap();
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::FocusChanged { focused: true },
+                now,
+            )
+            .unwrap();
+        let _ = core.take_effects();
+
+        // Switch from Desktop (att 10) -> Window 20 (att 11).
+        core.select_target(
+            60,
+            Some(crate::attachment_switch::SelectionTarget::Window(20)),
+            now,
+        )
+        .unwrap();
+        let detach_req = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Control(req)
+                    if matches!(req.command, Command::Detach { attachment } if attachment == desktop_att) =>
+                {
+                    Some(req.id)
+                }
+                _ => None,
+            })
+            .expect("Detach Desktop emitted");
+        core.server(
+            ServerEvent::Detached {
+                request_id: detach_req,
+                attachment: desktop_att,
+                cleanup: CleanupResult::Complete,
+            },
+            now,
+        )
+        .unwrap();
+        let attach_req = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Control(req)
+                    if matches!(req.command, Command::Attach { window_id: 20 }) =>
+                {
+                    Some(req.id)
+                }
+                _ => None,
+            })
+            .expect("Attach Window emitted");
+        let win_att = 11u64;
+        core.server(
+            ServerEvent::Attached {
+                selected: true,
+                request_id: attach_req,
+                attachment: Attachment {
+                    id: win_att,
+                    connection_id: 1,
+                    target: ViewTarget::Window {
+                        app_id: 1,
+                        window_id: 20,
+                    },
+                },
+                view: ViewInfo::Window(win.clone()),
+            },
+            now,
+        )
+        .unwrap();
+        let _ = core.take_effects();
+
+        // A stale in-flight Desktop frame (att 10, mapping_id 501) must be ignored
+        // and MUST NOT arm Window 11 with a mapping_id=501 barrier.
+        bridge
+            .on_frame(
+                &mut core,
+                make_header(desktop_att, true, 501, [1920, 1080]),
+                now,
+            )
+            .unwrap();
+        assert!(bridge.latest_header().is_none());
+        assert!(core.take_effects().is_empty());
+        assert!(!core.input.arming());
+
+        // Focus arriving before Window 11's first frame records focus without sending
+        // an invalid Activate using Desktop's stale mapping_id.
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::FocusChanged { focused: true },
+                now,
+            )
+            .unwrap();
+        assert!(core.take_effects().is_empty());
+        assert!(!core.input.arming());
+
+        // Window 11's first frame starts at mapping_id = 1 (< Desktop's 500).
+        bridge
+            .on_frame(&mut core, make_header(win_att, false, 1, [800, 600]), now)
+            .unwrap();
+        let activate_req = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Control(req)
+                    if matches!(req.command, Command::Activate { attachment } if attachment == win_att) =>
+                {
+                    Some(req.id)
+                }
+                _ => None,
+            })
+            .expect("Activate must fire for Window 11 once its first frame arrives");
+
+        // Host confirms activation foreground + keyboard reset ACK.
+        let mut fg_win = win;
+        fg_win.foreground = true;
+        core.server(
+            ServerEvent::WindowChanged {
+                window: fg_win.clone(),
+                root_translation: None,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::Activation {
+                request_id: activate_req,
+                attachment: win_att,
+                outcome: anyremote_session::ActivationOutcome::Foreground,
+                window: fg_win,
+            },
+            now,
+        )
+        .unwrap();
+        let reset_req = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Input(req) => Some(req),
+                _ => None,
+            })
+            .expect("KeyboardReset emitted after Activated");
+        let anyremote_session::InputCommand::Keyboard { sequence, events } = &reset_req.command
+        else {
+            panic!("expected KeyboardReset");
+        };
+        let [KeyboardEvent::KeyboardReset { epoch }] = events.as_slice() else {
+            panic!("expected KeyboardReset event");
+        };
+        core.server(
+            ServerEvent::InputResult {
+                request_id: reset_req.id,
+                attachment: win_att,
+                sequence: Some(*sequence),
+                outcome: anyremote_session::InputOutcome::Accepted,
+                state: Some(anyremote_session::InputSnapshot {
+                    keyboard: anyremote_session::KeyboardState {
+                        epoch: *epoch,
+                        synchronized: true,
+                        pressed: vec![],
+                    },
+                    buttons: vec![],
+                }),
+                cleanup: None,
+            },
+            now,
+        )
+        .unwrap();
+        let _ = core.take_effects();
+
+        // Window 11's frame mapping_id = 2 (> 1) MUST clear the barrier immediately
+        // (would have stayed stuck forever if Desktop's mapping_id=500 had leaked!).
+        let mut frame2 = make_header(win_att, false, 2, [800, 600]);
+        if let ViewMapping::Window { surfaces, .. } = &mut frame2.mapping {
+            for s in surfaces {
+                s.foreground = true;
+            }
+        }
+        bridge.on_frame(&mut core, frame2, now).unwrap();
+        assert!(core.input.synchronized());
+        assert!(!core.input.arming());
+        let _ = core.take_effects();
+
+        // Clicking at [200, 150] in Window 11 sends exact window coordinates with mapping_id=2.
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::PointerButton {
+                    button: Button::Left,
+                    down: true,
+                    point: [200, 150],
+                    view_size: Some([800, 600]),
+                },
+                now,
+            )
+            .unwrap();
+        let effects = core.take_effects();
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Input(req)
+                if req.attachment == win_att
+                    && matches!(
+                        req.command,
+                        InputCommand::Button {
+                            mapping_id: 2,
+                            point: [200, 150],
+                            button: anyremote_session::Button::Left,
+                            down: true,
+                            ..
+                        }
+                    )
         )));
     }
 }

@@ -107,7 +107,8 @@ struct ManagedSession {
 
 struct SurfaceRoute {
     client: Arc<MacEmbeddedClient>,
-    root_attachment: Option<u64>,
+    attachment: u64,
+    is_root: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,16 +249,16 @@ fn present_on_main_thread(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&surface)
-                    .map(|r| (r.client.clone(), r.root_attachment));
-                if let Some((target, root_attachment)) = route {
+                    .map(|r| (r.client.clone(), r.attachment, r.is_root));
+                if let Some((target, attachment, is_root)) = route {
                     if let anyremote_client_macos::MacViewEvent::CloseRequested { .. } = ev {
-                        if let Some(att_id) = root_attachment {
-                            let _ = target.detach_attachment(att_id);
+                        if is_root {
+                            let _ = target.detach_attachment(attachment);
                         }
                         return;
                     }
                     if let anyremote_client_macos::MacViewEvent::Resize { surface, .. } = ev {
-                        let _ = target.send_view_event(ev);
+                        let _ = target.send_attachment_view_event(attachment, ev);
                         if !try_repaint_surface_on_main_thread(surface) {
                             let _ = repaint_app.run_on_main_thread(move || {
                                 repaint_surface_on_main_thread(surface);
@@ -265,15 +266,11 @@ fn present_on_main_thread(
                         }
                         return;
                     }
-                    if let anyremote_client_macos::MacViewEvent::FocusChanged { focused, .. } = ev {
-                        let grab = focused && target.snapshot().mapped_display.is_some();
-                        let _ = target.set_system_key_grab(grab);
-                    }
                     if let anyremote_client_macos::MacViewEvent::FilesDropped { paths, .. } = ev {
                         let _ = target.send_dropped_files(paths);
                         return;
                     }
-                    let _ = target.send_view_event(ev);
+                    let _ = target.send_attachment_view_event(attachment, ev);
                 }
             });
             *slot = Some(MainThreadViewer {
@@ -376,9 +373,19 @@ fn present_on_main_thread(
                     id,
                     SurfaceRoute {
                         client: client.clone(),
-                        root_attachment: Some(decoded.header.attachment),
+                        attachment: decoded.header.attachment,
+                        is_root: true,
                     },
                 );
+            // `create_surface` synchronously makes the new window key before its
+            // route is installed in `surface_clients`, so notify focus explicitly.
+            let _ = client.send_attachment_view_event(
+                decoded.header.attachment,
+                anyremote_client_macos::MacViewEvent::FocusChanged {
+                    surface: id,
+                    focused: true,
+                },
+            );
             id
         };
 
@@ -467,7 +474,8 @@ fn present_on_main_thread(
                             sid,
                             SurfaceRoute {
                                 client: client.clone(),
-                                root_attachment: None,
+                                attachment: decoded.header.attachment,
+                                is_root: false,
                             },
                         );
                     sid
@@ -613,6 +621,8 @@ fn close_attachment_surface(profile_id: &str, attachment: u64) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id);
+                    viewer.last_frames.remove(&id);
+                    viewer.last_geoms.remove(&id);
                     viewer.presenter.destroy_surface(id);
                     viewer.host.destroy_surface(id);
                 }
@@ -654,6 +664,8 @@ fn close_profile_surfaces(profile_id: &str) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id);
+                    viewer.last_frames.remove(&id);
+                    viewer.last_geoms.remove(&id);
                     viewer.presenter.destroy_surface(id);
                     viewer.host.destroy_surface(id);
                 }
@@ -671,6 +683,8 @@ fn close_profile_surfaces(profile_id: &str) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id);
+                    viewer.last_frames.remove(&id);
+                    viewer.last_geoms.remove(&id);
                     viewer.presenter.destroy_surface(id);
                     viewer.host.destroy_surface(id);
                 }

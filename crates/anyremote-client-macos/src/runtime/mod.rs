@@ -167,7 +167,10 @@ enum RuntimeIntent {
         query: String,
         reply: tokio::sync::oneshot::Sender<Result<(Vec<LauncherInfo>, bool)>>,
     },
-    ViewEvent(MacViewEvent),
+    ViewEvent {
+        attachment: Option<u64>,
+        event: MacViewEvent,
+    },
     PublishClipboard(ClipboardOffer),
     SendFiles(Vec<std::path::PathBuf>),
     SetSessionAudio(bool),
@@ -337,7 +340,20 @@ impl MacEmbeddedClient {
     /// Forwards a native AppKit view event (keyboard, pointer, precision scroll, IME)
     /// into the client state machine and QUIC input channel.
     pub fn send_view_event(&self, event: MacViewEvent) -> Result<()> {
-        self.send(RuntimeIntent::ViewEvent(event))
+        self.send(RuntimeIntent::ViewEvent {
+            attachment: None,
+            event,
+        })
+    }
+
+    /// Forwards a native AppKit view event explicitly scoped to its owning
+    /// remote attachment ID so stale surfaces or background windows never
+    /// corrupt the currently active view's input or viewport state.
+    pub fn send_attachment_view_event(&self, attachment: u64, event: MacViewEvent) -> Result<()> {
+        self.send(RuntimeIntent::ViewEvent {
+            attachment: Some(attachment),
+            event,
+        })
     }
 
     /// Publishes an inbound remote clipboard offer to the macOS `NSPasteboard` backend.
@@ -474,7 +490,9 @@ async fn run_client_loop(
     // dragging a macOS window corner repaints Metal locally at 60fps without
     // flooding the Windows host with dozens of intermediate resize requests.
     const WINDOW_RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
-    let mut deferred_window_resize: Option<(MacViewEvent, tokio::time::Instant)> = None;
+    let mut deferred_window_resize: Option<(Option<u64>, MacViewEvent, tokio::time::Instant)> =
+        None;
+    let mut pending_focus_attachment: Option<u64> = None;
     // Keep out-of-band request IDs disjoint from `ClientCore`'s internal low
     // request IDs (1, 2, 3...) used for `ListWindows`, `ListDisplays`, `ListApps`, etc.
     let mut next_req_id = 1_000_000u64;
@@ -649,7 +667,7 @@ async fn run_client_loop(
     }
 
     while alive.load(Ordering::Acquire) {
-        let resize_deadline = deferred_window_resize.as_ref().map(|(_, at)| *at);
+        let resize_deadline = deferred_window_resize.as_ref().map(|(_, _, at)| *at);
         tokio::select! {
             () = async {
                 match resize_deadline {
@@ -657,14 +675,21 @@ async fn run_client_loop(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some((ev, _)) = deferred_window_resize.take()
-                    && let Some(normalized) = translate_view_event(config.modifier_policy, ev)
-                {
-                    let _ = input_bridge.on_event(&mut core, normalized, Instant::now());
-                    drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                if let Some((att, ev, _)) = deferred_window_resize.take() {
+                    let active_att = core.attachment.as_ref().map(|a| a.id);
+                    if !core.is_desktop()
+                        && att.is_none_or(|id| active_att == Some(id))
+                        && let Some(normalized) = translate_view_event(config.modifier_policy, ev)
+                    {
+                        let _ = input_bridge.on_event(&mut core, normalized, Instant::now());
+                        drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                    }
                 }
             }
             Some((keycode, down)) = grab_key_rx.recv() => {
+                if !core.is_desktop() {
+                    continue;
+                }
                 let ev = MacViewEvent::Key {
                     surface: crate::window::MacSurfaceId::new(0),
                     keycode,
@@ -851,6 +876,7 @@ async fn run_client_loop(
                         }
                         pending_target = None;
                         deferred_window_resize = None;
+                        pending_focus_attachment = None;
                         active_ctrl_tx = None;
                         active_input_tx = None;
                         active_mic_tx = None;
@@ -859,6 +885,11 @@ async fn run_client_loop(
                         publish!(&core);
                     }
                     RuntimeIntent::OpenWindow(window_id) => {
+                        if has_desktop_attachment(&core) {
+                            use anyremote_client_core::platform::LocalInputAdapter as _;
+                            let _ = local_input.set_system_key_grab(false);
+                            deferred_window_resize = None;
+                        }
                         apply_open_window(
                             &mut core,
                             &mut next_req_id,
@@ -866,10 +897,12 @@ async fn run_client_loop(
                             window_id,
                             Instant::now(),
                         );
+                        input_bridge.sync_attachment(&core);
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
                         publish!(&core);
                     }
                     RuntimeIntent::OpenDisplay(display_id) => {
+                        deferred_window_resize = None;
                         apply_open_display(
                             &mut core,
                             &mut next_req_id,
@@ -877,6 +910,7 @@ async fn run_client_loop(
                             display_id,
                             Instant::now(),
                         );
+                        input_bridge.sync_attachment(&core);
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
                         publish!(&core);
                     }
@@ -1095,10 +1129,52 @@ async fn run_client_loop(
                             let _ = clipboard.write_local_file_paths(&paths);
                         }
                     }
-                    RuntimeIntent::ViewEvent(view_event) => {
+                    RuntimeIntent::ViewEvent {
+                        attachment,
+                        event: view_event,
+                    } => {
+                        let now = Instant::now();
+                        input_bridge.sync_attachment(&core);
+                        if let Some(att) = attachment {
+                            let active_ids = active_attachment_ids(&core);
+                            if !active_ids.contains(&att) {
+                                // Ignore stale events from a closing Desktop or retired Window surface.
+                                continue;
+                            }
+                            let current_att = core.attachment.as_ref().map(|a| a.id);
+                            if current_att != Some(att) {
+                                if matches!(
+                                    view_event,
+                                    MacViewEvent::FocusChanged { focused: true, .. }
+                                        | MacViewEvent::PointerButton { down: true, .. }
+                                        | MacViewEvent::Key { down: true, .. }
+                                ) && core.retained.contains_key(&att)
+                                    && !core.view_transition()
+                                    && !core.switching.busy()
+                                {
+                                    let _ =
+                                        core.request_native_view(ViewAction::Select(att), now);
+                                    pending_focus_attachment = Some(att);
+                                    drain_core_effects(
+                                        &mut core,
+                                        active_ctrl_tx.as_ref(),
+                                        active_input_tx.as_ref(),
+                                    );
+                                    publish!(&core);
+                                }
+                                continue;
+                            }
+                        }
+                        if let MacViewEvent::FocusChanged { focused, .. } = view_event {
+                            use anyremote_client_core::platform::LocalInputAdapter as _;
+                            let _ = local_input.set_system_key_grab(focused && core.is_desktop());
+                        }
                         if matches!(view_event, MacViewEvent::Resize { .. }) && !core.is_desktop() {
-                            deferred_window_resize =
-                                Some((view_event, tokio::time::Instant::now() + WINDOW_RESIZE_DEBOUNCE));
+                            deferred_window_resize = Some((
+                                attachment.or_else(|| core.attachment.as_ref().map(|a| a.id)),
+                                view_event,
+                                tokio::time::Instant::now() + WINDOW_RESIZE_DEBOUNCE,
+                            ));
                             continue;
                         }
                         if matches!(view_event, MacViewEvent::CloseRequested { .. })
@@ -1118,7 +1194,7 @@ async fn run_client_loop(
                         if let Some(normalized) =
                             translate_view_event(config.modifier_policy, view_event)
                             && let Err(err) =
-                                input_bridge.on_event(&mut core, normalized, Instant::now())
+                                input_bridge.on_event(&mut core, normalized, now)
                         {
                             eprintln!(
                                 "[anyremote-client-macos] input_bridge on_event error: {err:#}"
@@ -1417,6 +1493,24 @@ async fn run_client_loop(
                 let after_attachments = active_attachment_ids(&core);
                 for retired in before_attachments.difference(&after_attachments) {
                     on_event(MacEmbeddedEvent::AttachmentClosed(*retired));
+                }
+                if let Some((Some(resize_att), _, _)) = &deferred_window_resize
+                    && core.attachment.as_ref().map(|a| a.id) != Some(*resize_att)
+                {
+                    deferred_window_resize = None;
+                }
+                input_bridge.sync_attachment(&core);
+                if let Some(focus_att) = pending_focus_attachment
+                    && core.attachment.as_ref().map(|a| a.id) == Some(focus_att)
+                {
+                    pending_focus_attachment = None;
+                    let _ = input_bridge.on_event(
+                        &mut core,
+                        anyremote_client_core::input_bridge::ViewInputEvent::FocusChanged {
+                            focused: true,
+                        },
+                        now,
+                    );
                 }
                 if !has_desktop_attachment(&core) {
                     use anyremote_client_core::platform::LocalInputAdapter as _;

@@ -9,6 +9,7 @@ use anyremote_session::{
     media::{VideoCodec, VideoFrame, VideoHeader},
 };
 use std::{
+    collections::HashMap,
     sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -16,6 +17,7 @@ use std::{
 use tokio::sync::mpsc;
 
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
+const MAX_DECODER_STREAMS: usize = 16;
 
 pub(super) enum DecodeSignal {
     Frame(VideoHeader),
@@ -23,6 +25,14 @@ pub(super) enum DecodeSignal {
         attachment: u64,
         downgrade_hevc: bool,
     },
+}
+
+struct AttachmentDecoder {
+    codec: VideoCodec,
+    decoder: crate::graphics::MacVideoDecoder,
+    last_stream: Option<(u64, u64)>,
+    consecutive_hevc_errors: u32,
+    last_used: Instant,
 }
 
 pub(super) fn spawn_decode_worker(
@@ -35,22 +45,21 @@ pub(super) fn spawn_decode_worker(
         .spawn(move || {
             let pipeline = MacGraphicsPipeline;
             let ctx = crate::MacGraphicsContext::shared();
-            let mut active_codec = VideoCodec::H264;
-            let Ok(mut decoder) = pipeline.create_decoder(&ctx, active_codec) else {
-                return;
-            };
-            let mut last_stream: Option<(u64, u64, u64)> = None;
-            let mut last_kf_req: Option<(u64, Instant)> = None;
-            let mut consecutive_hevc_errors: u32 = 0;
+            let mut decoders: HashMap<u64, AttachmentDecoder> = HashMap::new();
+            let mut last_kf_req: HashMap<u64, Instant> = HashMap::new();
 
             let mut maybe_request_keyframe = |attachment: u64, downgrade_hevc: bool| {
                 let now = Instant::now();
                 let should_send = downgrade_hevc
-                    || last_kf_req.is_none_or(|(att, ts)| {
-                        att != attachment || now.duration_since(ts) >= KEYFRAME_REQUEST_COOLDOWN
-                    });
+                    || last_kf_req
+                        .get(&attachment)
+                        .is_none_or(|ts| now.duration_since(*ts) >= KEYFRAME_REQUEST_COOLDOWN);
                 if should_send {
-                    last_kf_req = Some((attachment, now));
+                    last_kf_req.insert(attachment, now);
+                    if last_kf_req.len() > MAX_DECODER_STREAMS * 2 {
+                        last_kf_req
+                            .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(10));
+                    }
                     let _ = signal_tx.try_send(DecodeSignal::RequestKeyframe {
                         attachment,
                         downgrade_hevc,
@@ -59,33 +68,61 @@ pub(super) fn spawn_decode_worker(
             };
 
             while let Some(frame) = rx.blocking_recv() {
-                if frame.header.codec != active_codec {
+                let att = frame.header.attachment;
+                let gen_id = frame.header.generation;
+                let seq = frame.header.sequence;
+                let now = Instant::now();
+
+                if !decoders.contains_key(&att) {
+                    if decoders.len() >= MAX_DECODER_STREAMS
+                        && let Some((&oldest_att, _)) =
+                            decoders.iter().min_by_key(|(_, state)| state.last_used)
+                    {
+                        decoders.remove(&oldest_att);
+                    }
+                    let Ok(decoder) = pipeline.create_decoder(&ctx, frame.header.codec) else {
+                        continue;
+                    };
+                    decoders.insert(
+                        att,
+                        AttachmentDecoder {
+                            codec: frame.header.codec,
+                            decoder,
+                            last_stream: None,
+                            consecutive_hevc_errors: 0,
+                            last_used: now,
+                        },
+                    );
+                }
+
+                let Some(state) = decoders.get_mut(&att) else {
+                    continue;
+                };
+                state.last_used = now;
+                if frame.header.codec != state.codec {
                     if let Ok(next_dec) = pipeline.create_decoder(&ctx, frame.header.codec) {
-                        decoder = next_dec;
-                        active_codec = frame.header.codec;
-                        last_stream = None;
-                        consecutive_hevc_errors = 0;
+                        state.decoder = next_dec;
+                        state.codec = frame.header.codec;
+                        state.last_stream = None;
+                        state.consecutive_hevc_errors = 0;
                     } else {
                         continue;
                     }
                 }
-                let att = frame.header.attachment;
-                let gen_id = frame.header.generation;
-                let seq = frame.header.sequence;
 
                 // Detect dropped/missing delta frames within the same generation so we
                 // never feed broken P-frames into VideoToolbox without requesting an IDR.
-                if let Some((last_att, last_gen, last_seq)) = last_stream {
-                    if last_att != att || last_gen != gen_id {
+                if let Some((last_gen, last_seq)) = state.last_stream {
+                    if last_gen != gen_id {
                         if !frame.header.keyframe {
-                            decoder.reset();
-                            last_stream = None;
+                            state.decoder.reset();
+                            state.last_stream = None;
                             maybe_request_keyframe(att, false);
                             continue;
                         }
                     } else if !frame.header.keyframe && seq != last_seq.saturating_add(1) {
-                        decoder.reset();
-                        last_stream = None;
+                        state.decoder.reset();
+                        state.last_stream = None;
                         maybe_request_keyframe(att, false);
                         continue;
                     }
@@ -93,19 +130,22 @@ pub(super) fn spawn_decode_worker(
 
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let alpha = frame.alpha.as_deref();
-                match decoder.decode(&frame.header, &frame.h264, alpha, deadline) {
+                match state
+                    .decoder
+                    .decode(&frame.header, &frame.h264, alpha, deadline)
+                {
                     Ok(Some(decoded)) => {
                         if decoded.pixel_buffer.is_some() {
-                            consecutive_hevc_errors = 0;
-                            last_stream = Some((att, gen_id, seq));
+                            state.consecutive_hevc_errors = 0;
+                            state.last_stream = Some((gen_id, seq));
                             let _ = signal_tx.try_send(DecodeSignal::Frame(frame.header.clone()));
                             on_event(MacEmbeddedEvent::DecodedFrame(Box::new(MacDecodedFrame {
                                 header: frame.header,
                                 frame: decoded,
                             })));
                         } else {
-                            decoder.reset();
-                            last_stream = None;
+                            state.decoder.reset();
+                            state.last_stream = None;
                             maybe_request_keyframe(att, false);
                         }
                     }
@@ -116,11 +156,12 @@ pub(super) fn spawn_decode_worker(
                     }
                     Err(err) => {
                         eprintln!("[anyremote-client-macos] VideoToolbox decode error: {err:?}");
-                        decoder.reset();
-                        last_stream = None;
+                        state.decoder.reset();
+                        state.last_stream = None;
                         let downgrade_hevc = if frame.header.codec == VideoCodec::Hevc {
-                            consecutive_hevc_errors = consecutive_hevc_errors.saturating_add(1);
-                            consecutive_hevc_errors >= 2
+                            state.consecutive_hevc_errors =
+                                state.consecutive_hevc_errors.saturating_add(1);
+                            state.consecutive_hevc_errors >= 2
                         } else {
                             false
                         };
