@@ -1066,13 +1066,11 @@ fn is_auto_start_enabled() -> bool {
 fn set_auto_start_enabled_at(path: &Path, exe_path: &Path, enabled: bool) -> Result<(), String> {
     if enabled {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("无法创建 LaunchAgents 目录：{e}"))?;
+            fs::create_dir_all(parent).map_err(|e| format!("无法创建 LaunchAgents 目录：{e}"))?;
         }
         let plist = render_launch_agent_plist(exe_path);
         let tmp = path.with_extension("plist.tmp");
-        fs::write(&tmp, plist.as_bytes())
-            .map_err(|e| format!("无法写入登录自启配置：{e}"))?;
+        fs::write(&tmp, plist.as_bytes()).map_err(|e| format!("无法写入登录自启配置：{e}"))?;
         fs::rename(&tmp, path).map_err(|e| format!("无法保存登录自启配置：{e}"))?;
     } else if path.exists() {
         fs::remove_file(path).map_err(|e| format!("无法移除登录自启配置：{e}"))?;

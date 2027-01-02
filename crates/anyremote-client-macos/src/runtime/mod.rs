@@ -122,6 +122,8 @@ pub struct MacDecodedFrame {
 pub enum MacEmbeddedEvent {
     Directory(Box<MacEmbeddedDirectory>),
     DecodedFrame(Box<MacDecodedFrame>),
+    AttachmentClosed(u64),
+    FocusAttachment(u64),
     ClipboardOffer(ClipboardOffer),
     CursorChanged(anyremote_session::CursorShape),
     DragFeedback { attachment: u64, visible: bool },
@@ -133,6 +135,9 @@ enum RuntimeIntent {
     Disconnect,
     OpenWindow(u64),
     OpenDisplay(u64),
+    CloseDisplay(u64),
+    UnmapWindow(u64),
+    DetachAttachment(u64),
     Launch {
         launcher_id: String,
     },
@@ -244,6 +249,18 @@ impl MacEmbeddedClient {
 
     pub fn open_display(&self, display_id: u64) -> Result<()> {
         self.send(RuntimeIntent::OpenDisplay(display_id))
+    }
+
+    pub fn close_display(&self, display_id: u64) -> Result<()> {
+        self.send(RuntimeIntent::CloseDisplay(display_id))
+    }
+
+    pub fn unmap_window(&self, window_id: u64) -> Result<()> {
+        self.send(RuntimeIntent::UnmapWindow(window_id))
+    }
+
+    pub fn detach_attachment(&self, attachment: u64) -> Result<()> {
+        self.send(RuntimeIntent::DetachAttachment(attachment))
     }
 
     pub fn launch(&self, launcher_id: String) -> Result<()> {
@@ -383,7 +400,7 @@ mod streams;
 mod tests;
 
 pub use decode::play_audio_packet;
-use decode::spawn_decode_worker;
+use decode::{DecodeSignal, spawn_decode_worker};
 use input_translate::{drain_core_effects, translate_view_event};
 use streams::spawn_client_server_stream_task;
 
@@ -400,9 +417,9 @@ async fn run_client_loop(
         core.set_client_device_name(Some(name));
     }
 
-    let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(8);
-    let (frame_header_tx, mut frame_header_rx) = mpsc::channel::<VideoHeader>(32);
-    let _decode_worker = spawn_decode_worker(video_rx, frame_header_tx, on_event.clone());
+    let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(16);
+    let (decode_signal_tx, mut decode_signal_rx) = mpsc::channel::<DecodeSignal>(32);
+    let _decode_worker = spawn_decode_worker(video_rx, decode_signal_tx.clone(), on_event.clone());
     let mut input_bridge = ClientInputBridge::new();
     let (audio_tx, mut audio_rx) = mpsc::channel::<AudioPacket>(32);
     let (mic_tx, _mic_rx_unused) = mpsc::channel::<AudioPacket>(16);
@@ -443,9 +460,166 @@ async fn run_client_loop(
     let mut session_audio_allowed = true;
     let mut session_mic_supported = false;
     let mut session_mic_capturing = false;
+    // Deferred view switch target when an intermediate detach (e.g. closing
+    // multiple APP windows before entering Desktop mode) is still in flight.
+    #[derive(Clone, Copy, Debug)]
+    enum PendingTarget {
+        Window(u64),
+        Display(u64),
+    }
+    let mut pending_target: Option<PendingTarget> = None;
+    // Trailing-edge debounce for live Window `SetWindowViewport` resizes so
+    // dragging a macOS window corner repaints Metal locally at 60fps without
+    // flooding the Windows host with dozens of intermediate resize requests.
+    const WINDOW_RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
+    let mut deferred_window_resize: Option<(MacViewEvent, tokio::time::Instant)> = None;
     // Keep out-of-band request IDs disjoint from `ClientCore`'s internal low
     // request IDs (1, 2, 3...) used for `ListWindows`, `ListDisplays`, `ListApps`, etc.
     let mut next_req_id = 1_000_000u64;
+
+    let active_attachment_ids = |core: &ClientCore| -> std::collections::BTreeSet<u64> {
+        let mut ids: std::collections::BTreeSet<u64> = core.retained.keys().copied().collect();
+        if let Some(active) = &core.attachment {
+            ids.insert(active.id);
+        }
+        ids
+    };
+
+    let has_desktop_attachment = |core: &ClientCore| -> bool {
+        core.is_desktop()
+            || core
+                .retained
+                .values()
+                .any(|a| matches!(a.target, anyremote_session::ViewTarget::Desktop { .. }))
+    };
+
+    let apply_open_window = |core: &mut ClientCore,
+                             next_req_id: &mut u64,
+                             pending_target: &mut Option<PendingTarget>,
+                             window_id: u64,
+                             now: Instant| {
+        if let Some(existing) = core
+            .retained
+            .values()
+            .find(|a| a.target.window_id() == Some(window_id))
+            .or_else(|| {
+                core.attachment
+                    .as_ref()
+                    .filter(|a| a.target.window_id() == Some(window_id))
+            })
+            .map(|a| a.id)
+        {
+            if core.attachment.as_ref().map(|a| a.id) != Some(existing)
+                && !core.view_transition()
+                && !core.switching.busy()
+            {
+                let _ = core.request_native_view(ViewAction::Select(existing), now);
+            }
+            on_event(MacEmbeddedEvent::FocusAttachment(existing));
+            *pending_target = None;
+            return;
+        }
+        if core.view_transition() || core.switching.busy() {
+            *pending_target = Some(PendingTarget::Window(window_id));
+            return;
+        }
+        if has_desktop_attachment(core) {
+            // Leaving Desktop mode requires single-view `select_target`, which
+            // automatically detaches the active desktop before attaching the window.
+            let id = *next_req_id;
+            *next_req_id += 1;
+            if let Err(err) = core.select_target(id, Some(SelectionTarget::Window(window_id)), now)
+            {
+                eprintln!(
+                    "[anyremote-client-macos] switch desktop -> window({window_id}) failed: {err:#}"
+                );
+            }
+        } else if let Err(err) = core.request_native_view(ViewAction::OpenWindow(window_id), now) {
+            eprintln!("[anyremote-client-macos] open window({window_id}) failed: {err:#}");
+        }
+        *pending_target = None;
+    };
+
+    let apply_open_display = |core: &mut ClientCore,
+                              next_req_id: &mut u64,
+                              pending_target: &mut Option<PendingTarget>,
+                              display_id: u64,
+                              now: Instant| {
+        if let Some(existing) = core
+            .attachment
+            .as_ref()
+            .filter(|a| {
+                matches!(
+                    a.target,
+                    anyremote_session::ViewTarget::Desktop { display_id: d } if d == display_id
+                )
+            })
+            .map(|a| a.id)
+        {
+            on_event(MacEmbeddedEvent::FocusAttachment(existing));
+            if core.connected() && !core.switching.busy() {
+                let _ = core.control(
+                    0,
+                    Command::RequestKeyframe {
+                        attachment: existing,
+                    },
+                    now,
+                );
+            }
+            *pending_target = None;
+            return;
+        }
+        if core.view_transition() || core.switching.busy() {
+            *pending_target = Some(PendingTarget::Display(display_id));
+            return;
+        }
+        if core.retained.len() > 1 {
+            // `select_target` requires <= 1 retained view; close extra APP views
+            // first and continue into Desktop mode as `Detached` replies arrive.
+            *pending_target = Some(PendingTarget::Display(display_id));
+            if let Some(&extra_att) = core.retained.keys().next()
+                && let Err(err) = core.request_native_view(ViewAction::Close(extra_att), now)
+            {
+                eprintln!(
+                    "[anyremote-client-macos] detach window({extra_att}) before desktop failed: {err:#}"
+                );
+                *pending_target = None;
+            }
+            return;
+        }
+        let id = *next_req_id;
+        *next_req_id += 1;
+        if let Err(err) = core.select_target(id, Some(SelectionTarget::Desktop(display_id)), now) {
+            eprintln!("[anyremote-client-macos] open display({display_id}) failed: {err:#}");
+        }
+        *pending_target = None;
+    };
+
+    let detach_by_id = |core: &mut ClientCore,
+                        next_req_id: &mut u64,
+                        attachment: u64,
+                        now: Instant| {
+        if core.view_transition() || core.switching.busy() {
+            return;
+        }
+        let is_single_active = core.retained.len() <= 1
+            && core.attachment.as_ref().is_some_and(|a| a.id == attachment);
+        if is_single_active {
+            let id = *next_req_id;
+            *next_req_id += 1;
+            if let Err(err) = core.select_target(id, None, now) {
+                eprintln!(
+                    "[anyremote-client-macos] detach active attachment({attachment}) failed: {err:#}"
+                );
+            }
+        } else if core.retained.contains_key(&attachment)
+            && let Err(err) = core.request_native_view(ViewAction::Close(attachment), now)
+        {
+            eprintln!(
+                "[anyremote-client-macos] detach retained attachment({attachment}) failed: {err:#}"
+            );
+        }
+    };
 
     let publish_with_media = |core: &ClientCore,
                               audio_supported: bool,
@@ -473,7 +647,21 @@ async fn run_client_loop(
     }
 
     while alive.load(Ordering::Acquire) {
+        let resize_deadline = deferred_window_resize.as_ref().map(|(_, at)| *at);
         tokio::select! {
+            () = async {
+                match resize_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some((ev, _)) = deferred_window_resize.take()
+                    && let Some(normalized) = translate_view_event(config.modifier_policy, ev)
+                {
+                    let _ = input_bridge.on_event(&mut core, normalized, Instant::now());
+                    drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                }
+            }
             Some((keycode, down)) = grab_key_rx.recv() => {
                 let ev = MacViewEvent::Key {
                     surface: crate::window::MacSurfaceId::new(0),
@@ -487,9 +675,25 @@ async fn run_client_loop(
                     drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
                 }
             }
-            Some(header) = frame_header_rx.recv() => {
-                if let Err(err) = input_bridge.on_frame(&mut core, header, Instant::now()) {
-                    eprintln!("[anyremote-client-macos] input_bridge on_frame error: {err:#}");
+            Some(signal) = decode_signal_rx.recv() => {
+                let now = Instant::now();
+                match signal {
+                    DecodeSignal::Frame(header) => {
+                        if let Err(err) = input_bridge.on_frame(&mut core, header, now) {
+                            eprintln!("[anyremote-client-macos] input_bridge on_frame error: {err:#}");
+                        }
+                    }
+                    DecodeSignal::RequestKeyframe {
+                        attachment,
+                        downgrade_hevc,
+                    } => {
+                        if downgrade_hevc {
+                            let _ = core.downgrade_video_to_h264(now);
+                        }
+                        if core.connected() && !core.switching.busy() {
+                            let _ = core.control(0, Command::RequestKeyframe { attachment }, now);
+                        }
+                    }
                 }
                 drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
             }
@@ -518,6 +722,7 @@ async fn run_client_loop(
                         let conn_ok_tx = connected_tx.clone();
                         let disc_tx = disconnect_tx.clone();
                         let v_tx = video_tx.clone();
+                        let sig_tx = decode_signal_tx.clone();
                         let a_tx = audio_tx.clone();
                         let on_ev_clip = on_event.clone();
                         let on_ev_drag = on_event.clone();
@@ -596,7 +801,18 @@ async fn run_client_loop(
                                 while let Ok(packet) = media_recv.recv_packet().await {
                                     match packet {
                                         MediaPacket::Video(frame) => {
-                                            let _ = v_tx.try_send(frame);
+                                            let attachment = frame.header.attachment;
+                                            if matches!(
+                                                v_tx.try_send(frame),
+                                                Err(mpsc::error::TrySendError::Full(_))
+                                            ) {
+                                                let _ = sig_tx.try_send(
+                                                    DecodeSignal::RequestKeyframe {
+                                                        attachment,
+                                                        downgrade_hevc: false,
+                                                    },
+                                                );
+                                            }
                                         }
                                         MediaPacket::Audio(audio_pkt) => {
                                             let _ = a_tx.try_send(audio_pkt);
@@ -631,6 +847,8 @@ async fn run_client_loop(
                         if let Some(task) = active_conn_task.take() {
                             task.abort();
                         }
+                        pending_target = None;
+                        deferred_window_resize = None;
                         active_ctrl_tx = None;
                         active_input_tx = None;
                         active_mic_tx = None;
@@ -639,19 +857,96 @@ async fn run_client_loop(
                         publish!(&core);
                     }
                     RuntimeIntent::OpenWindow(window_id) => {
-                        let _ = core.request_native_view(ViewAction::OpenWindow(window_id), Instant::now());
+                        apply_open_window(
+                            &mut core,
+                            &mut next_req_id,
+                            &mut pending_target,
+                            window_id,
+                            Instant::now(),
+                        );
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
                         publish!(&core);
                     }
                     RuntimeIntent::OpenDisplay(display_id) => {
-                        let id = next_req_id;
-                        next_req_id += 1;
-                        let _ = core.select_target(
-                            id,
-                            Some(SelectionTarget::Desktop(display_id)),
+                        apply_open_display(
+                            &mut core,
+                            &mut next_req_id,
+                            &mut pending_target,
+                            display_id,
                             Instant::now(),
                         );
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                        publish!(&core);
+                    }
+                    RuntimeIntent::CloseDisplay(display_id) => {
+                        pending_target = None;
+                        let target_att = core
+                            .attachment
+                            .as_ref()
+                            .filter(|a| {
+                                matches!(
+                                    a.target,
+                                    anyremote_session::ViewTarget::Desktop { display_id: d } if d == display_id
+                                )
+                            })
+                            .or_else(|| {
+                                core.retained.values().find(|a| {
+                                    matches!(
+                                        a.target,
+                                        anyremote_session::ViewTarget::Desktop { display_id: d } if d == display_id
+                                    )
+                                })
+                            })
+                            .map(|a| a.id);
+                        if let Some(att_id) = target_att {
+                            use anyremote_client_core::platform::LocalInputAdapter as _;
+                            let _ = local_input.set_system_key_grab(false);
+                            detach_by_id(&mut core, &mut next_req_id, att_id, Instant::now());
+                            drain_core_effects(
+                                &mut core,
+                                active_ctrl_tx.as_ref(),
+                                active_input_tx.as_ref(),
+                            );
+                            publish!(&core);
+                        }
+                    }
+                    RuntimeIntent::UnmapWindow(window_id) => {
+                        pending_target = None;
+                        let target_att = core
+                            .retained
+                            .values()
+                            .find(|a| a.target.window_id() == Some(window_id))
+                            .or_else(|| {
+                                core.attachment
+                                    .as_ref()
+                                    .filter(|a| a.target.window_id() == Some(window_id))
+                            })
+                            .map(|a| a.id);
+                        if let Some(att_id) = target_att {
+                            detach_by_id(&mut core, &mut next_req_id, att_id, Instant::now());
+                            drain_core_effects(
+                                &mut core,
+                                active_ctrl_tx.as_ref(),
+                                active_input_tx.as_ref(),
+                            );
+                            publish!(&core);
+                        }
+                    }
+                    RuntimeIntent::DetachAttachment(attachment) => {
+                        pending_target = None;
+                        if core.attachment.as_ref().is_some_and(|a| {
+                            a.id == attachment
+                                && matches!(a.target, anyremote_session::ViewTarget::Desktop { .. })
+                        }) {
+                            use anyremote_client_core::platform::LocalInputAdapter as _;
+                            let _ = local_input.set_system_key_grab(false);
+                        }
+                        detach_by_id(&mut core, &mut next_req_id, attachment, Instant::now());
+                        drain_core_effects(
+                            &mut core,
+                            active_ctrl_tx.as_ref(),
+                            active_input_tx.as_ref(),
+                        );
                         publish!(&core);
                     }
                     RuntimeIntent::Launch { launcher_id } => {
@@ -799,6 +1094,11 @@ async fn run_client_loop(
                         }
                     }
                     RuntimeIntent::ViewEvent(view_event) => {
+                        if matches!(view_event, MacViewEvent::Resize { .. }) && !core.is_desktop() {
+                            deferred_window_resize =
+                                Some((view_event, tokio::time::Instant::now() + WINDOW_RESIZE_DEBOUNCE));
+                            continue;
+                        }
                         if matches!(view_event, MacViewEvent::CloseRequested { .. })
                             && let Some(att) = core.attachment.as_ref()
                             && att.target.window_id().is_some()
@@ -1028,9 +1328,43 @@ async fn run_client_loop(
                     _ => {}
                 }
                 let ev_diag = event.diagnostic();
+                let before_attachments = active_attachment_ids(&core);
                 let now = Instant::now();
                 if let Err(err) = core.server(event, now) {
                     eprintln!("[anyremote-client-macos] ClientCore rejected {ev_diag}: {err:#}");
+                }
+                let after_attachments = active_attachment_ids(&core);
+                for retired in before_attachments.difference(&after_attachments) {
+                    on_event(MacEmbeddedEvent::AttachmentClosed(*retired));
+                }
+                if !has_desktop_attachment(&core) {
+                    use anyremote_client_core::platform::LocalInputAdapter as _;
+                    let _ = local_input.set_system_key_grab(false);
+                }
+                if let Some(target) = pending_target
+                    && !core.view_transition()
+                    && !core.switching.busy()
+                {
+                    match target {
+                        PendingTarget::Window(window_id) => {
+                            apply_open_window(
+                                &mut core,
+                                &mut next_req_id,
+                                &mut pending_target,
+                                window_id,
+                                now,
+                            );
+                        }
+                        PendingTarget::Display(display_id) => {
+                            apply_open_display(
+                                &mut core,
+                                &mut next_req_id,
+                                &mut pending_target,
+                                display_id,
+                                now,
+                            );
+                        }
+                    }
                 }
                 if let Err(err) = input_bridge.poll_pointer_effects(&mut core, now) {
                     eprintln!("[anyremote-client-macos] input_bridge poll error: {err:#}");
@@ -1045,6 +1379,8 @@ async fn run_client_loop(
                 if let Some(task) = active_conn_task.take() {
                     task.abort();
                 }
+                pending_target = None;
+                deferred_window_resize = None;
                 active_ctrl_tx = None;
                 active_input_tx = None;
                 active_mic_tx = None;

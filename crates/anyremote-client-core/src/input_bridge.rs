@@ -52,6 +52,7 @@ pub enum ViewInputEvent {
 pub struct ClientInputBridge {
     latest_header: Option<VideoHeader>,
     last_view_size: Option<[u32; 2]>,
+    last_viewport_sent: Option<(u64, [u32; 2], u32)>,
     focused: bool,
     next_id: u64,
 }
@@ -67,6 +68,7 @@ impl ClientInputBridge {
         Self {
             latest_header: None,
             last_view_size: None,
+            last_viewport_sent: None,
             focused: false,
             next_id: 2_000_000,
         }
@@ -76,6 +78,7 @@ impl ClientInputBridge {
     pub fn reset(&mut self) {
         self.latest_header = None;
         self.last_view_size = None;
+        self.last_viewport_sent = None;
         self.focused = false;
     }
 
@@ -175,9 +178,14 @@ impl ClientInputBridge {
                 let Some(header) = self.latest_header.clone() else {
                     return Ok(());
                 };
-                let point =
-                    map_point_to_header(point, view_size.or(self.last_view_size), header.size);
+                let crop = crate::viewport::Crop::for_frame(&header, true);
+                let effective_view = view_size.or(self.last_view_size);
                 if down {
+                    // Per client design, letterbox/pillarbox margins have no landing:
+                    // ignore presses outside the aspect-fitted remote video rect.
+                    let Some(point) = map_point_to_crop_strict(point, effective_view, crop) else {
+                        return Ok(());
+                    };
                     self.focused = true;
                     core.input.focus(true);
                     if core.input.synchronized() && !core.input.arming() && core.foreground() {
@@ -222,27 +230,32 @@ impl ClientInputBridge {
                             },
                         );
                     }
-                } else if core.input.arming() {
-                    let _ = core.input.queue_pointer(
-                        &header,
-                        Pointer::Button {
-                            point,
-                            button,
-                            down: false,
-                        },
-                    );
-                } else if core.input.owns_button(button)
-                    && let Some(planned) = core.input.pointer_command(
-                        header.mapping_id,
-                        Pointer::Button {
-                            point,
-                            button,
-                            down: false,
-                        },
-                    )
-                {
-                    let id = self.alloc_id();
-                    core.send_planned_pointer(vec![id], planned, now)?;
+                } else {
+                    // Always deliver button release (clamped to video bounds) so an active
+                    // drag that ends inside a letterbox bar never strands a held button.
+                    let point = map_point_to_crop(point, effective_view, crop);
+                    if core.input.arming() {
+                        let _ = core.input.queue_pointer(
+                            &header,
+                            Pointer::Button {
+                                point,
+                                button,
+                                down: false,
+                            },
+                        );
+                    } else if core.input.owns_button(button)
+                        && let Some(planned) = core.input.pointer_command(
+                            header.mapping_id,
+                            Pointer::Button {
+                                point,
+                                button,
+                                down: false,
+                            },
+                        )
+                    {
+                        let id = self.alloc_id();
+                        core.send_planned_pointer(vec![id], planned, now)?;
+                    }
                 }
             }
             ViewInputEvent::PointerMove { point, view_size } => {
@@ -255,16 +268,18 @@ impl ClientInputBridge {
                 let Some(header) = self.latest_header.clone() else {
                     return Ok(());
                 };
-                let point =
-                    map_point_to_header(point, view_size.or(self.last_view_size), header.size);
+                let crop = crate::viewport::Crop::for_frame(&header, true);
+                let effective_view = view_size.or(self.last_view_size);
                 if core.input.arming() {
                     if core.input.has_pressed_buttons() {
+                        let point = map_point_to_crop(point, effective_view, crop);
                         let _ = core.input.queue_pointer(&header, Pointer::Move(point));
                     }
                 } else if core.input.synchronized()
                     && core.foreground()
                     && core.input.has_pressed_buttons()
                 {
+                    let point = map_point_to_crop(point, effective_view, crop);
                     if let Some(planned) = core
                         .input
                         .pointer_command(header.mapping_id, Pointer::Move(point))
@@ -273,6 +288,9 @@ impl ClientInputBridge {
                         core.send_planned_pointer(vec![id], planned, now)?;
                     }
                 } else if core.hover_pointer {
+                    let Some(point) = map_point_to_crop_strict(point, effective_view, crop) else {
+                        return Ok(());
+                    };
                     let id = self.alloc_id();
                     let _ = core.send_input(
                         vec![id],
@@ -299,8 +317,12 @@ impl ClientInputBridge {
                 let Some(header) = self.latest_header.clone() else {
                     return Ok(());
                 };
-                let point =
-                    map_point_to_header(point, view_size.or(self.last_view_size), header.size);
+                let crop = crate::viewport::Crop::for_frame(&header, true);
+                let Some(point) =
+                    map_point_to_crop_strict(point, view_size.or(self.last_view_size), crop)
+                else {
+                    return Ok(());
+                };
                 let send_axis =
                     |core: &mut ClientCore, bridge_id: u64, delta: i16, horizontal: bool| {
                         if delta == 0 {
@@ -357,19 +379,29 @@ impl ClientInputBridge {
                 if size[0] > 0 && size[1] > 0 {
                     self.last_view_size = Some(size);
                 }
-                if !core.remote_allowed() || core.is_desktop() {
+                if !core.remote_allowed()
+                    || core.is_desktop()
+                    || core.switching.busy()
+                    || core.view_transition()
+                {
                     return Ok(());
                 }
                 if let Some(att) = &core.attachment {
                     let attachment = att.id;
+                    let clamped_size = [size[0].max(64), size[1].max(64)];
+                    let clamped_dpi = dpi.clamp(72, 384);
+                    if self.last_viewport_sent == Some((attachment, clamped_size, clamped_dpi)) {
+                        return Ok(());
+                    }
+                    self.last_viewport_sent = Some((attachment, clamped_size, clamped_dpi));
                     let id = self.alloc_id();
                     let _ = core.control(
                         id,
                         Command::SetWindowViewport {
                             workspace: None,
                             attachment,
-                            size: [size[0].max(64), size[1].max(64)],
-                            dpi: dpi.clamp(72, 384),
+                            size: clamped_size,
+                            dpi: clamped_dpi,
                         },
                         now,
                     );
@@ -426,26 +458,109 @@ impl ClientInputBridge {
 }
 
 /// Maps a view-local physical pixel coordinate into the remote video frame's
-/// pixel space (`header_size`), proportionally scaling when the local view
-/// differs from the remote frame extent.
+/// capture-origin space for `crop`, returning `None` if `point` lies outside
+/// the centered aspect-ratio-preserving rectangle rendered inside `view_size`.
+pub fn map_point_to_crop_strict(
+    point: [i32; 2],
+    view_size: Option<[u32; 2]>,
+    crop: crate::viewport::Crop,
+) -> Option<[i32; 2]> {
+    if crop.size.contains(&0) {
+        return None;
+    }
+    let [ox, oy, fw, fh] = match view_size {
+        Some([vw, vh]) if vw > 0 && vh > 0 => crate::viewport::fit_rect(crop.size, [vw, vh]),
+        _ => [0, 0, crop.size[0], crop.size[1]],
+    };
+    if fw == 0 || fh == 0 {
+        return None;
+    }
+    let rel_x = point[0].checked_sub(ox as i32)?;
+    let rel_y = point[1].checked_sub(oy as i32)?;
+    if rel_x < 0 || rel_y < 0 || rel_x >= fw as i32 || rel_y >= fh as i32 {
+        return None;
+    }
+    let max_x = i32::try_from(crop.size[0].saturating_sub(1)).unwrap_or(i32::MAX);
+    let max_y = i32::try_from(crop.size[1].saturating_sub(1)).unwrap_or(i32::MAX);
+    let mapped_x = ((rel_x as f64) * (crop.size[0] as f64) / (fw as f64)).floor() as i32;
+    let mapped_y = ((rel_y as f64) * (crop.size[1] as f64) / (fh as f64)).floor() as i32;
+    Some([
+        crop.origin[0] as i32 + mapped_x.clamp(0, max_x.max(0)),
+        crop.origin[1] as i32 + mapped_y.clamp(0, max_y.max(0)),
+    ])
+}
+
+/// Maps a view-local physical pixel coordinate into the remote video frame's
+/// capture-origin space for `crop`, clamping out-of-bounds drag/release
+/// coordinates to `crop`'s edges.
+pub fn map_point_to_crop(
+    point: [i32; 2],
+    view_size: Option<[u32; 2]>,
+    crop: crate::viewport::Crop,
+) -> [i32; 2] {
+    let [ox, oy, fw, fh] = match view_size {
+        Some([vw, vh]) if vw > 0 && vh > 0 => crate::viewport::fit_rect(crop.size, [vw, vh]),
+        _ => [0, 0, crop.size[0], crop.size[1]],
+    };
+    let scaled = if fw > 0 && fh > 0 && [fw, fh] != crop.size {
+        let rel_x = point[0].saturating_sub(ox as i32);
+        let rel_y = point[1].saturating_sub(oy as i32);
+        [
+            ((rel_x as f64) * (crop.size[0] as f64) / (fw as f64)).round() as i32,
+            ((rel_y as f64) * (crop.size[1] as f64) / (fh as f64)).round() as i32,
+        ]
+    } else if fw > 0 && fh > 0 {
+        [
+            point[0].saturating_sub(ox as i32),
+            point[1].saturating_sub(oy as i32),
+        ]
+    } else {
+        point
+    };
+    let max_x = i32::try_from(crop.size[0].saturating_sub(1)).unwrap_or(i32::MAX);
+    let max_y = i32::try_from(crop.size[1].saturating_sub(1)).unwrap_or(i32::MAX);
+    [
+        crop.origin[0] as i32 + scaled[0].clamp(0, max_x.max(0)),
+        crop.origin[1] as i32 + scaled[1].clamp(0, max_y.max(0)),
+    ]
+}
+
+/// Maps a view-local physical pixel coordinate into the remote video frame's
+/// pixel space (`header_size`), returning `None` if `point` lies outside the
+/// centered aspect-ratio-preserving video rectangle (e.g. inside a black
+/// letterbox or pillarbox margin).
+pub fn map_point_to_header_strict(
+    point: [i32; 2],
+    view_size: Option<[u32; 2]>,
+    header_size: [u32; 2],
+) -> Option<[i32; 2]> {
+    map_point_to_crop_strict(
+        point,
+        view_size,
+        crate::viewport::Crop {
+            origin: [0, 0],
+            size: header_size,
+        },
+    )
+}
+
+/// Maps a view-local physical pixel coordinate into the remote video frame's
+/// pixel space (`header_size`), inverting the centered aspect-ratio-preserving
+/// rectangle (`viewport::fit_rect`) rendered inside `view_size` and clamping
+/// out-of-bounds drag/release coordinates to the video edges.
 pub fn map_point_to_header(
     point: [i32; 2],
     view_size: Option<[u32; 2]>,
     header_size: [u32; 2],
 ) -> [i32; 2] {
-    let scaled = match view_size {
-        Some([vw, vh]) if vw > 0 && vh > 0 && [vw, vh] != header_size => [
-            ((point[0] as f64) * (header_size[0] as f64) / (vw as f64)).round() as i32,
-            ((point[1] as f64) * (header_size[1] as f64) / (vh as f64)).round() as i32,
-        ],
-        _ => point,
-    };
-    let max_x = i32::try_from(header_size[0].saturating_sub(1)).unwrap_or(i32::MAX);
-    let max_y = i32::try_from(header_size[1].saturating_sub(1)).unwrap_or(i32::MAX);
-    [
-        scaled[0].clamp(0, max_x.max(0)),
-        scaled[1].clamp(0, max_y.max(0)),
-    ]
+    map_point_to_crop(
+        point,
+        view_size,
+        crate::viewport::Crop {
+            origin: [0, 0],
+            size: header_size,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -653,17 +768,126 @@ mod tests {
 
     #[test]
     fn maps_scaled_view_coordinates_to_remote_frame_space() {
+        // 1920x1080 (16:9) inside 800x600 (4:3) letterboxes to 800x450 at y=[75..525].
         assert_eq!(
             map_point_to_header([400, 300], Some([800, 600]), [1920, 1080]),
             [960, 540]
         );
         assert_eq!(
-            map_point_to_header([800, 600], Some([800, 600]), [1920, 1080]),
-            [1919, 1079]
+            map_point_to_header([0, 75], Some([800, 600]), [1920, 1080]),
+            [0, 0]
         );
         assert_eq!(
+            map_point_to_header([800, 525], Some([800, 600]), [1920, 1080]),
+            [1919, 1079]
+        );
+        // Coordinates inside top/left letterbox bars clamp cleanly to the video edge.
+        assert_eq!(
             map_point_to_header([-10, 50], Some([800, 600]), [1920, 1080]),
-            [0, 90]
+            [0, 0]
+        );
+        // 1920x1080 (16:9) inside 1600x450 (wider) pillarboxes to 800x450 at x=[400..1200].
+        assert_eq!(
+            map_point_to_header([400, 0], Some([1600, 450]), [1920, 1080]),
+            [0, 0]
+        );
+        assert_eq!(
+            map_point_to_header([800, 225], Some([1600, 450]), [1920, 1080]),
+            [960, 540]
+        );
+        assert_eq!(
+            map_point_to_header([1200, 450], Some([1600, 450]), [1920, 1080]),
+            [1919, 1079]
+        );
+        // Strict mapping rejects letterbox/pillarbox margins (no click/hover landing).
+        assert_eq!(
+            map_point_to_header_strict([400, 50], Some([800, 600]), [1920, 1080]),
+            None
+        );
+        assert_eq!(
+            map_point_to_header_strict([400, 550], Some([800, 600]), [1920, 1080]),
+            None
+        );
+        assert_eq!(
+            map_point_to_header_strict([100, 225], Some([1600, 450]), [1920, 1080]),
+            None
+        );
+        assert_eq!(
+            map_point_to_header_strict([400, 300], Some([800, 600]), [1920, 1080]),
+            Some([960, 540])
+        );
+    }
+
+    #[test]
+    fn letterbox_clicks_and_hovers_are_ignored_in_desktop_mode() {
+        let (mut core, att_id, now) = connected_core_with_attachment(true);
+        let mut bridge = ClientInputBridge::new();
+        bridge
+            .on_frame(&mut core, make_header(att_id, true, 20, [1920, 1080]), now)
+            .unwrap();
+        let _ = core.take_effects();
+
+        // Click and hover in the top black bar (y=20 < 75 for 16:9 inside 800x600).
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::PointerMove {
+                    point: [400, 20],
+                    view_size: Some([800, 600]),
+                },
+                now,
+            )
+            .unwrap();
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::PointerButton {
+                    button: Button::Left,
+                    down: true,
+                    point: [400, 20],
+                    view_size: Some([800, 600]),
+                },
+                now,
+            )
+            .unwrap();
+        bridge
+            .on_event(
+                &mut core,
+                ViewInputEvent::Scroll {
+                    point: [400, 20],
+                    view_size: Some([800, 600]),
+                    delta_x: 0,
+                    delta_y: 120,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(
+            core.take_effects().is_empty(),
+            "letterbox bars must not trigger click, hover, or scroll"
+        );
+    }
+
+    #[test]
+    fn window_client_crop_stabilizes_fit_and_offsets_pointer_across_dwm_frame_jitter() {
+        let mut frame_a = make_header(10, false, 1, [1758, 979]);
+        let mut frame_b = make_header(10, false, 2, [1758, 980]);
+        for frame in [&mut frame_a, &mut frame_b] {
+            if let ViewMapping::Window { geometry, .. } = &mut frame.mapping {
+                geometry.capture_origin = [131, 110];
+                geometry.window = [123, 110, 1897, 1097];
+                geometry.client = [131, 142, 1889, 1089];
+            }
+        }
+        let crop_a = crate::viewport::Crop::for_frame(&frame_a, true);
+        let crop_b = crate::viewport::Crop::for_frame(&frame_b, true);
+        assert_eq!(crop_a, crop_b);
+        assert_eq!(crop_a.origin, [0, 32]);
+        assert_eq!(crop_a.size, [1758, 947]);
+        // Top-left pixel of the displayed client area maps to capture-space [0, 32].
+        assert_eq!(
+            map_point_to_crop_strict([0, 0], Some([1758, 947]), crop_a),
+            Some([0, 32])
         );
     }
 

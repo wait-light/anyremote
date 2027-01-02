@@ -143,6 +143,15 @@ impl MacWindowHost {
             .map(crate::appkit::AppKitWindow::metal_layer)
     }
 
+    /// Synchronizes `id`'s hosted `CAMetalLayer` drawable size and Retina scale
+    /// with its current AppKit window bounds (no-op when unchanged).
+    #[cfg(target_os = "macos")]
+    pub fn sync_surface_layer_size(&self, id: MacSurfaceId) {
+        if let Some(native) = self.surfaces.get(&id).and_then(|r| r.native.as_ref()) {
+            native.sync_layer_drawable_size();
+        }
+    }
+
     /// Enters or exits a dedicated native macOS Fullscreen Space for `id`.
     #[cfg(target_os = "macos")]
     pub fn set_surface_full_screen(

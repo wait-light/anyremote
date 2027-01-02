@@ -20,6 +20,7 @@ use std::{
     marker::PhantomData,
     mem::transmute,
     ptr::{self, NonNull},
+    sync::OnceLock,
 };
 
 type Id = *mut c_void;
@@ -71,11 +72,194 @@ unsafe extern "C" {}
 #[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Class;
+    fn objc_allocateClassPair(superclass: Class, name: *const c_char, extra_bytes: usize) -> Class;
+    fn objc_registerClassPair(cls: Class);
+    fn class_addIvar(
+        cls: Class,
+        name: *const c_char,
+        size: usize,
+        alignment: u8,
+        types: *const c_char,
+    ) -> u8;
+    fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const c_char) -> u8;
+    fn class_getInstanceVariable(cls: Class, name: *const c_char) -> *const c_void;
+    fn object_getClass(obj: Id) -> Class;
+    fn ivar_getOffset(ivar: *const c_void) -> isize;
     fn sel_registerName(name: *const c_char) -> Sel;
     fn objc_msgSend();
     fn objc_release(obj: Id);
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+struct WindowDelegateState {
+    surface: MacSurfaceId,
+    queue: MacEventQueue,
+}
+
+const IVAR_WIN_DELEGATE_STATE: &CStr = c"_anyremoteWinState";
+
+unsafe fn delegate_state_slot(obj: Id) -> *mut *mut WindowDelegateState {
+    // SAFETY: `obj` is an instance of `AnyRemoteWindowDelegate` declaring `_anyremoteWinState`.
+    unsafe {
+        let cls = object_getClass(obj);
+        let ivar = class_getInstanceVariable(cls, IVAR_WIN_DELEGATE_STATE.as_ptr());
+        let offset = ivar_getOffset(ivar);
+        (obj as *mut u8).offset(offset) as *mut *mut WindowDelegateState
+    }
+}
+
+unsafe extern "C" fn imp_window_should_close(this: Id, _cmd: Sel, _sender: Id) -> u8 {
+    // SAFETY: `this` is a live `AnyRemoteWindowDelegate` while installed on `AppKitWindow`.
+    unsafe {
+        let ptr = *delegate_state_slot(this);
+        if let Some(state) = ptr.as_mut() {
+            state
+                .queue
+                .push(crate::appkit_view::MacViewEvent::CloseRequested {
+                    surface: state.surface,
+                });
+        }
+    }
+    // Return NO so AppKit never hides a zombie `NSWindow` behind Rust's back;
+    // Rust detaches the remote attachment and drops `AppKitWindow` cleanly.
+    0
+}
+
+unsafe fn emit_resize_from_notification(this: Id, notification: Id) {
+    // SAFETY: `this` is `AnyRemoteWindowDelegate` and `notification` is `NSNotification`
+    // whose `-object` is the resized `NSWindow`.
+    unsafe {
+        let ptr = *delegate_state_slot(this);
+        let Some(state) = ptr.as_mut() else {
+            return;
+        };
+        if notification.is_null() {
+            return;
+        }
+        let window = msg_0(notification, sel(c"object"));
+        if window.is_null() {
+            return;
+        }
+        let view = msg_0(window, sel(c"contentView"));
+        if view.is_null() {
+            return;
+        }
+        let scale = msg_f64_0(window, sel(c"backingScaleFactor"));
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let bounds = msg_rect_0(view, sel(c"bounds"));
+        let w = (bounds.size.width * scale).round().max(1.0) as u32;
+        let h = (bounds.size.height * scale).round().max(1.0) as u32;
+        state.queue.push(crate::appkit_view::MacViewEvent::Resize {
+            surface: state.surface,
+            size_px: [w, h],
+            scale: DisplayScale::new(scale as f32),
+        });
+    }
+}
+
+unsafe extern "C" fn imp_window_did_resize(this: Id, _cmd: Sel, notification: Id) {
+    // SAFETY: Forwarded from AppKit `NSWindowDelegate::windowDidResize:`.
+    unsafe { emit_resize_from_notification(this, notification) };
+}
+
+unsafe extern "C" fn imp_window_did_end_live_resize(this: Id, _cmd: Sel, notification: Id) {
+    // SAFETY: Forwarded from AppKit `NSWindowDelegate::windowDidEndLiveResize:`.
+    unsafe { emit_resize_from_notification(this, notification) };
+}
+
+unsafe extern "C" fn imp_window_did_change_backing_properties(
+    this: Id,
+    _cmd: Sel,
+    notification: Id,
+) {
+    // SAFETY: Forwarded from AppKit `NSWindowDelegate::windowDidChangeBackingProperties:`.
+    unsafe { emit_resize_from_notification(this, notification) };
+}
+
+fn anyremote_window_delegate_class() -> Class {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    let raw = *CLASS.get_or_init(|| {
+        // SAFETY: Registers a single `NSObject` subclass implementing `NSWindowDelegate`.
+        unsafe {
+            let super_cls = objc_getClass(c"NSObject".as_ptr());
+            let cls = objc_allocateClassPair(super_cls, c"AnyRemoteWindowDelegate".as_ptr(), 0);
+            if cls.is_null() {
+                return objc_getClass(c"AnyRemoteWindowDelegate".as_ptr()) as usize;
+            }
+            let ptr_size = std::mem::size_of::<*mut WindowDelegateState>();
+            let ptr_align = std::mem::align_of::<*mut WindowDelegateState>().trailing_zeros() as u8;
+            class_addIvar(
+                cls,
+                IVAR_WIN_DELEGATE_STATE.as_ptr(),
+                ptr_size,
+                ptr_align,
+                c"^v".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"windowShouldClose:"),
+                imp_window_should_close as *const c_void,
+                c"B@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"windowDidResize:"),
+                imp_window_did_resize as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"windowDidEndLiveResize:"),
+                imp_window_did_end_live_resize as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"windowDidChangeBackingProperties:"),
+                imp_window_did_change_backing_properties as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            objc_registerClassPair(cls);
+            cls as usize
+        }
+    });
+    raw as Class
+}
+
+unsafe fn create_window_delegate(
+    surface: MacSurfaceId,
+    queue: MacEventQueue,
+) -> Option<NonNull<c_void>> {
+    let cls = anyremote_window_delegate_class();
+    // SAFETY: Standard `alloc`/`init` on our registered `AnyRemoteWindowDelegate` class.
+    unsafe {
+        let alloc = msg_0(cls as Id, sel(c"alloc"));
+        let delegate = msg_0(alloc, sel(c"init"));
+        let ptr = NonNull::new(delegate)?;
+        let boxed = Box::new(WindowDelegateState { surface, queue });
+        *delegate_state_slot(ptr.as_ptr()) = Box::into_raw(boxed);
+        Some(ptr)
+    }
+}
+
+unsafe fn detach_window_delegate_state(delegate: Id) {
+    if delegate.is_null() {
+        return;
+    }
+    // SAFETY: Atomically clears the ivar and frees the boxed `WindowDelegateState` once.
+    unsafe {
+        let slot = delegate_state_slot(delegate);
+        let ptr = *slot;
+        *slot = ptr::null_mut();
+        if !ptr.is_null() {
+            drop(Box::from_raw(ptr));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -218,6 +402,72 @@ pub fn ensure_ns_application() {
     }
 }
 
+/// Queries the primary macOS display's visible work area (`visibleFrame`) in AppKit logical points.
+fn primary_visible_frame_pt() -> NSRect {
+    let _pool = AutoreleasePool::push();
+    // SAFETY: `[NSScreen screens]` / `[NSScreen mainScreen]` read-only AppKit query.
+    unsafe {
+        let screens = msg_0(cls(c"NSScreen") as Id, sel(c"screens"));
+        let primary = if !screens.is_null() {
+            let count_fn: unsafe extern "C" fn(Id, Sel) -> NSUInteger =
+                transmute(objc_msgSend as *const ());
+            if count_fn(screens, sel(c"count")) > 0 {
+                let first: unsafe extern "C" fn(Id, Sel, NSUInteger) -> Id =
+                    transmute(objc_msgSend as *const ());
+                first(screens, sel(c"objectAtIndex:"), 0)
+            } else {
+                ptr::null_mut()
+            }
+        } else {
+            ptr::null_mut()
+        };
+        let screen = if primary.is_null() {
+            msg_0(cls(c"NSScreen") as Id, sel(c"mainScreen"))
+        } else {
+            primary
+        };
+        if screen.is_null() {
+            NSRect {
+                origin: NSPoint { x: 0.0, y: 0.0 },
+                size: NSSize {
+                    width: 1440.0,
+                    height: 900.0,
+                },
+            }
+        } else {
+            let visible = msg_rect_0(screen, sel(c"visibleFrame"));
+            if visible.size.width > 64.0 && visible.size.height > 64.0 {
+                visible
+            } else {
+                NSRect {
+                    origin: NSPoint { x: 0.0, y: 0.0 },
+                    size: NSSize {
+                        width: 1440.0,
+                        height: 900.0,
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Proportionally clamps an initial content size so a large remote monitor or
+/// window (e.g. 4K Windows desktop on a 14-inch MacBook) fits inside `visible`
+/// without macOS unilaterally shrinking only one axis and distorting its ratio.
+fn clamp_content_size_proportionally(
+    width: f64,
+    height: f64,
+    max_w: f64,
+    max_h: f64,
+) -> (f64, f64) {
+    let w = width.max(64.0);
+    let h = height.max(64.0);
+    let limit_w = max_w.max(64.0);
+    let limit_h = max_h.max(64.0);
+    let scale = (limit_w / w).min(limit_h / h).min(1.0);
+    ((w * scale).round().max(64.0), (h * scale).round().max(64.0))
+}
+
 /// Queries the primary macOS display height in AppKit logical points.
 pub fn primary_display_height_pt() -> f64 {
     let _pool = AutoreleasePool::push();
@@ -298,6 +548,7 @@ fn window_level_for(spec: &SurfaceSpec) -> NSInteger {
 /// windows are strictly main-thread affine.
 pub struct AppKitWindow {
     window: NonNull<c_void>,
+    delegate: NonNull<c_void>,
     metal_view: NonNull<c_void>,
     layer: MetalLayerSurface,
     alpha_composed: bool,
@@ -329,14 +580,38 @@ impl AppKitWindow {
                 height: 600.0,
             }
         };
+        let visible = primary_visible_frame_pt();
+        // Reserve ~36 pt for the standard macOS titlebar on titled windows so
+        // AppKit does not silently clip height and skew the initial aspect ratio.
+        let chrome_h = if matches!(
+            spec.kind,
+            SurfaceKind::Independent | SurfaceKind::OwnedPopup
+        ) {
+            36.0
+        } else {
+            0.0
+        };
+        let (fit_w, fit_h) = clamp_content_size_proportionally(
+            rect_pt.width,
+            rect_pt.height,
+            visible.size.width,
+            (visible.size.height - chrome_h).max(64.0),
+        );
         let ns_rect = NSRect {
             origin: NSPoint {
-                x: rect_pt.x,
-                y: rect_pt.y,
+                x: rect_pt.x.clamp(
+                    visible.origin.x,
+                    (visible.origin.x + visible.size.width - fit_w).max(visible.origin.x),
+                ),
+                y: rect_pt.y.clamp(
+                    visible.origin.y,
+                    (visible.origin.y + visible.size.height - fit_h - chrome_h)
+                        .max(visible.origin.y),
+                ),
             },
             size: NSSize {
-                width: rect_pt.width.max(64.0),
-                height: rect_pt.height.max(64.0),
+                width: fit_w,
+                height: fit_h,
             },
         };
         let style_mask = style_mask_for(spec);
@@ -392,22 +667,32 @@ impl AppKitWindow {
         let layer = MetalLayerSurface::new(renderer, draw_w, draw_h, !spec.alpha_composed)?;
         layer.set_contents_scale(scale);
 
-        // SAFETY: Create our `AnyRemoteMetalView` subclass, attach `CAMetalLayer`, and set as `contentView`.
-        let metal_view = unsafe {
+        // SAFETY: Create our `AnyRemoteMetalView` subclass as a layer-hosting view
+        // (`setLayer:` MUST be called before `setWantsLayer:YES` per AppKit docs),
+        // bind an `AnyRemoteWindowDelegate` to intercept red-close clicks cleanly,
+        // and install the view as the window's `contentView`.
+        let (delegate, metal_view) = unsafe {
+            let delegate = create_window_delegate(surface, queue.clone())
+                .ok_or_else(|| appkit_err("AnyRemoteWindowDelegate allocation failed"))?;
             let raw_view =
                 create_metal_view(ns_rect.size.width, ns_rect.size.height, surface, queue);
-            let view = NonNull::new(raw_view)
-                .ok_or_else(|| appkit_err("AnyRemoteMetalView allocation failed"))?;
-            msg_void_1_bool(view.as_ptr(), sel(c"setWantsLayer:"), true);
+            let Some(view) = NonNull::new(raw_view) else {
+                detach_window_delegate_state(delegate.as_ptr());
+                objc_release(delegate.as_ptr());
+                return Err(appkit_err("AnyRemoteMetalView allocation failed"));
+            };
+            msg_void_1_id(window.as_ptr(), sel(c"setDelegate:"), delegate.as_ptr());
             msg_void_1_id(view.as_ptr(), sel(c"setLayer:"), layer.raw_layer_ptr());
+            msg_void_1_bool(view.as_ptr(), sel(c"setWantsLayer:"), true);
             msg_void_1_id(window.as_ptr(), sel(c"setContentView:"), view.as_ptr());
             msg_void_1_bool(window.as_ptr(), sel(c"setAcceptsMouseMovedEvents:"), true);
             msg_void_1_id(window.as_ptr(), sel(c"makeFirstResponder:"), view.as_ptr());
-            view
+            (delegate, view)
         };
 
         let this = Self {
             window,
+            delegate,
             metal_view,
             layer,
             alpha_composed: spec.alpha_composed,
@@ -420,6 +705,20 @@ impl AppKitWindow {
 
     pub fn metal_layer(&self) -> MetalLayerSurface {
         self.layer.clone()
+    }
+
+    /// Synchronizes the hosted `CAMetalLayer` backing scale and drawable pixel
+    /// dimensions with the window's current `contentView` bounds (e.g. after a
+    /// user resize, display switch, or fullscreen Space transition).
+    pub fn sync_layer_drawable_size(&self) {
+        let scale = f64::from(self.backing_scale().factor());
+        if let Some([w, h]) = self.client_size_px()
+            && w > 0
+            && h > 0
+        {
+            self.layer.set_contents_scale(scale);
+            self.layer.set_drawable_size(w, h);
+        }
     }
 
     pub fn set_title(&self, title: &str) -> Result<(), PlatformError> {
@@ -585,13 +884,69 @@ impl AppKitWindow {
 impl Drop for AppKitWindow {
     fn drop(&mut self) {
         let _pool = AutoreleasePool::push();
-        // SAFETY: Detach Rust `ViewState` before releasing the view and closing the window.
+        // SAFETY: Detach delegate and Rust `ViewState` before closing and releasing the window.
         unsafe {
+            msg_void_1_id(self.window.as_ptr(), sel(c"setDelegate:"), ptr::null_mut());
+            detach_window_delegate_state(self.delegate.as_ptr());
             detach_view_state(self.metal_view.as_ptr());
             msg_void_1_id(self.window.as_ptr(), sel(c"orderOut:"), ptr::null_mut());
             msg_void_0(self.window.as_ptr(), sel(c"close"));
+            objc_release(self.delegate.as_ptr());
             objc_release(self.metal_view.as_ptr());
             objc_release(self.window.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_delegate_intercepts_close_without_hiding_window() {
+        let cls1 = anyremote_window_delegate_class();
+        let cls2 = anyremote_window_delegate_class();
+        assert!(!cls1.is_null());
+        assert_eq!(cls1, cls2);
+
+        let queue = MacEventQueue::default();
+        let surface = MacSurfaceId::new(42);
+        // SAFETY: Allocate our delegate on the test thread, invoke `windowShouldClose:`,
+        // verify it returns `0` (`NO`) and emits `CloseRequested`, then clean up.
+        unsafe {
+            let delegate =
+                create_window_delegate(surface, queue.clone()).expect("delegate created");
+            let should_close: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
+                transmute(objc_msgSend as *const ());
+            let res = should_close(
+                delegate.as_ptr(),
+                sel(c"windowShouldClose:"),
+                ptr::null_mut(),
+            );
+            assert_eq!(res, 0);
+            detach_window_delegate_state(delegate.as_ptr());
+            objc_release(delegate.as_ptr());
+        }
+
+        let mut events = Vec::new();
+        queue.drain(&mut events);
+        assert_eq!(
+            events,
+            vec![crate::appkit_view::MacViewEvent::CloseRequested { surface }]
+        );
+    }
+
+    #[test]
+    fn initial_window_size_clamps_proportionally_to_screen_work_area() {
+        // 4K 16:9 (1920x1080 pt) into 1440x864 pt work area -> 1536x864 clamped by width -> 1440x810.
+        assert_eq!(
+            clamp_content_size_proportionally(1920.0, 1080.0, 1440.0, 864.0),
+            (1440.0, 810.0)
+        );
+        // Smaller window fits untouched.
+        assert_eq!(
+            clamp_content_size_proportionally(800.0, 600.0, 1440.0, 864.0),
+            (800.0, 600.0)
+        );
     }
 }

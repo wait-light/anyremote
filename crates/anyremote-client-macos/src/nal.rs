@@ -53,6 +53,13 @@ pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
+fn trim_trailing_zeros(mut nal: &[u8]) -> &[u8] {
+    while let Some(&0) = nal.last() {
+        nal = &nal[..nal.len() - 1];
+    }
+    nal
+}
+
 /// Parses an Annex-B H.264 access unit, extracting SPS/PPS and repacking VCL
 /// NAL units (types 1..=5) into 4-byte big-endian length-prefixed AVCC format.
 pub fn parse_h264_annex_b(data: &[u8]) -> ParsedH264Unit<'_> {
@@ -63,8 +70,8 @@ pub fn parse_h264_annex_b(data: &[u8]) -> ParsedH264Unit<'_> {
         };
         let nal_type = first & 0x1F;
         match nal_type {
-            7 => parsed.sps = Some(nal),
-            8 => parsed.pps = Some(nal),
+            7 => parsed.sps = Some(trim_trailing_zeros(nal)),
+            8 => parsed.pps = Some(trim_trailing_zeros(nal)),
             1..=5 => {
                 if nal_type == 5 {
                     parsed.has_idr = true;
@@ -101,9 +108,9 @@ pub fn parse_hevc_annex_b(data: &[u8]) -> ParsedHevcUnit<'_> {
         };
         let nal_type = (first >> 1) & 0x3F;
         match nal_type {
-            32 => parsed.vps = Some(nal),
-            33 => parsed.sps = Some(nal),
-            34 => parsed.pps = Some(nal),
+            32 => parsed.vps = Some(trim_trailing_zeros(nal)),
+            33 => parsed.sps = Some(trim_trailing_zeros(nal)),
+            34 => parsed.pps = Some(trim_trailing_zeros(nal)),
             0..=31 => {
                 if matches!(nal_type, 19..=21) {
                     parsed.has_idr = true;
@@ -167,6 +174,39 @@ mod tests {
         assert_eq!(
             parsed.hvcc_payload,
             vec![0, 0, 0, 4, 0x26, 0x01, 0xAF, 0x02]
+        );
+    }
+
+    #[test]
+    fn trims_trailing_zero_padding_from_parameter_sets_and_parses_p_frames_without_headers() {
+        let h264_idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0x00, 0x00, // SPS + zero padding
+            0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0x00, // PPS + zero padding
+            0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        let parsed_idr = parse_h264_annex_b(&h264_idr);
+        assert_eq!(parsed_idr.sps, Some(&[0x67, 0x42, 0x00, 0x1E][..]));
+        assert_eq!(parsed_idr.pps, Some(&[0x68, 0xCE, 0x3C, 0x80][..]));
+
+        let h264_p = [0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x11];
+        let parsed_p = parse_h264_annex_b(&h264_p);
+        assert!(parsed_p.sps.is_none());
+        assert!(parsed_p.pps.is_none());
+        assert!(!parsed_p.has_idr);
+        assert_eq!(
+            parsed_p.avcc_payload,
+            vec![0, 0, 0, 4, 0x41, 0x9A, 0x22, 0x11]
+        );
+
+        let hevc_p = [0, 0, 0, 1, 0x02, 0x01, 0xD0, 0x55];
+        let parsed_hevc_p = parse_hevc_annex_b(&hevc_p);
+        assert!(parsed_hevc_p.vps.is_none());
+        assert!(parsed_hevc_p.sps.is_none());
+        assert!(parsed_hevc_p.pps.is_none());
+        assert!(!parsed_hevc_p.has_idr);
+        assert_eq!(
+            parsed_hevc_p.hvcc_payload,
+            vec![0, 0, 0, 4, 0x02, 0x01, 0xD0, 0x55]
         );
     }
 }

@@ -137,25 +137,16 @@ impl VideoDecoder<MacGraphicsContext> for MacVideoDecoder {
                 return Ok(None);
             }
             self.active_generation = Some(header.generation);
+            #[cfg(target_os = "macos")]
+            {
+                self.vt_h264.reset();
+                self.vt_hevc.reset();
+            }
         }
         #[cfg(target_os = "macos")]
         let pixel_buffer = match self.codec {
-            VideoCodec::H264 => {
-                let parsed = crate::nal::parse_h264_annex_b(bitstream);
-                if parsed.sps.is_some() && parsed.pps.is_some() {
-                    self.vt_h264.decode_annex_b(bitstream)?
-                } else {
-                    None
-                }
-            }
-            VideoCodec::Hevc => {
-                let parsed = crate::nal::parse_hevc_annex_b(bitstream);
-                if parsed.vps.is_some() && parsed.sps.is_some() && parsed.pps.is_some() {
-                    self.vt_hevc.decode_annex_b(bitstream)?
-                } else {
-                    None
-                }
-            }
+            VideoCodec::H264 => self.vt_h264.decode_annex_b(bitstream)?,
+            VideoCodec::Hevc => self.vt_hevc.decode_annex_b(bitstream)?,
         };
         let alpha_plane = alpha
             .filter(|plane| !plane.is_empty())
@@ -251,7 +242,7 @@ impl VideoPresenter<MacGraphicsContext> for MacVideoPresenter {
 
     fn present_batch(
         &mut self,
-        _header: &VideoHeader,
+        header: &VideoHeader,
         frame: &MacFrame,
         targets: &[PresentTarget<MacSurfaceId>],
     ) -> Result<PresentOutcome, PlatformError> {
@@ -295,7 +286,7 @@ impl VideoPresenter<MacGraphicsContext> for MacVideoPresenter {
                     } else {
                         None
                     };
-                    match layer.present_nv12(pb, alpha, target.crop)? {
+                    match layer.present_nv12(pb, alpha, Some(header.size), target.crop)? {
                         PresentOutcome::Presented { draw_us, flip_us } => {
                             total_draw_us += draw_us;
                             total_flip_us += flip_us;

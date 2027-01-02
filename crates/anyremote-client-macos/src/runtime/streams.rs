@@ -168,8 +168,13 @@ pub(super) fn spawn_client_server_stream_task(
                         while let Ok(Some(frame)) =
                             video_rx.recv_frame(Duration::from_secs(10)).await
                         {
-                            let _ = video_rx.ack_frame(frame.header.mapping_id).await;
-                            let _ = v_tx_stream.try_send(frame);
+                            let mapping_id = frame.header.mapping_id;
+                            if v_tx_stream.send(frame).await.is_err() {
+                                break;
+                            }
+                            if video_rx.ack_frame(mapping_id).await.is_err() {
+                                break;
+                            }
                         }
                     });
                 }

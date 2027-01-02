@@ -92,9 +92,11 @@ host 当前以一个 attachment 合成 root 与关联弹层，再交给现有视
 
 ```powershell
 cargo fmt --all --check
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all --check
 cargo test --workspace --all-targets
 cargo test --workspace --doc
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --workspace --no-deps
 ./scripts/Test-PublicCratePackages.ps1

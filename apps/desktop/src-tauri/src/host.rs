@@ -937,10 +937,11 @@ pub async fn select_remote_display(
     }
     #[cfg(target_os = "macos")]
     if snapshot.mode == "remote" {
+        let remotes = view.app_handle().state::<crate::macos_remote::MacRemotes>();
         if open {
-            view.app_handle()
-                .state::<crate::macos_remote::MacRemotes>()
-                .open_display_by_ui_id(&display_id)?;
+            remotes.open_display_by_ui_id(&display_id)?;
+        } else {
+            remotes.close_display_by_ui_id(&display_id)?;
         }
         return Ok(None);
     }

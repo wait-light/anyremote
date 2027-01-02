@@ -106,7 +106,9 @@ fn macos_embedded_client_connects_to_mac_host_server_and_decodes_real_hevc_over_
                     st.error = Some(reason);
                     cvar.notify_all();
                 }
-                MacEmbeddedEvent::ClipboardOffer(_)
+                MacEmbeddedEvent::AttachmentClosed(_)
+                | MacEmbeddedEvent::FocusAttachment(_)
+                | MacEmbeddedEvent::ClipboardOffer(_)
                 | MacEmbeddedEvent::CursorChanged(_)
                 | MacEmbeddedEvent::DragFeedback { .. } => {}
             }

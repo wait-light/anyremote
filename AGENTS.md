@@ -28,4 +28,5 @@
 - 传输先使用 QUIC，正式实现再建立必要的简单抽象；不要默认沿用 Demo 的每 APP 一连接或所有通道可靠有序的布局。
 - 保留本机能力的使用空间，包括系统音频处理、Windows WebAuthn 和用户选择的 Passkey 提供器。
 - 用户允许按进度提交代码。联调、验收和更新所用的测试环境是临时的。可按需关闭测试应用（包括 Terminal 及其标签）、清理测试会话、恢复或重启测试服务、客户端和虚拟机，直接继续工作。需要用户亲自点击 UAC、完成认证或反馈观察结果时再协调。
+- `apps/desktop/src-tauri` 是独立的 Cargo workspace（不在根 `Cargo.toml` 的 `members` 中）；涉及 Rust 改动时需**同时**对根目录与 `apps/desktop/src-tauri` 执行 `cargo fmt --check`、`clippy --all-targets -- -D warnings` 及测试（`--manifest-path apps/desktop/src-tauri/Cargo.toml`），改动跨 crate 公共类型/事件后也需覆盖关联 crate 的 `--all-targets`（含集成测试，如 `anyremote-host-macos`）。
 - 高复杂度不等于高不确定性。可行性已有证据的工作进入正式开发；出现可能否定技术路线的新问题时再做专项预研。

@@ -33,7 +33,10 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
@@ -102,13 +105,27 @@ struct ManagedSession {
     last_error: Option<String>,
 }
 
+struct SurfaceRoute {
+    client: Arc<MacEmbeddedClient>,
+    root_attachment: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SurfaceFrameGeom {
+    drawable_size: Option<[u32; 2]>,
+    crop: [i32; 4],
+    has_alpha: bool,
+}
+
 struct MainThreadViewer {
     host: MacWindowHost,
     presenter: MacVideoPresenter,
     surfaces: HashMap<(String, u64), MacSurfaceId>,
     surface_groups: HashMap<(String, u64), String>,
     popup_surfaces: HashMap<(String, u64, u64), MacSurfaceId>,
-    surface_clients: Arc<Mutex<HashMap<MacSurfaceId, Arc<MacEmbeddedClient>>>>,
+    surface_clients: Arc<Mutex<HashMap<MacSurfaceId, SurfaceRoute>>>,
+    last_frames: HashMap<MacSurfaceId, MacDecodedFrame>,
+    last_geoms: HashMap<MacSurfaceId, SurfaceFrameGeom>,
     layout_store: Option<Arc<WindowLayoutStore>>,
 }
 
@@ -151,7 +168,52 @@ fn apply_cursor_on_main_thread(profile_id: &str, shape: &anyremote_session::Curs
     });
 }
 
+fn root_surface_crop(header: &anyremote_session::media::VideoHeader) -> SurfaceRectPx {
+    // Match `anyremote-client-core::viewport::Crop::for_frame(header, true)`:
+    // for mapped windows, crop strictly to `geometry.client` relative to
+    // `capture_origin` so transient DWM border/shadow or owned-popup overhang
+    // fluctuations (`header.size` varying by 1–2px) never shift or jitter the
+    // aspect-fitted presentation rectangle. Desktop views remain full-frame.
+    let crop = anyremote_client_core::viewport::Crop::for_frame(header, true);
+    SurfaceRectPx::new(
+        crop.origin[0] as i32,
+        crop.origin[1] as i32,
+        (crop.origin[0] + crop.size[0]) as i32,
+        (crop.origin[1] + crop.size[1]) as i32,
+    )
+}
+
+/// Returns `true` if `surface` was repainted synchronously, or `false` if
+/// `MAIN_VIEWER` is currently borrowed and the caller should defer via `run_on_main_thread`.
+fn try_repaint_surface_on_main_thread(surface: MacSurfaceId) -> bool {
+    MAIN_VIEWER.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return false;
+        };
+        let Some(viewer) = slot.as_mut() else {
+            return true;
+        };
+        viewer.host.sync_surface_layer_size(surface);
+        if let Some(decoded) = viewer.last_frames.get(&surface) {
+            let target = PresentTarget {
+                surface,
+                crop: root_surface_crop(&decoded.header),
+                alpha_composed: decoded.frame.has_alpha,
+            };
+            let _ = viewer
+                .presenter
+                .present_batch(&decoded.header, &decoded.frame, &[target]);
+        }
+        true
+    })
+}
+
+fn repaint_surface_on_main_thread(surface: MacSurfaceId) {
+    let _ = try_repaint_surface_on_main_thread(surface);
+}
+
 fn present_on_main_thread(
+    app_handle: AppHandle,
     profile_id: String,
     decoded: MacDecodedFrame,
     client: Arc<MacEmbeddedClient>,
@@ -173,20 +235,36 @@ fn present_on_main_thread(
                     return;
                 }
             };
-            let surface_clients: Arc<Mutex<HashMap<MacSurfaceId, Arc<MacEmbeddedClient>>>> =
+            let surface_clients: Arc<Mutex<HashMap<MacSurfaceId, SurfaceRoute>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             let host = MacWindowHost::with_native_appkit(renderer);
             let routes = surface_clients.clone();
+            let repaint_app = app_handle.clone();
             // Event-driven input forwarding: dispatch every AppKit NSEvent immediately
             // to the owning `MacEmbeddedClient` without waiting for the next video frame.
             host.event_queue().set_listener(move |ev| {
                 let surface = view_event_surface(&ev);
-                if let Some(target) = routes
+                let route = routes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&surface)
-                    .cloned()
-                {
+                    .map(|r| (r.client.clone(), r.root_attachment));
+                if let Some((target, root_attachment)) = route {
+                    if let anyremote_client_macos::MacViewEvent::CloseRequested { .. } = ev {
+                        if let Some(att_id) = root_attachment {
+                            let _ = target.detach_attachment(att_id);
+                        }
+                        return;
+                    }
+                    if let anyremote_client_macos::MacViewEvent::Resize { surface, .. } = ev {
+                        let _ = target.send_view_event(ev);
+                        if !try_repaint_surface_on_main_thread(surface) {
+                            let _ = repaint_app.run_on_main_thread(move || {
+                                repaint_surface_on_main_thread(surface);
+                            });
+                        }
+                        return;
+                    }
                     if let anyremote_client_macos::MacViewEvent::FocusChanged { focused, .. } = ev {
                         let grab = focused && target.snapshot().mapped_display.is_some();
                         let _ = target.set_system_key_grab(grab);
@@ -205,6 +283,8 @@ fn present_on_main_thread(
                 surface_groups: HashMap::new(),
                 popup_surfaces: HashMap::new(),
                 surface_clients,
+                last_frames: HashMap::new(),
+                last_geoms: HashMap::new(),
                 layout_store: Some(layout_store.clone()),
             });
         }
@@ -216,16 +296,33 @@ fn present_on_main_thread(
         }
 
         let key = (profile_id.clone(), decoded.header.attachment);
+        let root_crop = root_surface_crop(&decoded.header);
         let surface_id = if let Some(&id) = viewer.surfaces.get(&key) {
             id
         } else {
-            let [w, h] = decoded.header.size;
-            let app_group = match &decoded.header.mapping {
+            let w = root_crop.right.saturating_sub(root_crop.left).max(1) as u32;
+            let h = root_crop.bottom.saturating_sub(root_crop.top).max(1) as u32;
+            let snap = client.snapshot();
+            let (app_group, title) = match &decoded.header.mapping {
                 anyremote_session::media::ViewMapping::Window { window_id, .. } => {
-                    format!("win-{window_id}")
+                    let title = snap
+                        .windows
+                        .iter()
+                        .find(|win| win.window_id == *window_id)
+                        .map(|win| win.title.clone())
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| "AnyRemote".into());
+                    (format!("win-{window_id}"), title)
                 }
                 anyremote_session::media::ViewMapping::Desktop { display_id, .. } => {
-                    format!("desktop-{display_id}")
+                    let title = snap
+                        .displays
+                        .iter()
+                        .find(|d| d.display_id == *display_id)
+                        .map(|d| d.name.clone())
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| "AnyRemote".into());
+                    (format!("desktop-{display_id}"), title)
                 }
             };
             let initial_bounds = layout_store
@@ -241,7 +338,7 @@ fn present_on_main_thread(
                 })
                 .unwrap_or_else(|| VirtualRectPx::new(120, 120, 120 + w as i32, 120 + h as i32));
             let spec = SurfaceSpec {
-                title: "AnyRemote".into(),
+                title,
                 kind: SurfaceKind::Independent,
                 alpha_composed: decoded.frame.has_alpha,
                 no_activate: false,
@@ -275,14 +372,20 @@ fn present_on_main_thread(
                 .surface_clients
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(id, client.clone());
+                .insert(
+                    id,
+                    SurfaceRoute {
+                        client: client.clone(),
+                        root_attachment: Some(decoded.header.attachment),
+                    },
+                );
             id
         };
 
         let [w, h] = decoded.header.size;
         let mut targets = vec![PresentTarget {
             surface: surface_id,
-            crop: SurfaceRectPx::new(0, 0, w as i32, h as i32),
+            crop: root_crop,
             alpha_composed: decoded.frame.has_alpha,
         }];
 
@@ -360,7 +463,13 @@ fn present_on_main_thread(
                         .surface_clients
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(sid, client.clone());
+                        .insert(
+                            sid,
+                            SurfaceRoute {
+                                client: client.clone(),
+                                root_attachment: None,
+                            },
+                        );
                     sid
                 };
                 targets.push(PresentTarget {
@@ -392,12 +501,44 @@ fn present_on_main_thread(
             }
         }
 
+        viewer.host.sync_surface_layer_size(surface_id);
+
+        let drawable_size = viewer.host.surface_client_size_px(surface_id);
+        let geom = SurfaceFrameGeom {
+            drawable_size,
+            crop: [
+                root_crop.left,
+                root_crop.top,
+                root_crop.right,
+                root_crop.bottom,
+            ],
+            has_alpha: decoded.frame.has_alpha,
+        };
+        if viewer.last_geoms.get(&surface_id) != Some(&geom) {
+            let src_size = [
+                root_crop.right.saturating_sub(root_crop.left).max(1) as u32,
+                root_crop.bottom.saturating_sub(root_crop.top).max(1) as u32,
+            ];
+            let fit =
+                drawable_size.map(|ds| anyremote_client_core::viewport::fit_rect(src_size, ds));
+            diagnostic!(
+                "macOS surface {:?} crop={:?} drawable={:?} fit={:?} alpha={}",
+                surface_id,
+                geom.crop,
+                geom.drawable_size,
+                fit,
+                geom.has_alpha
+            );
+            viewer.last_geoms.insert(surface_id, geom);
+        }
+
         if let Err(err) = viewer
             .presenter
             .present_batch(&decoded.header, &decoded.frame, &targets)
         {
             diagnostic!("macOS present_batch failed: {err:?}");
         }
+        viewer.last_frames.insert(surface_id, decoded);
     });
 }
 
@@ -412,6 +553,69 @@ fn toggle_profile_fullscreen_on_main_thread(profile_id: &str) {
             for sid in ids {
                 let next = !viewer.host.is_surface_full_screen(sid);
                 let _ = viewer.host.set_surface_full_screen(sid, next);
+            }
+        }
+    });
+}
+
+fn focus_attachment_surface(profile_id: &str, attachment: u64) {
+    MAIN_VIEWER.with(|cell| {
+        if let Some(viewer) = cell.borrow_mut().as_mut()
+            && let Some(&id) = viewer.surfaces.get(&(profile_id.to_owned(), attachment))
+        {
+            let _ = viewer.host.focus_surface(id);
+        }
+    });
+}
+
+fn close_attachment_surface(profile_id: &str, attachment: u64) {
+    MAIN_VIEWER.with(|cell| {
+        if let Some(viewer) = cell.borrow_mut().as_mut() {
+            let key = (profile_id.to_owned(), attachment);
+            if let Some(id) = viewer.surfaces.remove(&key) {
+                if let (Some(store), Some(group), Some(rect)) = (
+                    viewer.layout_store.as_ref(),
+                    viewer.surface_groups.remove(&key),
+                    viewer.host.surface_virtual_rect(id),
+                ) {
+                    store.record_app_placement(
+                        &key.0,
+                        "macos-default",
+                        &group,
+                        0,
+                        anyremote_client_core::platform::MappedWindowPlacement {
+                            bounds: [rect.left, rect.top, rect.right, rect.bottom],
+                            maximized: false,
+                            minimized: false,
+                        },
+                    );
+                }
+                viewer
+                    .surface_clients
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                viewer.last_frames.remove(&id);
+                viewer.last_geoms.remove(&id);
+                viewer.presenter.destroy_surface(id);
+                viewer.host.destroy_surface(id);
+            }
+            let stale_popups: Vec<(String, u64, u64)> = viewer
+                .popup_surfaces
+                .keys()
+                .filter(|(pid, att, _)| pid == profile_id && *att == attachment)
+                .cloned()
+                .collect();
+            for pkey in stale_popups {
+                if let Some(id) = viewer.popup_surfaces.remove(&pkey) {
+                    viewer
+                        .surface_clients
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                    viewer.presenter.destroy_surface(id);
+                    viewer.host.destroy_surface(id);
+                }
             }
         }
     });
@@ -484,10 +688,14 @@ fn shutdown_main_thread_viewer() {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             for (_, id) in viewer.surfaces.drain() {
+                viewer.last_frames.remove(&id);
+                viewer.last_geoms.remove(&id);
                 viewer.presenter.destroy_surface(id);
                 viewer.host.destroy_surface(id);
             }
             for (_, id) in viewer.popup_surfaces.drain() {
+                viewer.last_frames.remove(&id);
+                viewer.last_geoms.remove(&id);
                 viewer.presenter.destroy_surface(id);
                 viewer.host.destroy_surface(id);
             }
@@ -636,8 +844,16 @@ impl MacRemotes {
                     },
                 });
             }
+            let mapped_window_ids: std::collections::HashSet<u64> = snap
+                .attachments
+                .iter()
+                .filter_map(|a| a.target.window_id())
+                .collect();
             for win_item in projected.windows {
-                if win_item.mapped {
+                let is_mapped = win_item.mapped
+                    || parse_window_ui_id(&win_item.id)
+                        .is_some_and(|(_, wid)| mapped_window_ids.contains(&wid));
+                if is_mapped {
                     mappings.push(Mapping {
                         window_id: win_item.id.clone(),
                     });
@@ -699,6 +915,11 @@ impl MacRemotes {
         let layout_store_cb = self.layout_store.clone();
         let client_slot: Arc<Mutex<Option<Arc<MacEmbeddedClient>>>> = Arc::new(Mutex::new(None));
         let client_slot_cb = client_slot.clone();
+        let pending_frames: Arc<Mutex<HashMap<u64, MacDecodedFrame>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let closed_attachments: Arc<Mutex<std::collections::HashSet<u64>>> =
+            Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let present_scheduled = Arc::new(AtomicBool::new(false));
 
         let client = Arc::new(
             MacEmbeddedClient::spawn(config, move |event| match event {
@@ -726,17 +947,80 @@ impl MacRemotes {
                     );
                 }
                 MacEmbeddedEvent::DecodedFrame(decoded) => {
-                    if let Some(client_arc) = client_slot_cb
+                    if closed_attachments
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&decoded.header.attachment)
+                    {
+                        return;
+                    }
+                    let Some(client_arc) = client_slot_cb
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone()
-                    {
+                    else {
+                        return;
+                    };
+                    pending_frames
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(decoded.header.attachment, *decoded);
+                    if !present_scheduled.swap(true, Ordering::AcqRel) {
                         let pid = profile_id.clone();
+                        let app_present = app_handle.clone();
                         let ls = layout_store_cb.clone();
-                        let _ = app_handle.run_on_main_thread(move || {
-                            present_on_main_thread(pid, *decoded, client_arc, ls);
-                        });
+                        let queue = pending_frames.clone();
+                        let closed = closed_attachments.clone();
+                        let scheduled = present_scheduled.clone();
+                        if app_handle
+                            .run_on_main_thread(move || {
+                                scheduled.store(false, Ordering::Release);
+                                let batch: Vec<MacDecodedFrame> = {
+                                    let mut map = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                    map.drain().map(|(_, frame)| frame).collect()
+                                };
+                                let retired = closed
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                for frame in batch {
+                                    if retired.contains(&frame.header.attachment) {
+                                        continue;
+                                    }
+                                    present_on_main_thread(
+                                        app_present.clone(),
+                                        pid.clone(),
+                                        frame,
+                                        client_arc.clone(),
+                                        ls.clone(),
+                                    );
+                                }
+                            })
+                            .is_err()
+                        {
+                            present_scheduled.store(false, Ordering::Release);
+                        }
                     }
+                }
+                MacEmbeddedEvent::AttachmentClosed(attachment) => {
+                    closed_attachments
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(attachment);
+                    pending_frames
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&attachment);
+                    let pid = profile_id.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        close_attachment_surface(&pid, attachment);
+                    });
+                }
+                MacEmbeddedEvent::FocusAttachment(attachment) => {
+                    let pid = profile_id.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        focus_attachment_surface(&pid, attachment);
+                    });
                 }
                 MacEmbeddedEvent::ClipboardOffer(offer) => {
                     diagnostic!(
@@ -777,6 +1061,14 @@ impl MacRemotes {
                 }
                 MacEmbeddedEvent::Disconnected(reason) => {
                     diagnostic!("macOS remote {} disconnected: {}", profile_id, reason);
+                    closed_attachments
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    pending_frames
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                     let pid_close = profile_id.clone();
                     let _ = app_handle.run_on_main_thread(move || {
                         close_profile_surfaces(&pid_close);
@@ -848,11 +1140,21 @@ impl MacRemotes {
             .map_err(|e| format!("{e:#}"))
     }
 
-    pub(crate) fn set_session_audio(
-        &self,
-        profile_id: &str,
-        enabled: bool,
-    ) -> Result<(), String> {
+    pub(crate) fn close_display_by_ui_id(&self, ui_display_id: &str) -> Result<(), String> {
+        diagnostic!("macOS close_display_by_ui_id: {}", ui_display_id);
+        let (profile_id, display_id) = parse_display_ui_id(ui_display_id)
+            .ok_or_else(|| format!("invalid macOS remote display id: {ui_display_id}"))?;
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard
+            .get(profile_id)
+            .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+        session
+            .client
+            .close_display(display_id)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    pub(crate) fn set_session_audio(&self, profile_id: &str, enabled: bool) -> Result<(), String> {
         let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = guard
             .get(profile_id)
@@ -887,7 +1189,7 @@ impl MacRemotes {
             .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
         session
             .client
-            .close_window(window_id)
+            .unmap_window(window_id)
             .map_err(|e| format!("{e:#}"))
     }
 

@@ -116,6 +116,18 @@ pub fn fit(image: [u32; 2], viewport: [u32; 2]) -> [u32; 2] {
     }
 }
 
+/// Centered aspect-ratio-preserving destination rectangle (`[left, top, width, height]`)
+/// in local physical view pixels for presenting `image` inside `viewport`.
+pub fn fit_rect(image: [u32; 2], viewport: [u32; 2]) -> [u32; 4] {
+    let fitted = fit(image, viewport);
+    if fitted.contains(&0) {
+        return [0, 0, 0, 0];
+    }
+    let ox = viewport[0].saturating_sub(fitted[0]) / 2;
+    let oy = viewport[1].saturating_sub(fitted[1]) / 2;
+    [ox, oy, fitted[0], fitted[1]]
+}
+
 pub fn scale(size: [u32; 2], to: u32, from: u32) -> [u32; 2] {
     size.map(|n| {
         ((u64::from(n) * u64::from(to) + u64::from(from) / 2) / u64::from(from.max(1)))

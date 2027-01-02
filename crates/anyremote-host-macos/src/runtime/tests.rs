@@ -64,6 +64,16 @@ async fn macos_host_server_streams_real_videotoolbox_h264_over_quic_loopback() {
     assert!(!displays.is_empty());
     let display_id = displays[0].display_id;
 
+    async fn recv_reply(recv: &mut quinn::RecvStream, expected_id: u64) -> ServerEvent {
+        loop {
+            let ev: ServerEvent = read_message(recv).await.unwrap();
+            ev.validate().expect("ServerEvent valid");
+            if ev.request_id().map(RequestId::get) == Some(expected_id) {
+                return ev;
+            }
+        }
+    }
+
     // Verify ListWindows + Attach + SetWindowViewport + Activate all pass `ServerEvent::validate()`.
     write_message(
         &mut link.control.send,
@@ -74,8 +84,7 @@ async fn macos_host_server_streams_real_videotoolbox_h264_over_quic_loopback() {
     )
     .await
     .unwrap();
-    let list_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
-    list_ev.validate().expect("Windows valid");
+    let list_ev = recv_reply(&mut link.control.recv, 11).await;
     if let ServerEvent::Windows { windows, .. } = list_ev
         && let Some(first_win) = windows.first()
     {
@@ -90,14 +99,13 @@ async fn macos_host_server_streams_real_videotoolbox_h264_over_quic_loopback() {
         )
         .await
         .unwrap();
-        let win_att: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
-        win_att.validate().expect("Window Attached valid");
+        let win_att = recv_reply(&mut link.control.recv, 12).await;
         let ServerEvent::Attached {
             attachment: win_attachment,
             ..
         } = win_att
         else {
-            panic!("expected Window Attached");
+            panic!("expected Window Attached, got {win_att:?}");
         };
         write_message(
             &mut link.control.send,
@@ -113,11 +121,7 @@ async fn macos_host_server_streams_real_videotoolbox_h264_over_quic_loopback() {
         )
         .await
         .unwrap();
-        let changed_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
-        changed_ev.validate().expect("WindowChanged valid");
-        assert!(matches!(changed_ev, ServerEvent::WindowChanged { .. }));
-        let vp_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
-        vp_ev.validate().expect("WindowViewport valid");
+        let vp_ev = recv_reply(&mut link.control.recv, 13).await;
         assert!(matches!(vp_ev, ServerEvent::WindowViewport { .. }));
         write_message(
             &mut link.control.send,
@@ -130,8 +134,8 @@ async fn macos_host_server_streams_real_videotoolbox_h264_over_quic_loopback() {
         )
         .await
         .unwrap();
-        let act_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
-        act_ev.validate().expect("Activation valid");
+        let act_ev = recv_reply(&mut link.control.recv, 14).await;
+        assert!(matches!(act_ev, ServerEvent::Activation { .. }));
         write_message(
             &mut link.control.send,
             &ControlRequest {
@@ -143,8 +147,8 @@ async fn macos_host_server_streams_real_videotoolbox_h264_over_quic_loopback() {
         )
         .await
         .unwrap();
-        let det_ev: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
-        det_ev.validate().expect("Window Detached valid");
+        let det_ev = recv_reply(&mut link.control.recv, 15).await;
+        assert!(matches!(det_ev, ServerEvent::Detached { .. }));
     }
 
     // Negotiate HEVC downlink video and verify a real VideoToolbox HEVC IRAP arrives over QUIC.
@@ -158,9 +162,7 @@ async fn macos_host_server_streams_real_videotoolbox_h264_over_quic_loopback() {
     write_message(&mut link.control.send, &cfg_video)
         .await
         .unwrap();
-    let configured = read_message::<_, ServerEvent>(&mut link.control.recv)
-        .await
-        .unwrap();
+    let configured = recv_reply(&mut link.control.recv, 10).await;
     assert!(matches!(
         configured,
         ServerEvent::VideoConfigured {
@@ -177,7 +179,7 @@ async fn macos_host_server_streams_real_videotoolbox_h264_over_quic_loopback() {
     write_message(&mut link.control.send, &attach_req)
         .await
         .unwrap();
-    let attached: ServerEvent = read_message(&mut link.control.recv).await.unwrap();
+    let attached = recv_reply(&mut link.control.recv, 1).await;
     let ServerEvent::Attached { attachment, .. } = attached else {
         panic!("expected Attached, got {attached:?}");
     };

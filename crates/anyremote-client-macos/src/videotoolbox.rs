@@ -88,6 +88,8 @@ unsafe extern "C" {
 
     fn CVPixelBufferGetWidth(pixel_buffer: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetHeight(pixel_buffer: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetWidthOfPlane(pixel_buffer: CVPixelBufferRef, plane_index: usize) -> usize;
+    fn CVPixelBufferGetHeightOfPlane(pixel_buffer: CVPixelBufferRef, plane_index: usize) -> usize;
     fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVPixelBufferRef) -> u32;
     fn CVPixelBufferIsPlanar(pixel_buffer: CVPixelBufferRef) -> Boolean;
     fn CVPixelBufferGetIOSurface(pixel_buffer: CVPixelBufferRef) -> IOSurfaceRef;
@@ -247,6 +249,16 @@ impl CvPixelBuffer {
     pub fn height(&self) -> usize {
         // SAFETY: `self.raw` is a live retained `CVPixelBufferRef`.
         unsafe { CVPixelBufferGetHeight(self.raw.as_ptr()) }
+    }
+
+    pub fn plane_width(&self, plane: usize) -> usize {
+        // SAFETY: `self.raw` is a live retained `CVPixelBufferRef`.
+        unsafe { CVPixelBufferGetWidthOfPlane(self.raw.as_ptr(), plane) }
+    }
+
+    pub fn plane_height(&self, plane: usize) -> usize {
+        // SAFETY: `self.raw` is a live retained `CVPixelBufferRef`.
+        unsafe { CVPixelBufferGetHeightOfPlane(self.raw.as_ptr(), plane) }
     }
 
     pub fn pixel_format(&self) -> u32 {
@@ -864,6 +876,15 @@ pub(crate) fn create_test_nv12_pixel_buffer(
     width: usize,
     height: usize,
 ) -> Result<CvPixelBuffer, PlatformError> {
+    create_test_nv12_pixel_buffer_luma(width, height, 235)
+}
+
+#[cfg(test)]
+pub(crate) fn create_test_nv12_pixel_buffer_luma(
+    width: usize,
+    height: usize,
+    y_luma: u8,
+) -> Result<CvPixelBuffer, PlatformError> {
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
         fn CVPixelBufferCreate(
@@ -926,7 +947,7 @@ pub(crate) fn create_test_nv12_pixel_buffer(
     let buf = unsafe { CvPixelBuffer::from_owned_raw(raw) }
         .ok_or_else(|| PlatformError::Native("null CVPixelBuffer".into()))?;
 
-    // Fill Y=235 (white in BT.709 limited range) and Cb=128, Cr=128 (neutral chroma).
+    // Fill Y=`y_luma` and Cb=128, Cr=128 (neutral chroma).
     // SAFETY: Locking base address before writing plane bytes and unlocking immediately after.
     unsafe {
         let lock = CVPixelBufferLockBaseAddress(buf.as_raw(), 0);
@@ -934,7 +955,7 @@ pub(crate) fn create_test_nv12_pixel_buffer(
         let y_ptr = CVPixelBufferGetBaseAddressOfPlane(buf.as_raw(), 0);
         let y_stride = CVPixelBufferGetBytesPerRowOfPlane(buf.as_raw(), 0);
         for row in 0..height {
-            ptr::write_bytes(y_ptr.add(row * y_stride), 235, width);
+            ptr::write_bytes(y_ptr.add(row * y_stride), y_luma, width);
         }
         let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(buf.as_raw(), 1);
         let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(buf.as_raw(), 1);
@@ -1249,5 +1270,370 @@ mod tests {
             outcome,
             PresentOutcome::Presented { .. } | PresentOutcome::Busy { .. }
         ));
+    }
+
+    #[test]
+    fn videotoolbox_h264_and_hevc_decode_p_frames_without_inline_parameter_sets_and_update_pixels()
+    {
+        use crate::graphics::MacGraphicsPipeline;
+        use anyremote_client_core::platform::{GraphicsPipeline, VideoDecoder};
+        use anyremote_session::media::{VideoCodec, VideoHeader, ViewMapping};
+        use std::time::{Duration, Instant};
+
+        type VTCompressionSessionRef = *mut c_void;
+        const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
+        const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = u32::from_be_bytes(*b"hvc1");
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static kCFBooleanFalse: CFTypeRef;
+        }
+
+        #[link(name = "CoreVideo", kind = "framework")]
+        unsafe extern "C" {
+            fn CVPixelBufferLockBaseAddress(
+                pixel_buffer: CVPixelBufferRef,
+                lock_flags: u64,
+            ) -> OSStatus;
+            fn CVPixelBufferUnlockBaseAddress(
+                pixel_buffer: CVPixelBufferRef,
+                unlock_flags: u64,
+            ) -> OSStatus;
+            fn CVPixelBufferGetBaseAddressOfPlane(
+                pixel_buffer: CVPixelBufferRef,
+                plane_index: usize,
+            ) -> *mut u8;
+            fn CVPixelBufferGetBytesPerRowOfPlane(
+                pixel_buffer: CVPixelBufferRef,
+                plane_index: usize,
+            ) -> usize;
+        }
+
+        #[link(name = "CoreMedia", kind = "framework")]
+        unsafe extern "C" {
+            fn CMSampleBufferGetFormatDescription(
+                sbuf: CMSampleBufferRef,
+            ) -> CMVideoFormatDescriptionRef;
+            fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                video_desc: CMVideoFormatDescriptionRef,
+                parameter_set_index: usize,
+                parameter_set_pointer_out: *mut *const u8,
+                parameter_set_size_out: *mut usize,
+                parameter_set_count_out: *mut usize,
+                nal_unit_header_length_out: *mut i32,
+            ) -> OSStatus;
+            fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                video_desc: CMVideoFormatDescriptionRef,
+                parameter_set_index: usize,
+                parameter_set_pointer_out: *mut *const u8,
+                parameter_set_size_out: *mut usize,
+                parameter_set_count_out: *mut usize,
+                nal_unit_header_length_out: *mut i32,
+            ) -> OSStatus;
+            fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
+            fn CMBlockBufferGetDataPointer(
+                the_buffer: CMBlockBufferRef,
+                at_offset: usize,
+                length_at_offset_out: *mut usize,
+                total_length_out: *mut usize,
+                data_pointer_out: *mut *const u8,
+            ) -> OSStatus;
+        }
+
+        #[link(name = "VideoToolbox", kind = "framework")]
+        unsafe extern "C" {
+            static kVTCompressionPropertyKey_RealTime: CFStringRef;
+            static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+
+            fn VTCompressionSessionCreate(
+                allocator: CFAllocatorRef,
+                width: i32,
+                height: i32,
+                codec_type: u32,
+                encoder_specification: CFDictionaryRef,
+                source_image_buffer_attributes: CFDictionaryRef,
+                compressed_data_allocator: CFAllocatorRef,
+                output_callback: unsafe extern "C" fn(
+                    output_callback_refcon: *mut c_void,
+                    source_frame_refcon: *mut c_void,
+                    status: OSStatus,
+                    info_flags: u32,
+                    sample_buffer: CMSampleBufferRef,
+                ),
+                output_callback_refcon: *mut c_void,
+                compression_session_out: *mut VTCompressionSessionRef,
+            ) -> OSStatus;
+            fn VTCompressionSessionEncodeFrame(
+                session: VTCompressionSessionRef,
+                image_buffer: CVPixelBufferRef,
+                presentation_timestamp: CMTime,
+                duration: CMTime,
+                frame_properties: CFDictionaryRef,
+                source_frame_refcon: *mut c_void,
+                info_flags_out: *mut u32,
+            ) -> OSStatus;
+            fn VTCompressionSessionCompleteFrames(
+                session: VTCompressionSessionRef,
+                complete_until_pts: CMTime,
+            ) -> OSStatus;
+            fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
+        }
+
+        struct EncState {
+            codec: VideoCodec,
+            frames: Mutex<Vec<Vec<u8>>>,
+        }
+
+        unsafe extern "C" fn multi_encode_cb(
+            refcon: *mut c_void,
+            _source_refcon: *mut c_void,
+            status: OSStatus,
+            _info_flags: u32,
+            sample_buffer: CMSampleBufferRef,
+        ) {
+            if status != 0 || sample_buffer.is_null() || refcon.is_null() {
+                return;
+            }
+            // SAFETY: `refcon` points to the stack-local `EncState` alive across encoding.
+            let state = unsafe { &*(refcon as *const EncState) };
+            let mut guard = state.frames.lock().unwrap();
+            let is_first = guard.is_empty();
+            let mut annex_b = Vec::new();
+            // SAFETY: Attach VPS/SPS/PPS ONLY on the first (IDR) frame, matching Windows
+            // Media Foundation which omits parameter sets on subsequent P-frames.
+            unsafe {
+                if is_first {
+                    let fmt = CMSampleBufferGetFormatDescription(sample_buffer);
+                    let param_count = match state.codec {
+                        VideoCodec::H264 => 2,
+                        VideoCodec::Hevc => 3,
+                    };
+                    for idx in 0..param_count {
+                        let mut p: *const u8 = ptr::null();
+                        let mut sz: usize = 0;
+                        let st = match state.codec {
+                            VideoCodec::H264 => CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                                fmt,
+                                idx,
+                                &mut p,
+                                &mut sz,
+                                ptr::null_mut(),
+                                ptr::null_mut(),
+                            ),
+                            VideoCodec::Hevc => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                                fmt,
+                                idx,
+                                &mut p,
+                                &mut sz,
+                                ptr::null_mut(),
+                                ptr::null_mut(),
+                            ),
+                        };
+                        if st == 0 && !p.is_null() && sz > 0 {
+                            annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                            annex_b.extend_from_slice(std::slice::from_raw_parts(p, sz));
+                        }
+                    }
+                }
+                let block = CMSampleBufferGetDataBuffer(sample_buffer);
+                if !block.is_null() {
+                    let mut total: usize = 0;
+                    let mut data_ptr: *const u8 = ptr::null();
+                    if CMBlockBufferGetDataPointer(
+                        block,
+                        0,
+                        ptr::null_mut(),
+                        &mut total,
+                        &mut data_ptr,
+                    ) == 0
+                        && !data_ptr.is_null()
+                    {
+                        let bytes = std::slice::from_raw_parts(data_ptr, total);
+                        let mut off = 0usize;
+                        while off + 4 <= bytes.len() {
+                            let nal_len = u32::from_be_bytes([
+                                bytes[off],
+                                bytes[off + 1],
+                                bytes[off + 2],
+                                bytes[off + 3],
+                            ]) as usize;
+                            off += 4;
+                            if off + nal_len <= bytes.len() {
+                                annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                                annex_b.extend_from_slice(&bytes[off..off + nal_len]);
+                                off += nal_len;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !annex_b.is_empty() {
+                guard.push(annex_b);
+            }
+        }
+
+        let read_center_luma = |pb: &CvPixelBuffer| -> u8 {
+            // SAFETY: Read-only lock of plane 0 (Y) on a valid planar NV12 `CvPixelBuffer`.
+            unsafe {
+                assert_eq!(CVPixelBufferLockBaseAddress(pb.as_raw(), 1), 0);
+                let base = CVPixelBufferGetBaseAddressOfPlane(pb.as_raw(), 0);
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(pb.as_raw(), 0);
+                let y = *base.add((pb.height() / 2) * stride + (pb.width() / 2));
+                let _ = CVPixelBufferUnlockBaseAddress(pb.as_raw(), 1);
+                y
+            }
+        };
+
+        let lumas = [24u8, 228u8, 28u8];
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let codec_fourcc = match codec {
+                VideoCodec::H264 => K_CM_VIDEO_CODEC_TYPE_H264,
+                VideoCodec::Hevc => K_CM_VIDEO_CODEC_TYPE_HEVC,
+            };
+            let state = EncState {
+                codec,
+                frames: Mutex::new(Vec::new()),
+            };
+            let mut comp_session: VTCompressionSessionRef = ptr::null_mut();
+            // SAFETY: Real VideoToolbox low-latency compression session with B-frames disabled.
+            unsafe {
+                let st = VTCompressionSessionCreate(
+                    ptr::null(),
+                    128,
+                    64,
+                    codec_fourcc,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    multi_encode_cb,
+                    &state as *const EncState as *mut c_void,
+                    &mut comp_session,
+                );
+                assert_eq!(st, 0, "VTCompressionSessionCreate({codec:?}) failed: {st}");
+                let _ = VTSessionSetProperty(
+                    comp_session.cast(),
+                    kVTCompressionPropertyKey_RealTime,
+                    kCFBooleanTrue,
+                );
+                let _ = VTSessionSetProperty(
+                    comp_session.cast(),
+                    kVTCompressionPropertyKey_AllowFrameReordering,
+                    kCFBooleanFalse,
+                );
+                for (idx, &y_val) in lumas.iter().enumerate() {
+                    let src = create_test_nv12_pixel_buffer_luma(128, 64, y_val).unwrap();
+                    let pts = CMTime {
+                        value: idx as i64,
+                        timescale: 60,
+                        flags: 1,
+                        epoch: 0,
+                    };
+                    let dur = CMTime {
+                        value: 1,
+                        timescale: 60,
+                        flags: 1,
+                        epoch: 0,
+                    };
+                    let est = VTCompressionSessionEncodeFrame(
+                        comp_session,
+                        src.as_raw(),
+                        pts,
+                        dur,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    );
+                    assert_eq!(est, 0, "encode frame {idx} ({codec:?}) failed: {est}");
+                }
+                let invalid_time = CMTime {
+                    value: 0,
+                    timescale: 0,
+                    flags: 0,
+                    epoch: 0,
+                };
+                assert_eq!(
+                    VTCompressionSessionCompleteFrames(comp_session, invalid_time),
+                    0
+                );
+                VTCompressionSessionInvalidate(comp_session);
+                CFRelease(comp_session.cast());
+            }
+
+            let packets = state.frames.into_inner().unwrap();
+            assert_eq!(packets.len(), 3, "expected 3 encoded frames for {codec:?}");
+
+            // Prove P-frames carry no inline parameter sets (exact Windows MFT behavior).
+            for p_pkt in &packets[1..] {
+                match codec {
+                    VideoCodec::H264 => {
+                        let parsed = parse_h264_annex_b(p_pkt);
+                        assert!(parsed.sps.is_none() && parsed.pps.is_none());
+                    }
+                    VideoCodec::Hevc => {
+                        let parsed = parse_hevc_annex_b(p_pkt);
+                        assert!(
+                            parsed.vps.is_none() && parsed.sps.is_none() && parsed.pps.is_none()
+                        );
+                    }
+                }
+            }
+
+            let pipeline = MacGraphicsPipeline;
+            let ctx = pipeline.create_context().unwrap();
+            let mut decoder = pipeline.create_decoder(&ctx, codec).unwrap();
+
+            let mut decoded_lumas = Vec::new();
+            for (idx, pkt) in packets.iter().enumerate() {
+                let header = VideoHeader {
+                    attachment: 1,
+                    mapping_id: (idx + 1) as u64,
+                    stream_id: 1,
+                    generation: 1,
+                    sequence: (idx + 1) as u64,
+                    codec,
+                    frame_rate: [60, 1],
+                    timestamp_100ns: idx as i64 * 166_667,
+                    capture_timestamp_100ns: idx as i64 * 166_667,
+                    duration_100ns: 166_667,
+                    size: [128, 64],
+                    keyframe: idx == 0,
+                    mapping: ViewMapping::Desktop {
+                        display_id: 1,
+                        revision: 1,
+                        bounds: [0, 0, 128, 64],
+                        dpi: 192,
+                    },
+                };
+                let frame = decoder
+                    .decode(&header, pkt, None, Instant::now() + Duration::from_secs(2))
+                    .unwrap_or_else(|e| panic!("decode {codec:?} frame {idx} failed: {e:?}"))
+                    .unwrap_or_else(|| panic!("decode {codec:?} frame {idx} returned None"));
+                let pb = frame.pixel_buffer.as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "{codec:?} frame {idx} (keyframe={}) must produce CvPixelBuffer",
+                        idx == 0
+                    )
+                });
+                decoded_lumas.push(read_center_luma(pb));
+            }
+
+            assert!(
+                decoded_lumas[0] < 60,
+                "{codec:?} frame 0 (IDR dark) luma={} expected < 60",
+                decoded_lumas[0]
+            );
+            assert!(
+                decoded_lumas[1] > 190,
+                "{codec:?} frame 1 (P-frame bright) luma={} expected > 190 — screen must update on P-frame!",
+                decoded_lumas[1]
+            );
+            assert!(
+                decoded_lumas[2] < 60,
+                "{codec:?} frame 2 (P-frame dark) luma={} expected < 60 — screen must keep updating on subsequent P-frames!",
+                decoded_lumas[2]
+            );
+        }
     }
 }

@@ -24,12 +24,29 @@ const MTL_PIXEL_FORMAT_R8_UNORM: NSUInteger = 10;
 const MTL_PIXEL_FORMAT_RG8_UNORM: NSUInteger = 30;
 const MTL_PIXEL_FORMAT_BGRA8_UNORM: NSUInteger = 80;
 const MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP: NSUInteger = 4;
-const MTL_LOAD_ACTION_DONT_CARE: NSUInteger = 0;
+const MTL_LOAD_ACTION_CLEAR: NSUInteger = 2;
 const MTL_STORE_ACTION_STORE: NSUInteger = 1;
 const MTL_TEXTURE_USAGE_SHADER_READ: NSUInteger = 1;
 #[cfg(test)]
 const MTL_TEXTURE_USAGE_RENDER_TARGET: NSUInteger = 4;
 const MTL_STORAGE_MODE_SHARED: NSUInteger = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MTLClearColor {
+    red: f64,
+    green: f64,
+    blue: f64,
+    alpha: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QuadUniforms {
+    crop: [f32; 4],
+    alpha_crop: [f32; 4],
+    ndc: [f32; 4],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -71,24 +88,38 @@ using namespace metal;
 struct VertexOut {
     float4 position [[position]];
     float2 uv;
+    float2 alpha_uv;
 };
 
-vertex VertexOut nv12_vertex(uint vid [[vertex_id]], constant float4 &crop [[buffer(0)]]) {
+struct QuadUniforms {
+    float4 crop;
+    float4 alpha_crop;
+    float4 ndc;
+};
+
+vertex VertexOut nv12_vertex(uint vid [[vertex_id]], constant QuadUniforms &u [[buffer(0)]]) {
     const float2 positions[4] = {
-        float2(-1.0, -1.0),
-        float2( 1.0, -1.0),
-        float2(-1.0,  1.0),
-        float2( 1.0,  1.0),
+        float2(u.ndc.x, u.ndc.y),
+        float2(u.ndc.z, u.ndc.y),
+        float2(u.ndc.x, u.ndc.w),
+        float2(u.ndc.z, u.ndc.w),
     };
     const float2 uvs[4] = {
-        float2(crop.x, crop.w),
-        float2(crop.z, crop.w),
-        float2(crop.x, crop.y),
-        float2(crop.z, crop.y),
+        float2(u.crop.x, u.crop.w),
+        float2(u.crop.z, u.crop.w),
+        float2(u.crop.x, u.crop.y),
+        float2(u.crop.z, u.crop.y),
+    };
+    const float2 alpha_uvs[4] = {
+        float2(u.alpha_crop.x, u.alpha_crop.w),
+        float2(u.alpha_crop.z, u.alpha_crop.w),
+        float2(u.alpha_crop.x, u.alpha_crop.y),
+        float2(u.alpha_crop.z, u.alpha_crop.y),
     };
     VertexOut out;
     out.position = float4(positions[vid], 0.0, 1.0);
     out.uv = uvs[vid];
+    out.alpha_uv = alpha_uvs[vid];
     return out;
 }
 
@@ -125,7 +156,7 @@ fragment float4 nv12_alpha_fragment(
 ) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float3 rgb = sample_bt709_rgb(in.uv, tex_y, tex_uv);
-    float a = tex_alpha.sample(s, in.uv).r;
+    float a = tex_alpha.sample(s, in.alpha_uv).r;
     return float4(rgb * a, a);
 }
 "#;
@@ -177,6 +208,7 @@ unsafe extern "C" {
     ) -> CVReturn;
 
     fn CVMetalTextureGetTexture(image: *mut c_void) -> Id;
+    fn CVMetalTextureCacheFlush(texture_cache: *mut c_void, options: u64);
 }
 
 #[derive(Debug)]
@@ -586,7 +618,7 @@ impl MetalRenderer {
     pub unsafe fn render_nv12_to_target(
         &self,
         pixel_buffer: &CvPixelBuffer,
-        alpha: Option<&[u8]>,
+        alpha: Option<(&[u8], Option<[u32; 2]>)>,
         target_texture: Id,
         drawable: Id,
         crop: SurfaceRectPx,
@@ -605,12 +637,38 @@ impl MetalRenderer {
             return Err(metal_err("empty CVPixelBuffer"));
         }
 
-        let alpha_tex = match alpha {
-            Some(plane) if !plane.is_empty() => {
-                Some(self.upload_alpha_texture(width, height, plane)?)
+        let (alpha_tex, actual_alpha_dims) = match alpha {
+            Some((plane, alpha_size)) if !plane.is_empty() => {
+                let (alpha_w, alpha_h) = match alpha_size {
+                    Some([aw, ah]) if aw > 0 && ah > 0 => (aw as usize, ah as usize),
+                    _ => (width, height),
+                };
+                if plane.len() >= alpha_w * alpha_h {
+                    (
+                        Some(self.upload_alpha_texture(alpha_w, alpha_h, plane)?),
+                        (alpha_w, alpha_h),
+                    )
+                } else if plane.len() >= width * height {
+                    (
+                        Some(self.upload_alpha_texture(width, height, plane)?),
+                        (width, height),
+                    )
+                } else {
+                    return Err(metal_err(format!(
+                        "alpha plane too small ({} < {}x{})",
+                        plane.len(),
+                        alpha_w,
+                        alpha_h
+                    )));
+                }
             }
-            _ => None,
+            _ => (None, (width, height)),
         };
+
+        let y_w = pixel_buffer.plane_width(0).max(width);
+        let y_h = pixel_buffer.plane_height(0).max(height);
+        let uv_w = pixel_buffer.plane_width(1).max(y_w.div_ceil(2));
+        let uv_h = pixel_buffer.plane_height(1).max(y_h.div_ceil(2));
 
         let mut cv_tex_y: *mut c_void = ptr::null_mut();
         let mut cv_tex_uv: *mut c_void = ptr::null_mut();
@@ -622,8 +680,8 @@ impl MetalRenderer {
                 pixel_buffer.as_raw(),
                 ptr::null(),
                 MTL_PIXEL_FORMAT_R8_UNORM,
-                width,
-                height,
+                y_w,
+                y_h,
                 0,
                 &mut cv_tex_y,
             );
@@ -634,8 +692,8 @@ impl MetalRenderer {
                     pixel_buffer.as_raw(),
                     ptr::null(),
                     MTL_PIXEL_FORMAT_RG8_UNORM,
-                    width / 2,
-                    height / 2,
+                    uv_w,
+                    uv_h,
                     1,
                     &mut cv_tex_uv,
                 )
@@ -667,20 +725,74 @@ impl MetalRenderer {
             )
         };
 
-        let crop_uv: [f32; 4] = if crop.is_empty() {
-            [0.0, 0.0, 1.0, 1.0]
+        let (crop_uv, alpha_crop_uv, src_size): ([f32; 4], [f32; 4], [u32; 2]) = if crop.is_empty()
+        {
+            (
+                [0.0, 0.0, 1.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [width as u32, height as u32],
+            )
         } else {
-            let wf = width as f32;
-            let hf = height as f32;
-            [
-                (crop.left as f32 / wf).clamp(0.0, 1.0),
-                (crop.top as f32 / hf).clamp(0.0, 1.0),
-                (crop.right as f32 / wf).clamp(0.0, 1.0),
-                (crop.bottom as f32 / hf).clamp(0.0, 1.0),
-            ]
+            let wf = y_w as f32;
+            let hf = y_h as f32;
+            let awf = actual_alpha_dims.0 as f32;
+            let ahf = actual_alpha_dims.1 as f32;
+            (
+                [
+                    (crop.left as f32 / wf).clamp(0.0, 1.0),
+                    (crop.top as f32 / hf).clamp(0.0, 1.0),
+                    (crop.right as f32 / wf).clamp(0.0, 1.0),
+                    (crop.bottom as f32 / hf).clamp(0.0, 1.0),
+                ],
+                [
+                    (crop.left as f32 / awf).clamp(0.0, 1.0),
+                    (crop.top as f32 / ahf).clamp(0.0, 1.0),
+                    (crop.right as f32 / awf).clamp(0.0, 1.0),
+                    (crop.bottom as f32 / ahf).clamp(0.0, 1.0),
+                ],
+                [
+                    crop.right.saturating_sub(crop.left).max(1) as u32,
+                    crop.bottom.saturating_sub(crop.top).max(1) as u32,
+                ],
+            )
         };
 
-        // SAFETY: Encode a single full-quad triangle-strip render pass into `target_texture`.
+        // Preserve source aspect ratio inside `target_texture` using the exact same
+        // centered `viewport::fit_rect` geometry used by pointer coordinate mapping.
+        // SAFETY: Read-only `width`/`height` queries on a live `id<MTLTexture>`.
+        let (target_w, target_h) = unsafe {
+            let get_dim: unsafe extern "C" fn(Id, Sel) -> NSUInteger =
+                transmute(objc_msgSend as *const ());
+            (
+                get_dim(target_texture, sel(c"width")) as u32,
+                get_dim(target_texture, sel(c"height")) as u32,
+            )
+        };
+        let ndc_rect = if target_w > 0 && target_h > 0 {
+            let [ox, oy, fw, fh] =
+                anyremote_client_core::viewport::fit_rect(src_size, [target_w, target_h]);
+            if fw > 0 && fh > 0 {
+                let tw = target_w as f32;
+                let th = target_h as f32;
+                [
+                    -1.0 + 2.0 * (ox as f32 / tw),
+                    1.0 - 2.0 * ((oy + fh) as f32 / th),
+                    -1.0 + 2.0 * ((ox + fw) as f32 / tw),
+                    1.0 - 2.0 * (oy as f32 / th),
+                ]
+            } else {
+                [-1.0, -1.0, 1.0, 1.0]
+            }
+        } else {
+            [-1.0, -1.0, 1.0, 1.0]
+        };
+        let quad = QuadUniforms {
+            crop: crop_uv,
+            alpha_crop: alpha_crop_uv,
+            ndc: ndc_rect,
+        };
+
+        // SAFETY: Encode a single centered aspect-fit quad render pass into `target_texture`.
         let encode_result: Result<(), PlatformError> = unsafe {
             let cmd_buf = msg_0(self.queue.as_ptr(), sel(c"commandBuffer"));
             if cmd_buf.is_null() {
@@ -695,8 +807,20 @@ impl MetalRenderer {
                     transmute(objc_msgSend as *const ());
                 let att0 = get_idx(attachments, sel(c"objectAtIndexedSubscript:"), 0);
                 msg_void_1_id(att0, sel(c"setTexture:"), target_texture);
-                msg_void_1_usize(att0, sel(c"setLoadAction:"), MTL_LOAD_ACTION_DONT_CARE);
+                msg_void_1_usize(att0, sel(c"setLoadAction:"), MTL_LOAD_ACTION_CLEAR);
                 msg_void_1_usize(att0, sel(c"setStoreAction:"), MTL_STORE_ACTION_STORE);
+                let set_clear: unsafe extern "C" fn(Id, Sel, MTLClearColor) =
+                    transmute(objc_msgSend as *const ());
+                set_clear(
+                    att0,
+                    sel(c"setClearColor:"),
+                    MTLClearColor {
+                        red: 0.0,
+                        green: 0.0,
+                        blue: 0.0,
+                        alpha: if alpha_tex.is_some() { 0.0 } else { 1.0 },
+                    },
+                );
 
                 let encoder = msg_1_id(cmd_buf, sel(c"renderCommandEncoderWithDescriptor:"), pass);
                 if encoder.is_null() {
@@ -720,8 +844,8 @@ impl MetalRenderer {
                     set_vbytes(
                         encoder,
                         sel(c"setVertexBytes:length:atIndex:"),
-                        crop_uv.as_ptr().cast(),
-                        std::mem::size_of::<[f32; 4]>(),
+                        (&quad as *const QuadUniforms).cast(),
+                        std::mem::size_of::<QuadUniforms>(),
                         0,
                     );
                     let set_ftex: unsafe extern "C" fn(Id, Sel, Id, NSUInteger) =
@@ -759,10 +883,12 @@ impl MetalRenderer {
             }
         };
 
-        // SAFETY: Release CVMetalTexture wrappers after Metal command buffer submission.
+        // SAFETY: Release CVMetalTexture wrappers after Metal command buffer submission
+        // and flush expired cache wrappers so IOSurfaces recycle promptly.
         unsafe {
             CFRelease(cv_tex_y.cast());
             CFRelease(cv_tex_uv.cast());
+            CVMetalTextureCacheFlush(self.cache.0.as_ptr(), 0);
         }
         encode_result
     }
@@ -783,7 +909,7 @@ impl MetalRenderer {
         unsafe {
             self.render_nv12_to_target(
                 pixel_buffer,
-                alpha,
+                alpha.map(|plane| (plane, None)),
                 target_texture,
                 ptr::null_mut(),
                 crop,
@@ -840,6 +966,8 @@ impl MetalRenderer {
 pub struct MetalLayerSurface {
     layer: ObjcObject,
     renderer: MetalRenderer,
+    last_drawable_size: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    last_scale_bits: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MetalLayerSurface {
@@ -858,7 +986,12 @@ impl MetalLayerSurface {
         }
         .ok_or_else(|| metal_err("failed to allocate CAMetalLayer"))?;
 
-        let surface = Self { layer, renderer };
+        let surface = Self {
+            layer,
+            renderer,
+            last_drawable_size: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_scale_bits: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
         surface.configure(width, height, opaque);
         Ok(surface)
     }
@@ -878,7 +1011,12 @@ impl MetalLayerSurface {
         // SAFETY: Caller guarantees `raw_layer` is a valid `CAMetalLayer *`.
         let layer = unsafe { ObjcObject::from_retained(raw_layer) }
             .ok_or_else(|| PlatformError::SurfaceLost("null CAMetalLayer".into()))?;
-        let surface = Self { layer, renderer };
+        let surface = Self {
+            layer,
+            renderer,
+            last_drawable_size: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_scale_bits: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
         surface.configure(width, height, opaque);
         Ok(surface)
     }
@@ -910,9 +1048,19 @@ impl MetalLayerSurface {
     }
 
     pub fn set_drawable_size(&self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let packed = (u64::from(w) << 32) | u64::from(h);
+        if self
+            .last_drawable_size
+            .swap(packed, std::sync::atomic::Ordering::AcqRel)
+            == packed
+        {
+            return;
+        }
         let size = CGSize {
-            width: f64::from(width.max(1)),
-            height: f64::from(height.max(1)),
+            width: f64::from(w),
+            height: f64::from(h),
         };
         // SAFETY: `setDrawableSize:` takes a `CGSize` by value on macOS ARM64/x86_64.
         unsafe {
@@ -927,6 +1075,14 @@ impl MetalLayerSurface {
         } else {
             1.0
         };
+        let bits = clamped.to_bits();
+        if self
+            .last_scale_bits
+            .swap(bits, std::sync::atomic::Ordering::AcqRel)
+            == bits
+        {
+            return;
+        }
         // SAFETY: `setContentsScale:` takes `CGFloat` (`f64` on 64-bit macOS).
         unsafe {
             let f: unsafe extern "C" fn(Id, Sel, f64) = transmute(objc_msgSend as *const ());
@@ -944,6 +1100,7 @@ impl MetalLayerSurface {
         &self,
         pixel_buffer: &CvPixelBuffer,
         alpha: Option<&[u8]>,
+        alpha_size: Option<[u32; 2]>,
         crop: SurfaceRectPx,
     ) -> Result<PresentOutcome, PlatformError> {
         let _pool = AutoreleasePool::push();
@@ -959,7 +1116,7 @@ impl MetalLayerSurface {
         unsafe {
             self.renderer.render_nv12_to_target(
                 pixel_buffer,
-                alpha,
+                alpha.map(|plane| (plane, alpha_size)),
                 texture,
                 drawable,
                 crop,
@@ -1071,11 +1228,125 @@ mod tests {
             .expect("CAMetalLayer allocated and configured");
         let nv12 = create_test_nv12_pixel_buffer(128, 128).expect("NV12 pixel buffer");
         let outcome = layer_surface
-            .present_nv12(&nv12, None, SurfaceRectPx::new(0, 0, 128, 128))
+            .present_nv12(&nv12, None, None, SurfaceRectPx::new(0, 0, 128, 128))
             .expect("non-blocking CAMetalLayer presentation succeeded");
         assert!(matches!(
             outcome,
             PresentOutcome::Presented { .. } | PresentOutcome::Busy { .. }
         ));
+    }
+
+    #[test]
+    fn metal_preserves_aspect_ratio_with_centered_letterbox_and_pillarbox_on_real_gpu() {
+        let renderer = MetalRenderer::new().expect("real Metal GPU device available on macOS");
+        let nv12 = create_test_nv12_pixel_buffer(64, 64).expect("64x64 white NV12 buffer");
+
+        // 1. Pillarboxed: 64x64 source into 128x64 wide target -> image occupies x=[32..96].
+        let wide = renderer
+            .create_offscreen_bgra_texture(128, 64)
+            .expect("128x64 target");
+        // SAFETY: `wide` is a valid shared BGRA8Unorm render-target MTLTexture.
+        unsafe {
+            renderer
+                .render_nv12_to_texture(
+                    &nv12,
+                    None,
+                    wide.as_ptr(),
+                    SurfaceRectPx::new(0, 0, 64, 64),
+                    true,
+                )
+                .expect("pillarbox GPU render pass succeeded");
+        }
+        let wide_px = read_bgra_pixels(&wide, 128, 64);
+        let at_wide = |x: usize, y: usize| -> &[u8] {
+            let idx = (y * 128 + x) * 4;
+            &wide_px[idx..idx + 4]
+        };
+        assert_eq!(
+            at_wide(10, 32),
+            &[0, 0, 0, 255],
+            "left pillarbox bar must be black"
+        );
+        assert!(
+            at_wide(64, 32)[0] >= 253 && at_wide(64, 32)[3] == 255,
+            "center of pillarboxed video must be white, got {:?}",
+            at_wide(64, 32)
+        );
+        assert_eq!(
+            at_wide(118, 32),
+            &[0, 0, 0, 255],
+            "right pillarbox bar must be black"
+        );
+
+        // 2. Letterboxed: 64x64 source into 64x128 tall target -> image occupies y=[32..96].
+        let tall = renderer
+            .create_offscreen_bgra_texture(64, 128)
+            .expect("64x128 target");
+        // SAFETY: `tall` is a valid shared BGRA8Unorm render-target MTLTexture.
+        unsafe {
+            renderer
+                .render_nv12_to_texture(
+                    &nv12,
+                    None,
+                    tall.as_ptr(),
+                    SurfaceRectPx::new(0, 0, 64, 64),
+                    true,
+                )
+                .expect("letterbox GPU render pass succeeded");
+        }
+        let tall_px = read_bgra_pixels(&tall, 64, 128);
+        let at_tall = |x: usize, y: usize| -> &[u8] {
+            let idx = (y * 64 + x) * 4;
+            &tall_px[idx..idx + 4]
+        };
+        assert_eq!(
+            at_tall(32, 10),
+            &[0, 0, 0, 255],
+            "top letterbox bar must be black"
+        );
+        assert!(
+            at_tall(32, 64)[0] >= 253 && at_tall(32, 64)[3] == 255,
+            "center of letterboxed video must be white, got {:?}",
+            at_tall(32, 64)
+        );
+        assert_eq!(
+            at_tall(32, 118),
+            &[0, 0, 0, 255],
+            "bottom letterbox bar must be black"
+        );
+    }
+
+    #[test]
+    fn metal_renders_padded_nv12_with_smaller_visible_alpha_plane_accurately() {
+        let renderer = MetalRenderer::new().expect("real Metal GPU device available on macOS");
+        // Coded NV12 is padded to 80x64 (e.g. H.264/HEVC macroblock alignment),
+        // while visible window size (and R8 alpha plane) is odd 63x51.
+        let nv12 = create_test_nv12_pixel_buffer(80, 64).expect("80x64 padded NV12 buffer");
+        let target = renderer
+            .create_offscreen_bgra_texture(63, 51)
+            .expect("63x51 offscreen target");
+        let visible_alpha = vec![128u8; 63 * 51];
+        // SAFETY: `target` is a valid shared BGRA8Unorm render-target MTLTexture.
+        unsafe {
+            renderer
+                .render_nv12_to_target(
+                    &nv12,
+                    Some((&visible_alpha, Some([63, 51]))),
+                    target.as_ptr(),
+                    ptr::null_mut(),
+                    SurfaceRectPx::new(0, 0, 63, 51),
+                    true,
+                )
+                .expect("padded NV12 + smaller visible alpha plane must render cleanly");
+        }
+        let px = read_bgra_pixels(&target, 63, 51);
+        let center = (25 * 63 + 31) * 4;
+        for (ch, &val) in px[center..center + 4].iter().enumerate() {
+            assert!(
+                (125..=131).contains(&val),
+                "channel {ch} expected premultiplied ~128, got {:?}",
+                &px[center..center + 4]
+            );
+        }
     }
 }
