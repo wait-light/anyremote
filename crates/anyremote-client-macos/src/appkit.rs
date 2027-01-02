@@ -33,6 +33,8 @@ const NS_WINDOW_STYLE_MASK_TITLED: NSUInteger = 1 << 0;
 const NS_WINDOW_STYLE_MASK_CLOSABLE: NSUInteger = 1 << 1;
 const NS_WINDOW_STYLE_MASK_MINIATURIZABLE: NSUInteger = 1 << 2;
 const NS_WINDOW_STYLE_MASK_RESIZABLE: NSUInteger = 1 << 3;
+const NS_WINDOW_STYLE_MASK_FULL_SCREEN: NSUInteger = 1 << 14;
+const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY: NSUInteger = 1 << 7;
 const NS_BACKING_STORE_BUFFERED: NSUInteger = 2;
 
 const NS_NORMAL_WINDOW_LEVEL: NSInteger = 0;
@@ -360,6 +362,18 @@ impl AppKitWindow {
         unsafe {
             msg_void_1_bool(window.as_ptr(), sel(c"setReleasedWhenClosed:"), false);
             msg_void_1_isize(window.as_ptr(), sel(c"setLevel:"), window_level_for(spec));
+            if matches!(
+                spec.kind,
+                SurfaceKind::Independent | SurfaceKind::FullDesktop
+            ) {
+                let set_cb: unsafe extern "C" fn(Id, Sel, NSUInteger) =
+                    transmute(objc_msgSend as *const ());
+                set_cb(
+                    window.as_ptr(),
+                    sel(c"setCollectionBehavior:"),
+                    NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY,
+                );
+            }
             if spec.alpha_composed {
                 msg_void_1_bool(window.as_ptr(), sel(c"setOpaque:"), false);
                 let clear = msg_0(cls(c"NSColor") as Id, sel(c"clearColor"));
@@ -450,6 +464,34 @@ impl AppKitWindow {
             msg_void_1_id(
                 self.window.as_ptr(),
                 sel(c"makeKeyAndOrderFront:"),
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    /// Returns `true` if this `NSWindow` currently occupies a native macOS Fullscreen Space.
+    pub fn is_full_screen(&self) -> bool {
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Read-only `styleMask` query on live `NSWindow`.
+        unsafe {
+            let style_fn: unsafe extern "C" fn(Id, Sel) -> NSUInteger =
+                transmute(objc_msgSend as *const ());
+            (style_fn(self.window.as_ptr(), sel(c"styleMask")) & NS_WINDOW_STYLE_MASK_FULL_SCREEN)
+                != 0
+        }
+    }
+
+    /// Enters or exits a dedicated native macOS Fullscreen Space (`toggleFullScreen:`).
+    pub fn set_full_screen(&self, enabled: bool) {
+        if self.is_full_screen() == enabled {
+            return;
+        }
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Standard AppKit `toggleFullScreen:` invocation on the main thread.
+        unsafe {
+            msg_void_1_id(
+                self.window.as_ptr(),
+                sel(c"toggleFullScreen:"),
                 ptr::null_mut(),
             );
         }

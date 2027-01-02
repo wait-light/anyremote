@@ -69,6 +69,8 @@ pub struct MacEmbeddedDirectory {
     pub windows: Vec<WindowInfo>,
     pub displays: Vec<DisplayInfo>,
     pub launchers: Vec<LauncherInfo>,
+    pub launcher_icons: bool,
+    pub app_search: bool,
     pub attachments: Vec<Attachment>,
     pub mapped_window: Option<u64>,
     pub mapped_display: Option<u64>,
@@ -94,6 +96,8 @@ impl MacEmbeddedDirectory {
             windows: core.windows.clone(),
             displays: core.displays.clone(),
             launchers: core.launchers.clone(),
+            launcher_icons: core.launcher_icons,
+            app_search: core.app_search,
             attachments,
             mapped_window: core.attachment.as_ref().and_then(|a| a.target.window_id()),
             mapped_display: core.attachment.as_ref().and_then(|a| match a.target {
@@ -127,10 +131,38 @@ enum RuntimeIntent {
     Disconnect,
     OpenWindow(u64),
     OpenDisplay(u64),
-    Launch { launcher_id: String },
-    CloseApp { app_id: u64 },
+    Launch {
+        launcher_id: String,
+    },
+    CloseApp {
+        app_id: u64,
+    },
+    CloseWindow {
+        window_id: u64,
+    },
+    RequestWindowClose {
+        attachment: u64,
+    },
+    SetWindowMode {
+        attachment: u64,
+        action: anyremote_session::WindowModeAction,
+    },
+    ReadWindowAsset {
+        window_id: u64,
+        kind: anyremote_session::WindowAssetKind,
+        reply: tokio::sync::oneshot::Sender<Result<anyremote_session::WindowAsset>>,
+    },
+    ReadLauncherIcon {
+        launcher_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<Option<anyremote_session::WindowBitmap>>>,
+    },
+    SearchApplications {
+        query: String,
+        reply: tokio::sync::oneshot::Sender<Result<(Vec<LauncherInfo>, bool)>>,
+    },
     ViewEvent(MacViewEvent),
     PublishClipboard(ClipboardOffer),
+    SendFiles(Vec<std::path::PathBuf>),
     SetMicrophone(bool),
     SetSystemKeyGrab(bool),
     Shutdown,
@@ -217,6 +249,69 @@ impl MacEmbeddedClient {
 
     pub fn close_app(&self, app_id: u64) -> Result<()> {
         self.send(RuntimeIntent::CloseApp { app_id })
+    }
+
+    pub fn close_window(&self, window_id: u64) -> Result<()> {
+        self.send(RuntimeIntent::CloseWindow { window_id })
+    }
+
+    pub fn request_window_close(&self, attachment: u64) -> Result<()> {
+        self.send(RuntimeIntent::RequestWindowClose { attachment })
+    }
+
+    pub fn set_window_mode(
+        &self,
+        attachment: u64,
+        action: anyremote_session::WindowModeAction,
+    ) -> Result<()> {
+        self.send(RuntimeIntent::SetWindowMode { attachment, action })
+    }
+
+    pub async fn read_window_asset(
+        &self,
+        window_id: u64,
+        kind: anyremote_session::WindowAssetKind,
+    ) -> Result<anyremote_session::WindowAsset> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send(RuntimeIntent::ReadWindowAsset {
+            window_id,
+            kind,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(8), rx)
+            .await
+            .map_err(|_| anyhow::anyhow!("read_window_asset timed out"))?
+            .map_err(|_| anyhow::anyhow!("client runtime closed"))?
+    }
+
+    pub async fn read_launcher_icon(
+        &self,
+        launcher_id: String,
+    ) -> Result<Option<anyremote_session::WindowBitmap>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send(RuntimeIntent::ReadLauncherIcon {
+            launcher_id,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(8), rx)
+            .await
+            .map_err(|_| anyhow::anyhow!("read_launcher_icon timed out"))?
+            .map_err(|_| anyhow::anyhow!("client runtime closed"))?
+    }
+
+    pub async fn search_applications(&self, query: String) -> Result<(Vec<LauncherInfo>, bool)> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send(RuntimeIntent::SearchApplications { query, reply: tx })?;
+        tokio::time::timeout(Duration::from_secs(8), rx)
+            .await
+            .map_err(|_| anyhow::anyhow!("search_applications timed out"))?
+            .map_err(|_| anyhow::anyhow!("client runtime closed"))?
+    }
+
+    /// Offers local filesystem paths (e.g. from Finder drag-and-drop) to the remote
+    /// host over the `ARC1` clipboard file-streaming channel.
+    pub fn send_dropped_files(&self, paths: Vec<std::path::PathBuf>) -> Result<()> {
+        self.send(RuntimeIntent::SendFiles(paths))
     }
 
     /// Forwards a native AppKit view event (keyboard, pointer, precision scroll, IME)
@@ -646,6 +741,10 @@ async fn run_client_loop(
     let mut opus_dec = MacOpusDecoder::new().ok();
     let mut clipboard = MacClipboardBackend::new();
     let mut local_input = crate::input::MacInputAdapter::new(config.modifier_policy);
+    let (grab_key_tx, mut grab_key_rx) = mpsc::channel::<(u16, bool)>(64);
+    local_input.set_grab_key_listener(move |keycode, down| {
+        let _ = grab_key_tx.try_send((keycode, down));
+    });
     let _ = mic_tx;
 
     let (server_ev_tx, mut server_ev_rx) = mpsc::channel::<ServerEvent>(128);
@@ -655,6 +754,18 @@ async fn run_client_loop(
     let mut active_ctrl_tx: Option<mpsc::Sender<ControlRequest>> = None;
     let mut active_input_tx: Option<mpsc::Sender<InputRequest>> = None;
     let mut active_conn_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut pending_assets: std::collections::HashMap<
+        u64,
+        tokio::sync::oneshot::Sender<Result<anyremote_session::WindowAsset>>,
+    > = std::collections::HashMap::new();
+    let mut pending_launcher_icons: std::collections::HashMap<
+        u64,
+        tokio::sync::oneshot::Sender<Result<Option<anyremote_session::WindowBitmap>>>,
+    > = std::collections::HashMap::new();
+    type PendingSearchReply = tokio::sync::oneshot::Sender<Result<(Vec<LauncherInfo>, bool)>>;
+    let mut pending_searches: std::collections::HashMap<u64, PendingSearchReply> =
+        std::collections::HashMap::new();
+    let mut window_mode_gen = 1u64;
     // Keep out-of-band request IDs disjoint from `ClientCore`'s internal low
     // request IDs (1, 2, 3...) used for `ListWindows`, `ListDisplays`, `ListApps`, etc.
     let mut next_req_id = 1_000_000u64;
@@ -667,6 +778,19 @@ async fn run_client_loop(
 
     while alive.load(Ordering::Acquire) {
         tokio::select! {
+            Some((keycode, down)) = grab_key_rx.recv() => {
+                let ev = MacViewEvent::Key {
+                    surface: crate::window::MacSurfaceId::new(0),
+                    keycode,
+                    physical: crate::keymap::macos_keycode_to_hid(keycode),
+                    down,
+                    repeat: false,
+                };
+                if let Some(normalized) = translate_view_event(config.modifier_policy, ev) {
+                    let _ = input_bridge.on_event(&mut core, normalized, Instant::now());
+                    drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
+                }
+            }
             Some(header) = frame_header_rx.recv() => {
                 if let Err(err) = input_bridge.on_frame(&mut core, header, Instant::now()) {
                     eprintln!("[anyremote-client-macos] input_bridge on_frame error: {err:#}");
@@ -855,7 +979,144 @@ async fn run_client_loop(
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
                         publish(&core);
                     }
+                    RuntimeIntent::CloseWindow { window_id } => {
+                        if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            if let Some(req_id) = RequestId::new(id) {
+                                let _ = ctrl_tx.try_send(ControlRequest {
+                                    id: req_id,
+                                    command: Command::CloseWindow { window_id },
+                                });
+                            }
+                        }
+                    }
+                    RuntimeIntent::RequestWindowClose { attachment } => {
+                        if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            if let Some(req_id) = RequestId::new(id) {
+                                let _ = ctrl_tx.try_send(ControlRequest {
+                                    id: req_id,
+                                    command: Command::RequestWindowClose { attachment },
+                                });
+                            }
+                        }
+                    }
+                    RuntimeIntent::SetWindowMode { attachment, action } => {
+                        if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            let generation = window_mode_gen;
+                            window_mode_gen = window_mode_gen.wrapping_add(1).max(1);
+                            if let Some(req_id) = RequestId::new(id) {
+                                let _ = ctrl_tx.try_send(ControlRequest {
+                                    id: req_id,
+                                    command: Command::SetWindowMode {
+                                        attachment,
+                                        generation,
+                                        action,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    RuntimeIntent::ReadWindowAsset {
+                        window_id,
+                        kind,
+                        reply,
+                    } => {
+                        if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            if let Some(req_id) = RequestId::new(id) {
+                                pending_assets.insert(id, reply);
+                                if ctrl_tx
+                                    .try_send(ControlRequest {
+                                        id: req_id,
+                                        command: Command::ReadWindowAsset { window_id, kind },
+                                    })
+                                    .is_err()
+                                    && let Some(tx) = pending_assets.remove(&id)
+                                {
+                                    let _ = tx.send(Err(anyhow::anyhow!("control queue full")));
+                                }
+                            } else {
+                                let _ = reply.send(Err(anyhow::anyhow!("invalid request id")));
+                            }
+                        } else {
+                            let _ = reply.send(Err(anyhow::anyhow!("not connected")));
+                        }
+                    }
+                    RuntimeIntent::ReadLauncherIcon { launcher_id, reply } => {
+                        if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            if let Some(req_id) = RequestId::new(id) {
+                                pending_launcher_icons.insert(id, reply);
+                                if ctrl_tx
+                                    .try_send(ControlRequest {
+                                        id: req_id,
+                                        command: Command::ReadLauncherIcon { launcher_id },
+                                    })
+                                    .is_err()
+                                    && let Some(tx) = pending_launcher_icons.remove(&id)
+                                {
+                                    let _ = tx.send(Err(anyhow::anyhow!("control queue full")));
+                                }
+                            } else {
+                                let _ = reply.send(Err(anyhow::anyhow!("invalid request id")));
+                            }
+                        } else {
+                            let _ = reply.send(Err(anyhow::anyhow!("not connected")));
+                        }
+                    }
+                    RuntimeIntent::SearchApplications { query, reply } => {
+                        if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            if let Some(req_id) = RequestId::new(id) {
+                                pending_searches.insert(id, reply);
+                                if ctrl_tx
+                                    .try_send(ControlRequest {
+                                        id: req_id,
+                                        command: Command::SearchApplications { query },
+                                    })
+                                    .is_err()
+                                    && let Some(tx) = pending_searches.remove(&id)
+                                {
+                                    let _ = tx.send(Err(anyhow::anyhow!("control queue full")));
+                                }
+                            } else {
+                                let _ = reply.send(Err(anyhow::anyhow!("invalid request id")));
+                            }
+                        } else {
+                            let _ = reply.send(Err(anyhow::anyhow!("not connected")));
+                        }
+                    }
+                    RuntimeIntent::SendFiles(paths) => {
+                        if !paths.is_empty() {
+                            // Publish dropped local file URLs to the pasteboard so the
+                            // active `ARC1` clipboard offer stream automatically shares
+                            // them with the remote host for immediate paste/drop.
+                            let _ = clipboard.write_local_file_paths(&paths);
+                        }
+                    }
                     RuntimeIntent::ViewEvent(view_event) => {
+                        if matches!(view_event, MacViewEvent::CloseRequested { .. })
+                            && let Some(att) = core.attachment.as_ref()
+                            && att.target.window_id().is_some()
+                            && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
+                        {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            if let Some(req_id) = RequestId::new(id) {
+                                let _ = ctrl_tx.try_send(ControlRequest {
+                                    id: req_id,
+                                    command: Command::RequestWindowClose { attachment: att.id },
+                                });
+                            }
+                        }
                         if let Some(normalized) =
                             translate_view_event(config.modifier_policy, view_event)
                             && let Err(err) =
@@ -990,6 +1251,52 @@ async fn run_client_loop(
                 if let ServerEvent::CursorChanged { ref shape, .. } = event {
                     on_event(MacEmbeddedEvent::CursorChanged(shape.clone()));
                 }
+                match &event {
+                    ServerEvent::WindowAsset {
+                        request_id, asset, ..
+                    } => {
+                        if let Some(tx) = pending_assets.remove(&request_id.get()) {
+                            let _ = tx.send(Ok(asset.clone()));
+                            continue;
+                        }
+                    }
+                    ServerEvent::LauncherIcon {
+                        request_id, image, ..
+                    } => {
+                        if let Some(tx) = pending_launcher_icons.remove(&request_id.get()) {
+                            let _ = tx.send(Ok(image.clone()));
+                            continue;
+                        }
+                    }
+                    ServerEvent::ApplicationSearchResults {
+                        request_id,
+                        applications,
+                        truncated,
+                    } => {
+                        if let Some(tx) = pending_searches.remove(&request_id.get()) {
+                            let _ = tx.send(Ok((applications.clone(), *truncated)));
+                            continue;
+                        }
+                    }
+                    ServerEvent::Error {
+                        request_id, error, ..
+                    } => {
+                        let id = request_id.get();
+                        if let Some(tx) = pending_assets.remove(&id) {
+                            let _ = tx.send(Err(anyhow::anyhow!("{}", error.message)));
+                            continue;
+                        }
+                        if let Some(tx) = pending_launcher_icons.remove(&id) {
+                            let _ = tx.send(Err(anyhow::anyhow!("{}", error.message)));
+                            continue;
+                        }
+                        if let Some(tx) = pending_searches.remove(&id) {
+                            let _ = tx.send(Err(anyhow::anyhow!("{}", error.message)));
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
                 let ev_diag = event.diagnostic();
                 let now = Instant::now();
                 if let Err(err) = core.server(event, now) {
@@ -1102,7 +1409,8 @@ fn translate_view_event(policy: ModifierPolicy, event: MacViewEvent) -> Option<V
         }),
         MacViewEvent::ImePreedit { .. }
         | MacViewEvent::ImeCancel { .. }
-        | MacViewEvent::CloseRequested { .. } => None,
+        | MacViewEvent::CloseRequested { .. }
+        | MacViewEvent::FilesDropped { .. } => None,
     }
 }
 

@@ -143,6 +143,31 @@ impl MacWindowHost {
             .map(crate::appkit::AppKitWindow::metal_layer)
     }
 
+    /// Enters or exits a dedicated native macOS Fullscreen Space for `id`.
+    #[cfg(target_os = "macos")]
+    pub fn set_surface_full_screen(
+        &mut self,
+        id: MacSurfaceId,
+        enabled: bool,
+    ) -> Result<(), PlatformError> {
+        let record = self.surfaces.get(&id).ok_or_else(|| {
+            PlatformError::SurfaceLost("cannot toggle fullscreen on destroyed macOS surface".into())
+        })?;
+        if let Some(native) = &record.native {
+            native.set_full_screen(enabled);
+        }
+        Ok(())
+    }
+
+    /// Returns whether `id` is currently in a native macOS Fullscreen Space.
+    #[cfg(target_os = "macos")]
+    pub fn is_surface_full_screen(&self, id: MacSurfaceId) -> bool {
+        self.surfaces
+            .get(&id)
+            .and_then(|r| r.native.as_ref())
+            .is_some_and(crate::appkit::AppKitWindow::is_full_screen)
+    }
+
     pub const fn focused_surface(&self) -> Option<MacSurfaceId> {
         self.focused
     }

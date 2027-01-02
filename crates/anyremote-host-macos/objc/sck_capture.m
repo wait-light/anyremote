@@ -130,7 +130,50 @@ void *anyremote_sck_start(
                 if (matchedWindow == nil) {
                     return NULL;
                 }
-                filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:matchedWindow];
+                // Check if this application currently owns any elevated visible popup/sheet
+                // windows on the same display. If so, capture the application family on that
+                // display (excluding other layer-0 main windows) so popups/menus remain visible;
+                // otherwise use `initWithDesktopIndependentWindow:` for zero-shadow 1:1 capture.
+                SCRunningApplication *ownerApp = matchedWindow.owningApplication;
+                BOOL hasActivePopup = NO;
+                NSMutableArray<SCWindow *> *exceptWindows = [NSMutableArray array];
+                if (ownerApp != nil) {
+                    for (SCWindow *w in contentOut.windows) {
+                        if (w.owningApplication.processID != ownerApp.processID) {
+                            continue;
+                        }
+                        if (w.windowID == matchedWindow.windowID) {
+                            continue;
+                        }
+                        if (w.windowLayer > 0 && w.windowLayer < 1000 && w.isOnScreen &&
+                            w.frame.size.width > 1.0 && w.frame.size.height > 1.0) {
+                            hasActivePopup = YES;
+                        } else if (w.windowLayer == 0) {
+                            [exceptWindows addObject:w];
+                        }
+                    }
+                }
+                SCDisplay *ownerDisplay = nil;
+                if (hasActivePopup) {
+                    CGPoint center = CGPointMake(
+                        CGRectGetMidX(matchedWindow.frame),
+                        CGRectGetMidY(matchedWindow.frame)
+                    );
+                    for (SCDisplay *d in contentOut.displays) {
+                        if (CGRectContainsPoint(d.frame, center)) {
+                            ownerDisplay = d;
+                            break;
+                        }
+                    }
+                }
+                if (hasActivePopup && ownerApp != nil && ownerDisplay != nil) {
+                    filter = [[SCContentFilter alloc]
+                             initWithDisplay:ownerDisplay
+                       includingApplications:@[ownerApp]
+                            exceptingWindows:exceptWindows];
+                } else {
+                    filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:matchedWindow];
+                }
             } else {
                 SCDisplay *matchedDisplay = nil;
                 for (SCDisplay *d in contentOut.displays) {

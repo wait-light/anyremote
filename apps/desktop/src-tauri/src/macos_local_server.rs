@@ -28,6 +28,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:24946";
 const SERVER_CONFIG_FILE: &str = "server-config.json";
 const SERVER_IDENTITY_FILE: &str = "server-identity.json";
+const LAUNCH_AGENT_LABEL: &str = "com.anyremote.desktop";
 const PAIRING_TTL: Duration = Duration::from_secs(300);
 
 fn default_true() -> bool {
@@ -524,7 +525,7 @@ impl MacLocalServer {
             session_account: config.exclusive_user.clone(),
             status,
             status_detail,
-            auto_start_user_login: false,
+            auto_start_user_login: is_auto_start_enabled(),
             server_fingerprint,
             candidate_addresses,
             active_client_count: live_clients.len(),
@@ -565,6 +566,9 @@ impl MacLocalServer {
         }
         if draft.exclusive_domain.is_some() {
             cfg.exclusive_domain = draft.exclusive_domain;
+        }
+        if let Some(auto_start) = draft.auto_start_user_login {
+            set_auto_start_enabled(auto_start)?;
         }
         self.store_config(&cfg)?;
         if cfg.enabled {
@@ -988,6 +992,115 @@ pub(crate) async fn open_macos_privacy_settings(
     Ok(())
 }
 
+fn launch_agent_plist_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{LAUNCH_AGENT_LABEL}.plist")),
+    )
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_launch_agent_plist(exe_path: &Path) -> String {
+    let exe_escaped = xml_escape(&exe_path.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>
+        <string>--background</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn is_auto_start_enabled_at(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|content| content.contains(LAUNCH_AGENT_LABEL) && content.contains("<true/>"))
+        .unwrap_or(false)
+}
+
+fn is_auto_start_enabled() -> bool {
+    launch_agent_plist_path()
+        .as_deref()
+        .is_some_and(is_auto_start_enabled_at)
+}
+
+fn set_auto_start_enabled_at(path: &Path, exe_path: &Path, enabled: bool) -> Result<(), String> {
+    if enabled {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建 LaunchAgents 目录：{e}"))?;
+        }
+        let plist = render_launch_agent_plist(exe_path);
+        let tmp = path.with_extension("plist.tmp");
+        fs::write(&tmp, plist.as_bytes())
+            .map_err(|e| format!("无法写入登录自启配置：{e}"))?;
+        fs::rename(&tmp, path).map_err(|e| format!("无法保存登录自启配置：{e}"))?;
+    } else if path.exists() {
+        fs::remove_file(path).map_err(|e| format!("无法移除登录自启配置：{e}"))?;
+    }
+    Ok(())
+}
+
+fn set_auto_start_enabled(enabled: bool) -> Result<(), String> {
+    let path = launch_agent_plist_path().ok_or("无法定位当前用户的 LaunchAgents 目录。")?;
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前应用路径：{e}"))?;
+    set_auto_start_enabled_at(&path, &exe, enabled)?;
+    // Best-effort sync with launchd user domain (ignore if running inside CI/sandbox).
+    let uid_output = std::process::Command::new("/usr/bin/id").arg("-u").output();
+    if let Ok(out) = uid_output
+        && out.status.success()
+    {
+        let uid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !uid.is_empty() {
+            let domain = format!("gui/{uid}");
+            if enabled {
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["bootout", &domain, &path.to_string_lossy()])
+                    .output();
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["bootstrap", &domain, &path.to_string_lossy()])
+                    .output();
+            } else {
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["bootout", &format!("{domain}/{LAUNCH_AGENT_LABEL}")])
+                    .output();
+            }
+        }
+    }
+    Ok(())
+}
+
 fn probe_macos_permissions(
     perms: &anyremote_host_core::HostPermissionReport,
 ) -> MacosPermissionsStatus {
@@ -1196,6 +1309,30 @@ mod tests {
         assert!(snap_after_revoke.authorized_clients.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launch_agent_plist_writes_detects_and_removes_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-macos-launchagent-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let plist_path = dir.join("com.anyremote.desktop.plist");
+        let exe_path = PathBuf::from("/Applications/AnyRemote & Co.app/Contents/MacOS/AnyRemote");
+
+        assert!(!is_auto_start_enabled_at(&plist_path));
+        set_auto_start_enabled_at(&plist_path, &exe_path, true).expect("enable autostart");
+        assert!(is_auto_start_enabled_at(&plist_path));
+        let content = fs::read_to_string(&plist_path).expect("read plist");
+        assert!(content.contains("AnyRemote &amp; Co.app"));
+        assert!(content.contains("<string>--background</string>"));
+        assert!(content.contains("<key>RunAtLoad</key>"));
+
+        set_auto_start_enabled_at(&plist_path, &exe_path, false).expect("disable autostart");
+        assert!(!is_auto_start_enabled_at(&plist_path));
+        assert!(!plist_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

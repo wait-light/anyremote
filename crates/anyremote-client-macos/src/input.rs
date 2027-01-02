@@ -105,9 +105,12 @@ mod native {
         unsafe { AXIsProcessTrusted() }
     }
 
+    pub(super) type GrabKeyCallback = Arc<dyn Fn(u16, bool) + Send + Sync>;
+
     struct TapContext {
         tap: *mut c_void,
         active: Arc<AtomicBool>,
+        on_key: Option<GrabKeyCallback>,
     }
 
     fn is_system_shortcut(keycode: i64, flags: u64) -> bool {
@@ -155,8 +158,13 @@ mod native {
             // SAFETY: Valid CGEventRef passed by CoreGraphics.
             let flags = unsafe { CGEventGetFlags(event) };
             if is_system_shortcut(keycode, flags) {
-                // Suppress local macOS handling (Cmd+Tab, Spotlight, Mission Control)
-                // so the focused full-desktop session retains control.
+                // Forward the intercepted shortcut to the remote desktop session while
+                // suppressing local macOS handling (Cmd+Tab, Spotlight, Mission Control).
+                if let Some(cb) = &ctx.on_key
+                    && let Ok(kc) = u16::try_from(keycode)
+                {
+                    cb(kc, event_type == K_CG_EVENT_KEY_DOWN);
+                }
                 return ptr::null_mut();
             }
         }
@@ -182,7 +190,7 @@ mod native {
     }
 
     impl SystemKeyGrabHandle {
-        pub(super) fn start() -> Result<Self, &'static str> {
+        pub(super) fn start(on_key: Option<GrabKeyCallback>) -> Result<Self, &'static str> {
             let active = Arc::new(AtomicBool::new(true));
             let active_bg = active.clone();
             let run_loop_slot: Arc<Mutex<Option<SendRunLoop>>> = Arc::new(Mutex::new(None));
@@ -195,6 +203,7 @@ mod native {
                     let mut ctx = Box::new(TapContext {
                         tap: ptr::null_mut(),
                         active: active_bg,
+                        on_key,
                     });
                     let mask = (1u64 << K_CG_EVENT_KEY_DOWN) | (1u64 << K_CG_EVENT_KEY_UP);
                     // SAFETY: Creates a session-level event tap with our callback and context pointer.
@@ -292,12 +301,23 @@ mod native {
 
 /// macOS local input adapter implementing release-only key reconciliation and
 /// full-desktop system-shortcut grabbing via `CGEventTap`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MacInputAdapter {
     policy: ModifierPolicy,
     system_key_grab: bool,
     #[cfg(target_os = "macos")]
     grab_handle: Option<native::SystemKeyGrabHandle>,
+    #[cfg(target_os = "macos")]
+    grab_callback: Option<native::GrabKeyCallback>,
+}
+
+impl std::fmt::Debug for MacInputAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacInputAdapter")
+            .field("policy", &self.policy)
+            .field("system_key_grab", &self.system_key_grab)
+            .finish()
+    }
 }
 
 impl MacInputAdapter {
@@ -307,6 +327,22 @@ impl MacInputAdapter {
             system_key_grab: false,
             #[cfg(target_os = "macos")]
             grab_handle: None,
+            #[cfg(target_os = "macos")]
+            grab_callback: None,
+        }
+    }
+
+    /// Registers a callback invoked whenever `CGEventTap` intercepts a local
+    /// macOS system shortcut (`Cmd+Tab`, `Cmd+Space`, etc.) so the caller can
+    /// forward the physical key transition directly to the remote host.
+    pub fn set_grab_key_listener(&mut self, cb: impl Fn(u16, bool) + Send + Sync + 'static) {
+        #[cfg(target_os = "macos")]
+        {
+            self.grab_callback = Some(std::sync::Arc::new(cb));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cb;
         }
     }
 
@@ -358,7 +394,7 @@ impl LocalInputAdapter for MacInputAdapter {
                     source: None,
                 });
             }
-            match native::SystemKeyGrabHandle::start() {
+            match native::SystemKeyGrabHandle::start(self.grab_callback.clone()) {
                 Ok(handle) => {
                     self.grab_handle = Some(handle);
                     self.system_key_grab = true;

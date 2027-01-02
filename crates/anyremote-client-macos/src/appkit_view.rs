@@ -103,6 +103,10 @@ pub enum MacViewEvent {
     CloseRequested {
         surface: MacSurfaceId,
     },
+    FilesDropped {
+        surface: MacSurfaceId,
+        paths: Vec<std::path::PathBuf>,
+    },
 }
 
 type ViewEventListener = Arc<dyn Fn(MacViewEvent) + Send + Sync>;
@@ -756,12 +760,89 @@ pub fn anyremote_metal_view_class() -> Class {
                 imp_selected_range as *const c_void,
                 c"{_NSRange=QQ}@:".as_ptr(),
             );
+            class_addMethod(
+                cls,
+                sel(c"draggingEntered:"),
+                imp_dragging_entered as *const c_void,
+                c"Q@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel(c"performDragOperation:"),
+                imp_perform_drag_operation as *const c_void,
+                c"B@:@".as_ptr(),
+            );
 
             objc_registerClassPair(cls);
             cls as usize
         }
     });
     raw as Class
+}
+
+unsafe extern "C" fn imp_dragging_entered(_this: Id, _cmd: Sel, _sender: Id) -> NSUInteger {
+    // NSDragOperationCopy = 1
+    1
+}
+
+unsafe extern "C" fn imp_perform_drag_operation(this: Id, _cmd: Sel, sender: Id) -> u8 {
+    // SAFETY: Standard AppKit `NSDraggingInfo` pasteboard file list extraction.
+    unsafe {
+        let Some(st) = view_state_mut(this) else {
+            return 0;
+        };
+        if sender.is_null() {
+            return 0;
+        }
+        let msg_0: unsafe extern "C" fn(Id, Sel) -> Id = transmute(objc_msgSend as *const ());
+        let msg_1_id: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            transmute(objc_msgSend as *const ());
+        let pb = msg_0(sender, sel(c"draggingPasteboard"));
+        if pb.is_null() {
+            return 0;
+        }
+        let ns_str_cls = objc_getClass(c"NSString".as_ptr()) as Id;
+        let str_from_utf8: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
+            transmute(objc_msgSend as *const ());
+        let ns_type = str_from_utf8(
+            ns_str_cls,
+            sel(c"stringWithUTF8String:"),
+            c"NSFilenamesPboardType".as_ptr(),
+        );
+        let plist = msg_1_id(pb, sel(c"propertyListForType:"), ns_type);
+        if plist.is_null() {
+            return 0;
+        }
+        let count_fn: unsafe extern "C" fn(Id, Sel) -> NSUInteger =
+            transmute(objc_msgSend as *const ());
+        let item_fn: unsafe extern "C" fn(Id, Sel, NSUInteger) -> Id =
+            transmute(objc_msgSend as *const ());
+        let utf8_fn: unsafe extern "C" fn(Id, Sel) -> *const c_char =
+            transmute(objc_msgSend as *const ());
+        let count = count_fn(plist, sel(c"count"));
+        let mut paths = Vec::with_capacity(count.min(256));
+        for i in 0..count.min(256) {
+            let item = item_fn(plist, sel(c"objectAtIndex:"), i);
+            if item.is_null() {
+                continue;
+            }
+            let cstr = utf8_fn(item, sel(c"UTF8String"));
+            if !cstr.is_null()
+                && let Ok(s) = CStr::from_ptr(cstr).to_str()
+                && !s.is_empty()
+            {
+                paths.push(std::path::PathBuf::from(s));
+            }
+        }
+        if paths.is_empty() {
+            return 0;
+        }
+        st.queue.push(MacViewEvent::FilesDropped {
+            surface: st.surface,
+            paths,
+        });
+        1
+    }
 }
 
 /// Allocates and initializes an `AnyRemoteMetalView` attached to `queue`.
@@ -798,6 +879,23 @@ pub unsafe fn create_metal_view(
                 last_modifier_flags: 0,
             });
             *state_slot(view) = Box::into_raw(boxed);
+            // Register for Finder file drag-and-drop (`NSFilenamesPboardType`).
+            let ns_str_cls = objc_getClass(c"NSString".as_ptr()) as Id;
+            let ns_arr_cls = objc_getClass(c"NSArray".as_ptr()) as Id;
+            let str_fn: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
+                transmute(objc_msgSend as *const ());
+            let arr_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                transmute(objc_msgSend as *const ());
+            let reg_fn: unsafe extern "C" fn(Id, Sel, Id) = transmute(objc_msgSend as *const ());
+            let ns_type = str_fn(
+                ns_str_cls,
+                sel(c"stringWithUTF8String:"),
+                c"NSFilenamesPboardType".as_ptr(),
+            );
+            let types = arr_fn(ns_arr_cls, sel(c"arrayWithObject:"), ns_type);
+            if !types.is_null() {
+                reg_fn(view, sel(c"registerForDraggedTypes:"), types);
+            }
         }
         view
     }

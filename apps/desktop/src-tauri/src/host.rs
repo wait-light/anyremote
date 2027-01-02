@@ -748,6 +748,18 @@ pub async fn read_window_asset(
 }
 
 #[tauri::command]
+#[cfg(target_os = "macos")]
+pub async fn read_window_asset(
+    view: WebviewWindow,
+    remotes: tauri::State<'_, crate::macos_remote::MacRemotes>,
+    window_id: String,
+    kind: anyremote_session::WindowAssetKind,
+) -> Result<serde_json::Value, String> {
+    authorize(&view, None)?;
+    remotes.read_window_asset(&window_id, kind).await
+}
+
+#[tauri::command]
 pub async fn run_remote_command(
     view: WebviewWindow,
     host: tauri::State<'_, Host>,
@@ -762,6 +774,13 @@ pub async fn run_remote_command(
             || commands.return_control.as_ref() == Some(&token)
     }) {
         return Err("此操作已不再可用。".into());
+    }
+    #[cfg(target_os = "macos")]
+    if snapshot.mode == "remote" {
+        return view
+            .app_handle()
+            .state::<crate::macos_remote::MacRemotes>()
+            .run_command_by_token(&token);
     }
     #[cfg(windows)]
     if snapshot.mode == "remote" {
@@ -820,6 +839,30 @@ pub async fn launch_remote_application(
         target: remote.launch_application(local, target).await?,
     }
     .encode()
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn search_remote_applications(
+    view: WebviewWindow,
+    remotes: tauri::State<'_, crate::macos_remote::MacRemotes>,
+    scope: String,
+    query: String,
+) -> Result<crate::model::ApplicationSearch, String> {
+    authorize(&view, None)?;
+    remotes.search_applications(&scope, query).await
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn launch_remote_application(
+    view: WebviewWindow,
+    remotes: tauri::State<'_, crate::macos_remote::MacRemotes>,
+    scope: String,
+    target: crate::model::LaunchTarget,
+) -> Result<String, String> {
+    authorize(&view, None)?;
+    remotes.launch_application(&scope, target)
 }
 
 #[tauri::command]
@@ -1241,6 +1284,12 @@ pub async fn close_mapped_window(
     if host.snapshot()?.mode == "remote" {
         let (remote, local) = host.route(&window_id)?;
         return remote.close(local).await;
+    }
+    #[cfg(target_os = "macos")]
+    if host.snapshot()?.mode == "remote" {
+        return app
+            .state::<crate::macos_remote::MacRemotes>()
+            .close_window_by_ui_id(&window_id);
     }
     let _operation = host.operations.lock().await;
     if let Some(window) = app.get_webview_window(&format!("mapped-{window_id}")) {

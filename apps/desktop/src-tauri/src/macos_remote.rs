@@ -7,7 +7,8 @@
 use crate::{
     host::{Host, authorize},
     model::{
-        Application, Backend, Capabilities, Mapping, RemoteDisplay, RemoteWindow, TrayCatalogState,
+        Application, ApplicationSearch, Backend, Capabilities, LaunchEntry, LaunchTarget, Mapping,
+        RemoteCommands, RemoteDisplay, RemoteWindow, TrayCatalogState, WindowThumbnail,
     },
     profiles::{Profile, ProfileDraft, ProfileStore, RemoteAppearance},
 };
@@ -63,6 +64,28 @@ pub(crate) struct InspectedCredential {
     pub suggested_address: Option<String>,
 }
 
+fn encode_rgba_artwork(width: u32, height: u32, rgba: &[u8]) -> Result<serde_json::Value, String> {
+    use base64::Engine as _;
+    use image::ImageEncoder as _;
+
+    let w = std::num::NonZeroU32::new(width).ok_or("无效的图像宽度。")?;
+    let h = std::num::NonZeroU32::new(height).ok_or("无效的图像高度。")?;
+    let mut encoded = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut encoded);
+    encoder
+        .write_image(rgba, w.get(), h.get(), image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    let thumb = WindowThumbnail {
+        url: format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(encoded)
+        ),
+        width: w,
+        height: h,
+    };
+    Ok(serde_json::json!({ "kind": "image", "value": thumb }))
+}
+
 fn local_macos_device_name() -> String {
     std::env::var("HOSTNAME")
         .ok()
@@ -81,6 +104,7 @@ struct MainThreadViewer {
     host: MacWindowHost,
     presenter: MacVideoPresenter,
     surfaces: HashMap<(String, u64), MacSurfaceId>,
+    popup_surfaces: HashMap<(String, u64, u64), MacSurfaceId>,
     surface_clients: Arc<Mutex<HashMap<MacSurfaceId, Arc<MacEmbeddedClient>>>>,
 }
 
@@ -96,7 +120,8 @@ fn view_event_surface(ev: &anyremote_client_macos::MacViewEvent) -> MacSurfaceId
         | MacViewEvent::ImeCancel { surface, .. }
         | MacViewEvent::Resize { surface, .. }
         | MacViewEvent::FocusChanged { surface, .. }
-        | MacViewEvent::CloseRequested { surface, .. } => surface,
+        | MacViewEvent::CloseRequested { surface, .. }
+        | MacViewEvent::FilesDropped { surface, .. } => surface,
     }
 }
 
@@ -161,6 +186,10 @@ fn present_on_main_thread(
                         let grab = focused && target.snapshot().mapped_display.is_some();
                         let _ = target.set_system_key_grab(grab);
                     }
+                    if let anyremote_client_macos::MacViewEvent::FilesDropped { paths, .. } = ev {
+                        let _ = target.send_dropped_files(paths);
+                        return;
+                    }
                     let _ = target.send_view_event(ev);
                 }
             });
@@ -168,6 +197,7 @@ fn present_on_main_thread(
                 host,
                 presenter,
                 surfaces: HashMap::new(),
+                popup_surfaces: HashMap::new(),
                 surface_clients,
             });
         }
@@ -175,7 +205,7 @@ fn present_on_main_thread(
             return;
         };
 
-        let key = (profile_id, decoded.header.attachment);
+        let key = (profile_id.clone(), decoded.header.attachment);
         let surface_id = if let Some(&id) = viewer.surfaces.get(&key) {
             id
         } else {
@@ -219,16 +249,139 @@ fn present_on_main_thread(
         };
 
         let [w, h] = decoded.header.size;
-        let targets = [PresentTarget {
+        let mut targets = vec![PresentTarget {
             surface: surface_id,
             crop: SurfaceRectPx::new(0, 0, w as i32, h as i32),
             alpha_composed: decoded.frame.has_alpha,
         }];
+
+        // Synchronize independent transient popup surfaces when the remote host
+        // reports multi-surface window families (e.g. menus, popovers, dialogs).
+        let mut active_popup_keys = std::collections::HashSet::new();
+        if let anyremote_session::media::ViewMapping::Window {
+            window_id: root_wid,
+            geometry: root_geom,
+            surfaces: wire_surfaces,
+        } = &decoded.header.mapping
+            && wire_surfaces.len() > 1
+        {
+            let root_virtual = viewer
+                .host
+                .surface_virtual_rect(surface_id)
+                .unwrap_or_else(|| VirtualRectPx::new(120, 120, 120 + w as i32, 120 + h as i32));
+            let origin_x = root_geom.capture_origin[0];
+            let origin_y = root_geom.capture_origin[1];
+            for s in wire_surfaces {
+                if s.window_id == *root_wid {
+                    continue;
+                }
+                let rel_l = (s.geometry.window[0] - origin_x).clamp(0, w as i32);
+                let rel_t = (s.geometry.window[1] - origin_y).clamp(0, h as i32);
+                let rel_r = (s.geometry.window[2] - origin_x).clamp(0, w as i32);
+                let rel_b = (s.geometry.window[3] - origin_y).clamp(0, h as i32);
+                if rel_r <= rel_l || rel_b <= rel_t {
+                    continue;
+                }
+                // Only spawn an independent NSPanel popup when the popup extends near
+                // or outside the main root bounds; in-bounds overlays already paint inside root.
+                let outside_root = s.geometry.window[0] < root_geom.window[0]
+                    || s.geometry.window[1] < root_geom.window[1]
+                    || s.geometry.window[2] > root_geom.window[2]
+                    || s.geometry.window[3] > root_geom.window[3];
+                if !outside_root {
+                    continue;
+                }
+                let pkey = (profile_id.clone(), decoded.header.attachment, s.window_id);
+                active_popup_keys.insert(pkey.clone());
+                let popup_bounds = VirtualRectPx::new(
+                    root_virtual.left + rel_l,
+                    root_virtual.top + rel_t,
+                    root_virtual.left + rel_r,
+                    root_virtual.top + rel_b,
+                );
+                let popup_sid = if let Some(&sid) = viewer.popup_surfaces.get(&pkey) {
+                    let _ = viewer.host.update_surface(
+                        sid,
+                        &anyremote_client_core::platform::SurfacePatch {
+                            bounds: Some(popup_bounds),
+                            visible: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                    sid
+                } else {
+                    let pspec = SurfaceSpec {
+                        title: String::new(),
+                        kind: SurfaceKind::TransientPopup,
+                        alpha_composed: decoded.frame.has_alpha,
+                        no_activate: true,
+                        initial_bounds: Some(popup_bounds),
+                        frame_caps: None,
+                    };
+                    let Ok(sid) = viewer.host.create_surface(&pspec) else {
+                        continue;
+                    };
+                    if let Some(layer) = viewer.host.surface_metal_layer(sid) {
+                        viewer.presenter.attach_metal_layer(sid, layer);
+                    }
+                    viewer.popup_surfaces.insert(pkey, sid);
+                    viewer
+                        .surface_clients
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(sid, client.clone());
+                    sid
+                };
+                targets.push(PresentTarget {
+                    surface: popup_sid,
+                    crop: SurfaceRectPx::new(rel_l, rel_t, rel_r, rel_b),
+                    alpha_composed: decoded.frame.has_alpha,
+                });
+            }
+        }
+        let stale_popups: Vec<(String, u64, u64)> = viewer
+            .popup_surfaces
+            .keys()
+            .filter(|k| {
+                k.0 == profile_id
+                    && k.1 == decoded.header.attachment
+                    && !active_popup_keys.contains(*k)
+            })
+            .cloned()
+            .collect();
+        for pkey in stale_popups {
+            if let Some(sid) = viewer.popup_surfaces.remove(&pkey) {
+                viewer
+                    .surface_clients
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&sid);
+                viewer.presenter.destroy_surface(sid);
+                viewer.host.destroy_surface(sid);
+            }
+        }
+
         if let Err(err) = viewer
             .presenter
             .present_batch(&decoded.header, &decoded.frame, &targets)
         {
             diagnostic!("macOS present_batch failed: {err:?}");
+        }
+    });
+}
+
+fn toggle_profile_fullscreen_on_main_thread(profile_id: &str) {
+    MAIN_VIEWER.with(|cell| {
+        if let Some(viewer) = cell.borrow_mut().as_mut() {
+            let ids: Vec<MacSurfaceId> = viewer
+                .surfaces
+                .iter()
+                .filter_map(|((pid, _), &sid)| (pid == profile_id).then_some(sid))
+                .collect();
+            for sid in ids {
+                let next = !viewer.host.is_surface_full_screen(sid);
+                let _ = viewer.host.set_surface_full_screen(sid, next);
+            }
         }
     });
 }
@@ -253,6 +406,23 @@ fn close_profile_surfaces(profile_id: &str) {
                     viewer.host.destroy_surface(id);
                 }
             }
+            let stale_popups: Vec<(String, u64, u64)> = viewer
+                .popup_surfaces
+                .keys()
+                .filter(|(pid, _, _)| pid == profile_id)
+                .cloned()
+                .collect();
+            for key in stale_popups {
+                if let Some(id) = viewer.popup_surfaces.remove(&key) {
+                    viewer
+                        .surface_clients
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                    viewer.presenter.destroy_surface(id);
+                    viewer.host.destroy_surface(id);
+                }
+            }
         }
     });
 }
@@ -266,6 +436,10 @@ fn shutdown_main_thread_viewer() {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             for (_, id) in viewer.surfaces.drain() {
+                viewer.presenter.destroy_surface(id);
+                viewer.host.destroy_surface(id);
+            }
+            for (_, id) in viewer.popup_surfaces.drain() {
                 viewer.presenter.destroy_surface(id);
                 viewer.host.destroy_surface(id);
             }
@@ -336,6 +510,31 @@ impl MacRemotes {
         for entry in guard.values() {
             let snap: MacEmbeddedDirectory = entry.client.snapshot();
             let backend_id = entry.profile.id.clone();
+            let mut close_apps = std::collections::BTreeMap::new();
+            for app_info in &snap.apps {
+                let ui_app_id = format!("{backend_id}::app::{}", app_info.app_id);
+                close_apps.insert(
+                    ui_app_id,
+                    format!("{backend_id}::close-app::{}", app_info.app_id),
+                );
+            }
+            let launchers: Vec<LaunchEntry> = snap
+                .launchers
+                .iter()
+                .map(|l| LaunchEntry {
+                    token: format!("{backend_id}::launcher::{}", l.id),
+                    label: l.label.clone(),
+                })
+                .collect();
+            let commands = RemoteCommands {
+                launchers,
+                launcher_windows: std::collections::BTreeMap::new(),
+                launch_scope: snap.remote_allowed.then(|| backend_id.clone()),
+                app_search: snap.app_search,
+                launch_by_path: false,
+                close_apps,
+                return_control: None,
+            };
             backends.push(Backend {
                 id: backend_id.clone(),
                 name: entry.profile.name.clone(),
@@ -348,7 +547,7 @@ impl MacRemotes {
                 },
                 latency_ms: None,
                 appearance: entry.profile.appearance.to_view(),
-                commands: Default::default(),
+                commands,
                 tray_state: TrayCatalogState::Unsupported,
                 exchange: None,
                 microphone: None,
@@ -588,6 +787,148 @@ impl MacRemotes {
             .map_err(|e| format!("{e:#}"))
     }
 
+    pub(crate) fn close_window_by_ui_id(&self, ui_window_id: &str) -> Result<(), String> {
+        let (profile_id, window_id) = parse_window_ui_id(ui_window_id)
+            .ok_or_else(|| format!("invalid macOS remote window id: {ui_window_id}"))?;
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard
+            .get(profile_id)
+            .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+        session
+            .client
+            .close_window(window_id)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    pub(crate) fn run_command_by_token(&self, token: &str) -> Result<(), String> {
+        if let Some((profile_id, rest)) = token.split_once("::launcher::") {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let session = guard
+                .get(profile_id)
+                .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+            return session
+                .client
+                .launch(rest.to_owned())
+                .map_err(|e| format!("{e:#}"));
+        }
+        if let Some((profile_id, app_id_str)) = token.split_once("::close-app::") {
+            let app_id: u64 = app_id_str
+                .parse()
+                .map_err(|_| format!("invalid app id in token: {token}"))?;
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let session = guard
+                .get(profile_id)
+                .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+            return session
+                .client
+                .close_app(app_id)
+                .map_err(|e| format!("{e:#}"));
+        }
+        Err("当前连接不提供此操作。".into())
+    }
+
+    pub(crate) async fn search_applications(
+        &self,
+        scope: &str,
+        query: String,
+    ) -> Result<ApplicationSearch, String> {
+        let client = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(scope)
+                .map(|s| s.client.clone())
+                .ok_or_else(|| format!("unknown remote profile: {scope}"))?
+        };
+        let (apps, truncated) = client
+            .search_applications(query)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let applications = apps
+            .into_iter()
+            .map(|a| LaunchEntry {
+                token: format!("{scope}::launcher::{}", a.id),
+                label: a.label,
+            })
+            .collect();
+        Ok(ApplicationSearch {
+            applications,
+            truncated,
+        })
+    }
+
+    pub(crate) fn launch_application(
+        &self,
+        scope: &str,
+        target: LaunchTarget,
+    ) -> Result<String, String> {
+        match target {
+            LaunchTarget::Launcher { token } => {
+                self.run_command_by_token(&token)?;
+                Ok(scope.to_owned())
+            }
+            LaunchTarget::Path { .. } => Err("当前 macOS 远端不支持按路径直接启动。".into()),
+        }
+    }
+
+    pub(crate) async fn read_window_asset(
+        &self,
+        ui_window_id: &str,
+        kind: anyremote_session::WindowAssetKind,
+    ) -> Result<serde_json::Value, String> {
+        use base64::Engine as _;
+
+        if let Some((profile_id, launcher_id)) = ui_window_id.split_once("::launcher::") {
+            let client = {
+                let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(profile_id)
+                    .map(|s| s.client.clone())
+                    .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?
+            };
+            let bitmap = client
+                .read_launcher_icon(launcher_id.to_owned())
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            let Some(bitmap) = bitmap else {
+                return Ok(serde_json::json!({ "kind": "unavailable" }));
+            };
+            return encode_rgba_artwork(bitmap.width, bitmap.height, &bitmap.rgba);
+        }
+
+        let (profile_id, window_id) = parse_window_ui_id(ui_window_id)
+            .ok_or_else(|| format!("invalid macOS remote window id: {ui_window_id}"))?;
+        let client = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(profile_id)
+                .map(|s| s.client.clone())
+                .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?
+        };
+        let asset = client
+            .read_window_asset(window_id, kind)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        match asset {
+            anyremote_session::WindowAsset::Icon(bitmap) => {
+                encode_rgba_artwork(bitmap.width, bitmap.height, &bitmap.rgba)
+            }
+            anyremote_session::WindowAsset::Thumbnail(png) => {
+                let width = std::num::NonZeroU32::new(png.width).ok_or("无效的图像宽度。")?;
+                let height = std::num::NonZeroU32::new(png.height).ok_or("无效的图像高度。")?;
+                let thumb = WindowThumbnail {
+                    url: format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&png.png)
+                    ),
+                    width,
+                    height,
+                };
+                Ok(serde_json::json!({ "kind": "image", "value": thumb }))
+            }
+            _ => Ok(serde_json::json!({ "kind": "unavailable" })),
+        }
+    }
+
     /// Switches an active macOS remote session between `"desktop"` (Full Desktop)
     /// and `"window"` (Independent App Window) modes over the same QUIC session.
     pub(crate) fn switch_view_mode(
@@ -764,6 +1105,20 @@ pub(crate) fn switch_remote_view_mode(
 ) -> Result<(), String> {
     authorize(&view, None)?;
     remotes.switch_view_mode(&app, &id, &mode, target_id)
+}
+
+#[tauri::command]
+pub(crate) fn toggle_remote_fullscreen(
+    app: AppHandle,
+    view: WebviewWindow,
+    id: String,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    let pid = id;
+    app.run_on_main_thread(move || {
+        toggle_profile_fullscreen_on_main_thread(&pid);
+    })
+    .map_err(|e| format!("failed to dispatch fullscreen toggle: {e}"))
 }
 
 #[tauri::command]

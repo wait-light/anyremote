@@ -131,11 +131,11 @@ fn main() {
                 host::focus_presented_window,
                 host::select_remote_display,
                 host::run_remote_command,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 host::search_remote_applications,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 host::launch_remote_application,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 host::read_window_asset,
                 #[cfg(windows)]
                 host::exchange_clipboard,
@@ -200,6 +200,8 @@ fn main() {
                 macos_remote::inspect_remote_identity,
                 #[cfg(target_os = "macos")]
                 macos_remote::switch_remote_view_mode,
+                #[cfg(target_os = "macos")]
+                macos_remote::toggle_remote_fullscreen,
                 #[cfg(windows)]
                 local_server::get_local_server_snapshot,
                 #[cfg(windows)]

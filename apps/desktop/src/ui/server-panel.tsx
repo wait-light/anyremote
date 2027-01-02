@@ -28,6 +28,7 @@ function toDraft(
     exclusiveUser: snapshot.config.exclusiveUser ?? undefined,
     exclusiveDomain: snapshot.config.exclusiveDomain ?? undefined,
     directMode: snapshot.config.directMode ?? false,
+    autoStartUserLogin: snapshot.autoStartUserLogin,
     ...overrides,
   };
 }
@@ -1028,6 +1029,41 @@ export function ServerPanel({
                         autoComplete="off"
                         spellCheck={false}
                       />
+                    </div>
+                    <div className="remote-field">
+                      <label htmlFor={`${id}-srv-autostart`}>
+                        登录时自动启动
+                      </label>
+                      <div className="server-service-actions">
+                        <button
+                          id={`${id}-srv-autostart`}
+                          type="button"
+                          role="switch"
+                          aria-checked={snapshot.autoStartUserLogin}
+                          className={
+                            snapshot.autoStartUserLogin
+                              ? 'launcher-footer-button launcher-primary'
+                              : 'launcher-footer-button'
+                          }
+                          disabled={working}
+                          onClick={() =>
+                            void runOp(
+                              () =>
+                                localServer.saveConfig(
+                                  toDraft(snapshot, {
+                                    autoStartUserLogin:
+                                      !snapshot.autoStartUserLogin,
+                                  }),
+                                ),
+                              snapshot.autoStartUserLogin
+                                ? '已关闭登录时自动启动。'
+                                : '已开启登录时自动启动。',
+                            )
+                          }
+                        >
+                          {snapshot.autoStartUserLogin ? '已开启' : '未开启'}
+                        </button>
+                      </div>
                     </div>
                     {endpointDirty && (
                       <div className="server-service-actions">

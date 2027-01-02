@@ -17,6 +17,7 @@ tauri-build = { version = "2.7", features = [] }
 [dependencies]
 anyremote-client-core = { path = "../../../crates/anyremote-client-core" }
 anyremote-session = { path = "../../../crates/anyremote-session" }
+base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "webp"] }
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
@@ -35,7 +36,6 @@ window-vibrancy = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 anyremote-debug-client = { path = "../../debug-client" }
-base64 = "0.22"
 png = "0.18"
 sha2 = "0.10"
 winvd = "=0.0.49"
