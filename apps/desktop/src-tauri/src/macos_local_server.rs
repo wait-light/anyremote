@@ -1049,6 +1049,14 @@ fn is_auto_start_enabled_at(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn query_user_autostart() -> bool {
+    is_auto_start_enabled()
+}
+
+pub(crate) fn set_user_autostart(enabled: bool) -> Result<(), String> {
+    set_auto_start_enabled(enabled)
+}
+
 fn is_auto_start_enabled() -> bool {
     launch_agent_plist_path()
         .as_deref()

@@ -8,30 +8,24 @@ use crate::{
     appkit_view::MacViewEvent,
     audio::{MacAudioInput, MacAudioOutput, MacOpusDecoder, MacOpusEncoder},
     clipboard::MacClipboardBackend,
-    graphics::{MacFrame, MacGraphicsPipeline},
-    keymap::{ModifierPolicy, macos_keycode_to_win32},
+    graphics::MacFrame,
+    keymap::ModifierPolicy,
 };
 use anyhow::{Context, Result};
 use anyremote_client_core::{
     attachment_switch::SelectionTarget,
-    core::{ClientCore, Effect, ViewAction},
-    input_bridge::{ClientInputBridge, ViewInputEvent},
-    platform::{
-        AudioInputBackend, AudioOutputBackend, ClipboardBackend, GraphicsPipeline, PcmCaptureSink,
-        VideoDecoder,
-    },
+    core::{ClientCore, ViewAction},
+    input_bridge::ClientInputBridge,
+    platform::{AudioInputBackend, AudioOutputBackend, ClipboardBackend, PcmCaptureSink},
 };
-use anyremote_input::{RawKey, ScrollDelta};
 use anyremote_session::{
     AppInfo, Attachment, Command, ControlRequest, DisplayInfo, Identity, InputRequest,
     LauncherInfo, MediaPacket, RequestId, ServerEvent, WindowInfo,
     audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
-    clipboard_sync::{self, ClipboardFormat, ClipboardOffer, FetchReply, OfferMessage, StreamOpen},
+    clipboard_sync::ClipboardOffer,
     connect,
-    media::{VideoCodec, VideoFrame, VideoHeader},
-    read_message,
-    uac::ServerStream,
-    write_message,
+    media::{VideoFrame, VideoHeader},
+    read_message, write_message,
 };
 use std::{
     fs,
@@ -71,6 +65,10 @@ pub struct MacEmbeddedDirectory {
     pub launchers: Vec<LauncherInfo>,
     pub launcher_icons: bool,
     pub app_search: bool,
+    pub session_audio_supported: bool,
+    pub session_audio_allowed: bool,
+    pub session_mic_supported: bool,
+    pub session_mic_capturing: bool,
     pub attachments: Vec<Attachment>,
     pub mapped_window: Option<u64>,
     pub mapped_display: Option<u64>,
@@ -98,6 +96,10 @@ impl MacEmbeddedDirectory {
             launchers: core.launchers.clone(),
             launcher_icons: core.launcher_icons,
             app_search: core.app_search,
+            session_audio_supported: false,
+            session_audio_allowed: true,
+            session_mic_supported: false,
+            session_mic_capturing: false,
             attachments,
             mapped_window: core.attachment.as_ref().and_then(|a| a.target.window_id()),
             mapped_display: core.attachment.as_ref().and_then(|a| match a.target {
@@ -163,6 +165,7 @@ enum RuntimeIntent {
     ViewEvent(MacViewEvent),
     PublishClipboard(ClipboardOffer),
     SendFiles(Vec<std::path::PathBuf>),
+    SetSessionAudio(bool),
     SetMicrophone(bool),
     SetSystemKeyGrab(bool),
     Shutdown,
@@ -325,6 +328,11 @@ impl MacEmbeddedClient {
         self.send(RuntimeIntent::PublishClipboard(offer))
     }
 
+    /// Enables or disables session-wide remote audio playback.
+    pub fn set_session_audio(&self, enabled: bool) -> Result<()> {
+        self.send(RuntimeIntent::SetSessionAudio(enabled))
+    }
+
     /// Enables or disables session-scoped macOS microphone uplink (`Opus10`).
     pub fn set_microphone(&self, enabled: bool) -> Result<()> {
         self.send(RuntimeIntent::SetMicrophone(enabled))
@@ -368,426 +376,16 @@ fn load_identity(path: &PathBuf) -> Result<Identity> {
     serde_json::from_str(&raw).with_context(|| format!("parse identity file {}", path.display()))
 }
 
-fn spawn_decode_worker(
-    mut rx: mpsc::Receiver<VideoFrame>,
-    frame_header_tx: mpsc::Sender<VideoHeader>,
-    on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
-) -> JoinHandle<()> {
-    thread::Builder::new()
-        .name("anyremote-macos-vt-decode".into())
-        .spawn(move || {
-            let pipeline = MacGraphicsPipeline;
-            let ctx = crate::MacGraphicsContext::shared();
-            let mut active_codec = VideoCodec::H264;
-            let Ok(mut decoder) = pipeline.create_decoder(&ctx, active_codec) else {
-                return;
-            };
-            while let Some(frame) = rx.blocking_recv() {
-                if frame.header.codec != active_codec {
-                    if let Ok(next_dec) = pipeline.create_decoder(&ctx, frame.header.codec) {
-                        decoder = next_dec;
-                        active_codec = frame.header.codec;
-                    } else {
-                        continue;
-                    }
-                }
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let alpha = frame.alpha.as_deref();
-                match decoder.decode(&frame.header, &frame.h264, alpha, deadline) {
-                    Ok(Some(decoded)) => {
-                        let _ = frame_header_tx.try_send(frame.header.clone());
-                        on_event(MacEmbeddedEvent::DecodedFrame(Box::new(MacDecodedFrame {
-                            header: frame.header,
-                            frame: decoded,
-                        })));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        eprintln!("[anyremote-client-macos] VideoToolbox decode error: {err:?}");
-                    }
-                }
-            }
-        })
-        .expect("spawn VideoToolbox decode worker")
-}
+mod decode;
+mod input_translate;
+mod streams;
+#[cfg(test)]
+mod tests;
 
-const LAZY_FILE_PROMISE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_AUTO_STAGED_CLIPBOARD_BYTES: u64 = LAZY_FILE_PROMISE_THRESHOLD_BYTES;
-
-async fn stream_single_remote_file_to_path(
-    conn: &quinn::Connection,
-    generation: u64,
-    index: u32,
-    dest: &std::path::Path,
-) -> anyhow::Result<()> {
-    use std::io::Write as _;
-
-    let open = StreamOpen::FetchFile {
-        generation,
-        index,
-        offset: 0,
-    };
-    let mut fetch = clipboard_sync::Stream::open(conn, &open).await?;
-    let FetchReply::Ok { size } = read_message::<_, FetchReply>(fetch.recv_mut()).await? else {
-        anyhow::bail!("remote clipboard file unavailable");
-    };
-    anyhow::ensure!(
-        size <= clipboard_sync::MAX_VIRTUAL_FILE_BYTES,
-        "remote clipboard file exceeds protocol limit"
-    );
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut out = std::fs::File::create(dest)?;
-    let mut buf = vec![0u8; clipboard_sync::CHUNK_BYTES];
-    let mut left = size;
-    while left > 0 {
-        let want = (left as usize).min(buf.len());
-        let n = fetch.recv_mut().read(&mut buf[..want]).await?.unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])?;
-        left -= n as u64;
-    }
-    out.flush()?;
-    fetch.complete();
-    Ok(())
-}
-
-async fn serve_local_clipboard_file(
-    stream: &mut clipboard_sync::Stream,
-    path: &std::path::Path,
-    offset: u64,
-) -> anyhow::Result<()> {
-    use std::io::{Read as _, Seek as _};
-
-    let meta = std::fs::metadata(path)?;
-    anyhow::ensure!(meta.is_file(), "requested clipboard entry is not a file");
-    let total = meta.len();
-    anyhow::ensure!(offset <= total, "requested offset exceeds file size");
-    let remaining = total - offset;
-
-    let mut file = std::fs::File::open(path)?;
-    if offset > 0 {
-        file.seek(std::io::SeekFrom::Start(offset))?;
-    }
-    write_message(stream.send_mut(), &FetchReply::Ok { size: remaining }).await?;
-    let mut buf = vec![0u8; clipboard_sync::CHUNK_BYTES];
-    let mut left = remaining;
-    while left > 0 {
-        let to_read = (left as usize).min(buf.len());
-        let n = file.read(&mut buf[..to_read])?;
-        if n == 0 {
-            break;
-        }
-        stream.send_mut().write_all(&buf[..n]).await?;
-        left -= n as u64;
-    }
-    let _ = stream.send_mut().finish();
-    Ok(())
-}
-
-async fn fetch_remote_clipboard_files(
-    conn: &quinn::Connection,
-    offer: &ClipboardOffer,
-) -> anyhow::Result<Vec<std::path::PathBuf>> {
-    use anyremote_session::exchange::valid_relative_path;
-    use std::io::Write as _;
-
-    let total_bytes: u64 = offer
-        .files
-        .iter()
-        .filter(|e| !e.is_dir)
-        .try_fold(0u64, |acc, e| acc.checked_add(e.size))
-        .unwrap_or(u64::MAX);
-    anyhow::ensure!(
-        total_bytes <= MAX_AUTO_STAGED_CLIPBOARD_BYTES,
-        "remote clipboard file batch exceeds auto-stage limit"
-    );
-
-    let stage_root = std::env::temp_dir().join(format!(
-        "anyremote-macos-client-clip-{}-g{}",
-        std::process::id(),
-        offer.generation
-    ));
-    let _ = std::fs::remove_dir_all(&stage_root);
-    std::fs::create_dir_all(&stage_root)?;
-
-    let mut top_level = Vec::new();
-    let mut seen_top = std::collections::HashSet::new();
-
-    for (idx, entry) in offer.files.iter().enumerate() {
-        if !valid_relative_path(&entry.rel_path) {
-            continue;
-        }
-        let dest = stage_root.join(&entry.rel_path);
-        if let Some(first) = entry.rel_path.split('/').next()
-            && seen_top.insert(first.to_owned())
-        {
-            top_level.push(stage_root.join(first));
-        }
-        if entry.is_dir {
-            std::fs::create_dir_all(&dest)?;
-            continue;
-        }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let open = StreamOpen::FetchFile {
-            generation: offer.generation,
-            index: idx as u32,
-            offset: 0,
-        };
-        let mut fetch = clipboard_sync::Stream::open(conn, &open).await?;
-        let FetchReply::Ok { size } = read_message::<_, FetchReply>(fetch.recv_mut()).await? else {
-            continue;
-        };
-        anyhow::ensure!(
-            size <= MAX_AUTO_STAGED_CLIPBOARD_BYTES,
-            "remote clipboard file exceeds limit"
-        );
-        let mut out = std::fs::File::create(&dest)?;
-        let mut buf = vec![0u8; clipboard_sync::CHUNK_BYTES];
-        let mut left = size;
-        while left > 0 {
-            let want = (left as usize).min(buf.len());
-            let n = fetch.recv_mut().read(&mut buf[..want]).await?.unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])?;
-            left -= n as u64;
-        }
-        out.flush()?;
-        fetch.complete();
-    }
-    Ok(top_level)
-}
-
-fn spawn_client_server_stream_task(
-    connection: quinn::Connection,
-    video_tx: mpsc::Sender<VideoFrame>,
-    on_event: Arc<dyn Fn(MacEmbeddedEvent) + Send + Sync>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let clipboard = Arc::new(Mutex::new(MacClipboardBackend::new()));
-
-        // Run optional `ARC1` clipboard-sync setup independently so hosts that do
-        // not expose `ARC1` (e.g. Windows host) never block or abort the
-        // `ServerStream::accept` loop that receives `ARV2` persistent video streams.
-        let clip_conn = connection.clone();
-        let clip_backend = clipboard.clone();
-        let clip_on_event = on_event.clone();
-        let clipboard_task = tokio::spawn(async move {
-            let Ok(offers_stream) =
-                clipboard_sync::Stream::open(&clip_conn, &StreamOpen::Offers).await
-            else {
-                return;
-            };
-            let (mut offer_send, mut offer_recv) = offers_stream.into_parts();
-
-            let conn_rx = clip_conn.clone();
-            let cb_rx = clip_backend.clone();
-            let ev_rx = clip_on_event;
-            let rx_task = tokio::spawn(async move {
-                while let Ok(msg) = read_message::<_, OfferMessage>(&mut offer_recv).await {
-                    if let OfferMessage::Offer(offer) = msg {
-                        if !offer.files.is_empty() {
-                            let total_bytes: u64 = offer
-                                .files
-                                .iter()
-                                .filter(|e| !e.is_dir)
-                                .try_fold(0u64, |acc, e| acc.checked_add(e.size))
-                                .unwrap_or(u64::MAX);
-                            let all_top_files = offer
-                                .files
-                                .iter()
-                                .all(|e| !e.is_dir && !e.rel_path.contains('/'));
-                            if total_bytes > LAZY_FILE_PROMISE_THRESHOLD_BYTES && all_top_files {
-                                let items: Vec<(u32, String)> = offer
-                                    .files
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, e)| (i as u32, e.rel_path.clone()))
-                                    .collect();
-                                let conn_lazy = conn_rx.clone();
-                                let rt_handle = tokio::runtime::Handle::current();
-                                let fetcher: crate::clipboard::ClientFilePromiseFetcher =
-                                    Arc::new(move |gen_id, idx, dest| {
-                                        rt_handle
-                                            .block_on(stream_single_remote_file_to_path(
-                                                &conn_lazy, gen_id, idx, dest,
-                                            ))
-                                            .is_ok()
-                                    });
-                                let _ = cb_rx
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .write_local_file_promises(offer.generation, &items, fetcher);
-                            } else if let Ok(paths) =
-                                fetch_remote_clipboard_files(&conn_rx, &offer).await
-                                && !paths.is_empty()
-                            {
-                                let _ = cb_rx
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .write_local_file_paths(&paths);
-                            }
-                            let _ = cb_rx
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .publish_remote_offer(offer.clone());
-                            ev_rx(MacEmbeddedEvent::ClipboardOffer(offer));
-                            continue;
-                        }
-                        let preferred = [
-                            ClipboardFormat::Text,
-                            ClipboardFormat::Image,
-                            ClipboardFormat::Html,
-                            ClipboardFormat::Rtf,
-                        ]
-                        .into_iter()
-                        .find(|fmt| offer.formats.contains(fmt));
-                        if let Some(format) = preferred {
-                            let open = StreamOpen::FetchFormat {
-                                generation: offer.generation,
-                                format,
-                            };
-                            if let Ok(mut fetch) =
-                                clipboard_sync::Stream::open(&conn_rx, &open).await
-                                && let Ok(FetchReply::Ok { size }) =
-                                    read_message::<_, FetchReply>(fetch.recv_mut()).await
-                                && size > 0
-                                && size <= format.max_bytes()
-                            {
-                                let mut buf = vec![0u8; size as usize];
-                                if fetch.recv_mut().read_exact(&mut buf).await.is_ok() {
-                                    fetch.complete();
-                                    let _ = cb_rx
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .write_local_format(format, &buf);
-                                }
-                            }
-                        }
-                        let _ = cb_rx
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .publish_remote_offer(offer.clone());
-                        ev_rx(MacEmbeddedEvent::ClipboardOffer(offer));
-                    }
-                }
-            });
-
-            let cb_tx = clip_backend;
-            let tx_task = tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(250));
-                loop {
-                    interval.tick().await;
-                    let next_msg = cb_tx
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .poll_local_offer();
-                    if let Some(msg) = next_msg
-                        && write_message(&mut offer_send, &msg).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-
-            tokio::select! {
-                _ = rx_task => {},
-                _ = tx_task => {},
-            }
-        });
-
-        // Demultiplex host-initiated bidirectional streams (`ARV2` persistent video & `ARC1` clipboard).
-        while let Ok(server_stream) = ServerStream::accept(&connection).await {
-            match server_stream {
-                ServerStream::Video(mut video_rx) => {
-                    let v_tx_stream = video_tx.clone();
-                    tokio::spawn(async move {
-                        while let Ok(Some(frame)) =
-                            video_rx.recv_frame(Duration::from_secs(10)).await
-                        {
-                            let _ = video_rx.ack_frame(frame.header.mapping_id).await;
-                            let _ = v_tx_stream.try_send(frame);
-                        }
-                    });
-                }
-                ServerStream::ClipboardSync(mut stream) => {
-                    let cb_srv = clipboard.clone();
-                    tokio::spawn(async move {
-                        let Ok(open) = stream.read_open().await else {
-                            return;
-                        };
-                        match open {
-                            StreamOpen::FetchFormat { generation, format } => {
-                                let bytes = {
-                                    let guard = cb_srv.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard
-                                        .cached_local_format(generation, format)
-                                        .or_else(|| guard.read_local_format(format).ok())
-                                        .unwrap_or_default()
-                                };
-                                if !bytes.is_empty() {
-                                    let reply = FetchReply::Ok {
-                                        size: bytes.len() as u64,
-                                    };
-                                    if write_message(stream.send_mut(), &reply).await.is_ok()
-                                        && stream.send_mut().write_all(&bytes).await.is_ok()
-                                    {
-                                        let _ = stream.send_mut().finish();
-                                        stream.complete();
-                                    }
-                                } else {
-                                    let _ =
-                                        write_message(stream.send_mut(), &FetchReply::Unavailable)
-                                            .await;
-                                    let _ = stream.send_mut().finish();
-                                    stream.complete();
-                                }
-                            }
-                            StreamOpen::FetchFile {
-                                generation,
-                                index,
-                                offset,
-                            } => {
-                                let path = cb_srv
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .cached_local_file(generation, index);
-                                if let Some(path) = path
-                                    && serve_local_clipboard_file(&mut stream, &path, offset)
-                                        .await
-                                        .is_ok()
-                                {
-                                    stream.complete();
-                                } else {
-                                    let _ =
-                                        write_message(stream.send_mut(), &FetchReply::Unavailable)
-                                            .await;
-                                    let _ = stream.send_mut().finish();
-                                    stream.complete();
-                                }
-                            }
-                            _ => {
-                                let _ = write_message(stream.send_mut(), &FetchReply::Unavailable)
-                                    .await;
-                                let _ = stream.send_mut().finish();
-                                stream.complete();
-                            }
-                        }
-                    });
-                }
-                _ => {}
-            }
-        }
-        clipboard_task.abort();
-    })
-}
+pub use decode::play_audio_packet;
+use decode::spawn_decode_worker;
+use input_translate::{drain_core_effects, translate_view_event};
+use streams::spawn_client_server_stream_task;
 
 async fn run_client_loop(
     config: MacClientConfig,
@@ -840,15 +438,39 @@ async fn run_client_loop(
     let mut pending_searches: std::collections::HashMap<u64, PendingSearchReply> =
         std::collections::HashMap::new();
     let mut window_mode_gen = 1u64;
+    let mut session_audio_supported = false;
+    let mut session_audio_opus10 = false;
+    let mut session_audio_allowed = true;
+    let mut session_mic_supported = false;
+    let mut session_mic_capturing = false;
     // Keep out-of-band request IDs disjoint from `ClientCore`'s internal low
     // request IDs (1, 2, 3...) used for `ListWindows`, `ListDisplays`, `ListApps`, etc.
     let mut next_req_id = 1_000_000u64;
 
-    let publish = |core: &ClientCore| {
-        let snap = MacEmbeddedDirectory::from_core(core);
+    let publish_with_media = |core: &ClientCore,
+                              audio_supported: bool,
+                              audio_allowed: bool,
+                              mic_supported: bool,
+                              mic_capturing: bool| {
+        let mut snap = MacEmbeddedDirectory::from_core(core);
+        snap.session_audio_supported = audio_supported;
+        snap.session_audio_allowed = audio_allowed;
+        snap.session_mic_supported = mic_supported;
+        snap.session_mic_capturing = mic_capturing;
         *directory.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
         on_event(MacEmbeddedEvent::Directory(Box::new(snap)));
     };
+    macro_rules! publish {
+        ($core:expr) => {
+            publish_with_media(
+                $core,
+                session_audio_supported,
+                session_audio_allowed,
+                session_mic_supported,
+                session_mic_capturing,
+            )
+        };
+    }
 
     while alive.load(Ordering::Acquire) {
         tokio::select! {
@@ -909,7 +531,7 @@ async fn run_client_loop(
                         next_req_id += 1;
                         let _ = core.connect(conn_req_id);
                         let _ = core.take_effects();
-                        publish(&core);
+                        publish!(&core);
                         active_conn_task = Some(tokio::spawn(async move {
                             let link = match connect(addr, &identity).await {
                                 Ok(link) => link,
@@ -1014,12 +636,12 @@ async fn run_client_loop(
                         active_mic_tx = None;
                         input_bridge.reset();
                         let _ = core.on_disconnected("user disconnected");
-                        publish(&core);
+                        publish!(&core);
                     }
                     RuntimeIntent::OpenWindow(window_id) => {
                         let _ = core.request_native_view(ViewAction::OpenWindow(window_id), Instant::now());
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
-                        publish(&core);
+                        publish!(&core);
                     }
                     RuntimeIntent::OpenDisplay(display_id) => {
                         let id = next_req_id;
@@ -1030,7 +652,7 @@ async fn run_client_loop(
                             Instant::now(),
                         );
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
-                        publish(&core);
+                        publish!(&core);
                     }
                     RuntimeIntent::Launch { launcher_id } => {
                         let id = next_req_id;
@@ -1044,14 +666,14 @@ async fn run_client_loop(
                             Instant::now(),
                         );
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
-                        publish(&core);
+                        publish!(&core);
                     }
                     RuntimeIntent::CloseApp { app_id } => {
                         let id = next_req_id;
                         next_req_id += 1;
                         let _ = core.control(id, Command::CloseApp { app_id }, Instant::now());
                         drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
-                        publish(&core);
+                        publish!(&core);
                     }
                     RuntimeIntent::CloseWindow { window_id } => {
                         if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
@@ -1206,7 +828,36 @@ async fn run_client_loop(
                         let _ = clipboard.publish_remote_offer(offer.clone());
                         on_event(MacEmbeddedEvent::ClipboardOffer(offer));
                     }
+                    RuntimeIntent::SetSessionAudio(enabled) => {
+                        session_audio_allowed = enabled;
+                        if session_audio_supported
+                            && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
+                        {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            if let Some(req_id) = RequestId::new(id) {
+                                let command = if enabled {
+                                    Command::StartAppAudio {
+                                        attachment: SESSION_AUDIO_ATTACHMENT,
+                                        profile: if session_audio_opus10 {
+                                            AudioProfile::Opus10
+                                        } else {
+                                            AudioProfile::Pcm
+                                        },
+                                    }
+                                } else {
+                                    Command::StopAppAudio {
+                                        attachment: SESSION_AUDIO_ATTACHMENT,
+                                        generation: 0,
+                                    }
+                                };
+                                let _ = ctrl_tx.try_send(ControlRequest { id: req_id, command });
+                            }
+                        }
+                        publish!(&core);
+                    }
                     RuntimeIntent::SetMicrophone(enabled) => {
+                        session_mic_capturing = enabled;
                         if enabled {
                             if let Some(tx) = active_mic_tx.clone()
                                 && let Ok(encoder) = MacOpusEncoder::new(mic_generation)
@@ -1279,7 +930,7 @@ async fn run_client_loop(
             Some(()) = connected_rx.recv() => {
                 core.on_connected();
                 drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
-                publish(&core);
+                publish!(&core);
             }
             Some(event) = server_ev_rx.recv() => {
                 if !core.connected() {
@@ -1289,36 +940,41 @@ async fn run_client_loop(
                 if let ServerEvent::Welcome {
                     session_audio,
                     app_audio_opus10,
+                    microphone_session,
                     cursor_shape,
                     ..
                 } = event
-                    && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
                 {
-                    if session_audio {
-                        let id = next_req_id;
-                        next_req_id += 1;
-                        if let Some(req_id) = RequestId::new(id) {
-                            let _ = ctrl_tx.try_send(ControlRequest {
-                                id: req_id,
-                                command: Command::StartAppAudio {
-                                    attachment: SESSION_AUDIO_ATTACHMENT,
-                                    profile: if app_audio_opus10 {
-                                        AudioProfile::Opus10
-                                    } else {
-                                        AudioProfile::Pcm
+                    session_audio_supported = session_audio;
+                    session_audio_opus10 = app_audio_opus10;
+                    session_mic_supported = microphone_session;
+                    if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                        if session_audio && session_audio_allowed {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            if let Some(req_id) = RequestId::new(id) {
+                                let _ = ctrl_tx.try_send(ControlRequest {
+                                    id: req_id,
+                                    command: Command::StartAppAudio {
+                                        attachment: SESSION_AUDIO_ATTACHMENT,
+                                        profile: if app_audio_opus10 {
+                                            AudioProfile::Opus10
+                                        } else {
+                                            AudioProfile::Pcm
+                                        },
                                     },
-                                },
-                            });
+                                });
+                            }
                         }
-                    }
-                    if cursor_shape {
-                        let id = next_req_id;
-                        next_req_id += 1;
-                        if let Some(req_id) = RequestId::new(id) {
-                            let _ = ctrl_tx.try_send(ControlRequest {
-                                id: req_id,
-                                command: Command::SetCursorWatch { enabled: true },
-                            });
+                        if cursor_shape {
+                            let id = next_req_id;
+                            next_req_id += 1;
+                            if let Some(req_id) = RequestId::new(id) {
+                                let _ = ctrl_tx.try_send(ControlRequest {
+                                    id: req_id,
+                                    command: Command::SetCursorWatch { enabled: true },
+                                });
+                            }
                         }
                     }
                 }
@@ -1380,7 +1036,7 @@ async fn run_client_loop(
                     eprintln!("[anyremote-client-macos] input_bridge poll error: {err:#}");
                 }
                 drain_core_effects(&mut core, active_ctrl_tx.as_ref(), active_input_tx.as_ref());
-                publish(&core);
+                publish!(&core);
             }
             Some(reason) = disconnect_rx.recv() => {
                 use anyremote_client_core::platform::LocalInputAdapter as _;
@@ -1394,7 +1050,7 @@ async fn run_client_loop(
                 active_mic_tx = None;
                 input_bridge.reset();
                 let _ = core.on_disconnected(&reason);
-                publish(&core);
+                publish!(&core);
                 on_event(MacEmbeddedEvent::Disconnected(reason));
             }
         }
@@ -1406,151 +1062,5 @@ async fn run_client_loop(
     }
     if let Some(audio) = audio_out.as_mut() {
         audio.set_muted(true);
-    }
-}
-
-fn translate_view_event(policy: ModifierPolicy, event: MacViewEvent) -> Option<ViewInputEvent> {
-    match event {
-        MacViewEvent::Key {
-            keycode,
-            down,
-            repeat,
-            ..
-        } => {
-            let key = macos_keycode_to_win32(keycode, policy)?;
-            Some(ViewInputEvent::Key {
-                raw: RawKey {
-                    key,
-                    down,
-                    repeat: down && repeat,
-                    repeat_count: 1,
-                    system: false,
-                },
-            })
-        }
-        MacViewEvent::PointerButton {
-            button,
-            down,
-            surface_px,
-            surface_size_px,
-            ..
-        } => Some(ViewInputEvent::PointerButton {
-            button,
-            down,
-            point: surface_px,
-            view_size: Some(surface_size_px),
-        }),
-        MacViewEvent::PointerMove {
-            surface_px,
-            surface_size_px,
-            ..
-        } => Some(ViewInputEvent::PointerMove {
-            point: surface_px,
-            view_size: Some(surface_size_px),
-        }),
-        MacViewEvent::Scroll {
-            delta,
-            surface_px,
-            surface_size_px,
-            ..
-        } => {
-            let (delta_x, delta_y) = match delta {
-                ScrollDelta::Lines { x, y } => (
-                    (x * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                    (y * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                ),
-                ScrollDelta::Pixels { x, y } => (
-                    (x * 4.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                    (y * 4.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                ),
-            };
-            Some(ViewInputEvent::Scroll {
-                point: surface_px,
-                view_size: Some(surface_size_px),
-                delta_x,
-                delta_y,
-            })
-        }
-        MacViewEvent::FocusChanged { focused, .. } => {
-            Some(ViewInputEvent::FocusChanged { focused })
-        }
-        MacViewEvent::ImeCommit { text_utf16, .. } => {
-            Some(ViewInputEvent::ImeCommit { text_utf16 })
-        }
-        MacViewEvent::Resize { size_px, scale, .. } => Some(ViewInputEvent::Resize {
-            size: size_px,
-            dpi: (96.0 * scale.factor()).round() as u32,
-        }),
-        MacViewEvent::ImePreedit { .. }
-        | MacViewEvent::ImeCancel { .. }
-        | MacViewEvent::CloseRequested { .. }
-        | MacViewEvent::FilesDropped { .. } => None,
-    }
-}
-
-/// Helper feeding decoded PCM or Opus packets directly into `MacAudioOutput`.
-pub fn play_audio_packet(
-    audio: &mut MacAudioOutput,
-    opus_dec: Option<&mut MacOpusDecoder>,
-    packet: &AudioPacket,
-) {
-    match packet {
-        AudioPacket::Pcm(frame) => {
-            let mut samples = Vec::with_capacity(frame.pcm.len() / 2);
-            for chunk in frame.pcm.chunks_exact(2) {
-                samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-            }
-            let _ = audio.write_pcm(&samples);
-        }
-        AudioPacket::Opus { payload, .. } => {
-            if let Some(dec) = opus_dec
-                && let Ok(pcm) = dec.decode_packet(payload)
-            {
-                let _ = audio.write_pcm(pcm);
-            }
-        }
-    }
-}
-
-fn drain_core_effects(
-    core: &mut ClientCore,
-    ctrl_tx: Option<&mpsc::Sender<ControlRequest>>,
-    input_tx: Option<&mpsc::Sender<InputRequest>>,
-) {
-    for effect in core.take_effects() {
-        match effect {
-            Effect::Control(req) => {
-                if let Some(tx) = ctrl_tx {
-                    let _ = tx.try_send(req);
-                }
-            }
-            Effect::Input(req) => {
-                if let Some(tx) = input_tx {
-                    let _ = tx.try_send(req);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn embedded_client_spawns_snapshots_and_shuts_down_cleanly() {
-        let cfg = MacClientConfig {
-            address: "127.0.0.1:24946".parse().unwrap(),
-            identity_path: PathBuf::from("/nonexistent/identity.json"),
-            device_name: Some("MacBook-Test".into()),
-            modifier_policy: ModifierPolicy::SwapCommandAndControl,
-        };
-        let client = MacEmbeddedClient::spawn(cfg, |_| {}).unwrap();
-        assert!(client.is_alive());
-        let snap = client.snapshot();
-        assert!(!snap.connected);
-        assert!(snap.windows.is_empty());
-        drop(client);
     }
 }

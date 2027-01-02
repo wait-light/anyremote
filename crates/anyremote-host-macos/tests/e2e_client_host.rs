@@ -187,3 +187,322 @@ fn macos_embedded_client_connects_to_mac_host_server_and_decodes_real_hevc_over_
     let _ = server_thread.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn macos_host_protocol_launchers_cursor_hittest_and_assets_e2e() {
+    use anyremote_session::{
+        Command, ControlRequest, RequestId, ServerEvent, WindowAssetKind, WindowHit, connect,
+        read_message, write_message,
+    };
+
+    let dir =
+        std::env::temp_dir().join(format!("anyremote-macos-e2e-proto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    generate_identity_pair(&dir).expect("generate mTLS identity pair");
+
+    let server_id: Identity =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("server.json")).unwrap()).unwrap();
+    let client_id: Identity =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("client.json")).unwrap()).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async move {
+        let trust = ServerTrust::legacy_identity(server_id);
+        let mut host =
+            MacHostServer::bind("127.0.0.1:0".parse().unwrap(), trust).expect("bind MacHostServer");
+        let addr = host.local_addr().expect("host local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let next_conn_id = Arc::new(AtomicU64::new(1));
+
+        let stop_bg = stop.clone();
+        let shutdown_bg = shutdown.clone();
+        let srv = tokio::spawn(async move {
+            host.serve_until_shutdown(stop_bg, shutdown_bg, next_conn_id)
+                .await;
+        });
+
+        let link = connect(addr, &client_id).await.expect("QUIC connect");
+        let mut ctrl_send = link.control.send;
+        let mut ctrl_recv = link.control.recv;
+
+        // 1. Welcome flags
+        let welcome: ServerEvent = read_message(&mut ctrl_recv).await.expect("read Welcome");
+        welcome.validate().expect("Welcome valid");
+        let ServerEvent::Welcome {
+            cursor_shape,
+            window_mode_control,
+            window_close,
+            clipboard_sync,
+            ..
+        } = welcome
+        else {
+            panic!("expected Welcome");
+        };
+        assert!(cursor_shape);
+        assert!(window_mode_control);
+        assert!(window_close);
+        assert!(clipboard_sync);
+
+        // Drain initial session/desktop/display events
+        for _ in 0..4 {
+            let ev: ServerEvent = read_message(&mut ctrl_recv).await.expect("initial event");
+            ev.validate().expect("initial event valid");
+        }
+
+        async fn send_and_wait_reply(
+            ctrl_send: &mut quinn::SendStream,
+            ctrl_recv: &mut quinn::RecvStream,
+            id: u64,
+            command: Command,
+        ) -> ServerEvent {
+            write_message(
+                ctrl_send,
+                &ControlRequest {
+                    id: RequestId::new(id).unwrap(),
+                    command,
+                },
+            )
+            .await
+            .expect("write command");
+            loop {
+                let ev: ServerEvent = read_message(ctrl_recv).await.expect("read event");
+                ev.validate().expect("event valid");
+                if ev.request_id().map(RequestId::get) == Some(id) {
+                    return ev;
+                }
+            }
+        }
+
+        // 2. ListLaunchers -> SearchApplications -> ReadLauncherIcon
+        let launchers_ev =
+            send_and_wait_reply(&mut ctrl_send, &mut ctrl_recv, 10, Command::ListLaunchers).await;
+        let ServerEvent::Launchers {
+            launchers,
+            launcher_icons,
+            app_search,
+            ..
+        } = launchers_ev
+        else {
+            panic!("expected Launchers");
+        };
+        assert!(launcher_icons);
+        assert!(app_search);
+        if let Some(first) = launchers.first() {
+            let search_ev = send_and_wait_reply(
+                &mut ctrl_send,
+                &mut ctrl_recv,
+                11,
+                Command::SearchApplications {
+                    query: first.label.chars().take(4).collect(),
+                },
+            )
+            .await;
+            assert!(matches!(
+                search_ev,
+                ServerEvent::ApplicationSearchResults { .. }
+            ));
+
+            let icon_ev = send_and_wait_reply(
+                &mut ctrl_send,
+                &mut ctrl_recv,
+                12,
+                Command::ReadLauncherIcon {
+                    launcher_id: first.id.clone(),
+                },
+            )
+            .await;
+            let ServerEvent::LauncherIcon { image, .. } = icon_ev else {
+                panic!("expected LauncherIcon");
+            };
+            if let Some(bmp) = image {
+                assert!(bmp.width <= 48 && bmp.height <= 48);
+                assert_eq!(bmp.rgba.len(), (bmp.width * bmp.height * 4) as usize);
+            }
+        }
+
+        // 3. SetCursorWatch -> correlated CursorChanged
+        let cur_ev = send_and_wait_reply(
+            &mut ctrl_send,
+            &mut ctrl_recv,
+            13,
+            Command::SetCursorWatch { enabled: true },
+        )
+        .await;
+        assert!(matches!(cur_ev, ServerEvent::CursorChanged { .. }));
+
+        // 4. WindowHitTest: caption area vs client area
+        let cap_ev = send_and_wait_reply(
+            &mut ctrl_send,
+            &mut ctrl_recv,
+            14,
+            Command::WindowHitTest {
+                detached_feedback: false,
+                layout_generation: None,
+                presented_landings: false,
+                attachment: 1,
+                mapping_id: 1,
+                window_id: 1,
+                point: [200, 12],
+            },
+        )
+        .await;
+        let ServerEvent::WindowHitTest {
+            hit: cap_hit,
+            caption_menu,
+            ..
+        } = cap_ev
+        else {
+            panic!("expected WindowHitTest");
+        };
+        assert_eq!(cap_hit, WindowHit::Caption);
+        assert!(caption_menu);
+
+        let cli_ev = send_and_wait_reply(
+            &mut ctrl_send,
+            &mut ctrl_recv,
+            15,
+            Command::WindowHitTest {
+                detached_feedback: false,
+                layout_generation: None,
+                presented_landings: false,
+                attachment: 1,
+                mapping_id: 1,
+                window_id: 1,
+                point: [200, 200],
+            },
+        )
+        .await;
+        let ServerEvent::WindowHitTest {
+            hit: cli_hit,
+            caption_menu: cli_cap,
+            ..
+        } = cli_ev
+        else {
+            panic!("expected WindowHitTest");
+        };
+        assert_eq!(cli_hit, WindowHit::Client);
+        assert!(!cli_cap);
+
+        // 5. ReadWindowAsset on a real discovered window (if any)
+        let wins_ev =
+            send_and_wait_reply(&mut ctrl_send, &mut ctrl_recv, 16, Command::ListWindows).await;
+        if let ServerEvent::Windows { windows, .. } = wins_ev
+            && let Some(first_win) = windows.first()
+        {
+            let asset_ev = send_and_wait_reply(
+                &mut ctrl_send,
+                &mut ctrl_recv,
+                17,
+                Command::ReadWindowAsset {
+                    window_id: first_win.window_id,
+                    kind: WindowAssetKind::Icon,
+                },
+            )
+            .await;
+            assert!(matches!(asset_ev, ServerEvent::WindowAsset { .. }));
+        }
+
+        drop((ctrl_send, ctrl_recv, link.connection));
+        stop.store(true, Ordering::Release);
+        shutdown.notify_waiters();
+        let _ = srv.await;
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arc1_clipboard_file_streaming_roundtrips_over_real_quic() {
+    use anyremote_session::{
+        Server,
+        clipboard_sync::{
+            ClientStream, StreamOpen, build_virtual_file_entries, serve_local_file,
+            stream_remote_file_to_path,
+        },
+        connect,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "anyremote-macos-e2e-arc1-file-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    generate_identity_pair(&dir).expect("generate mTLS identity pair");
+
+    let server_id: Identity =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("server.json")).unwrap()).unwrap();
+    let client_id: Identity =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("client.json")).unwrap()).unwrap();
+
+    // 200 KiB multi-chunk payload (> 3 x 64 KiB chunks)
+    let src_file = dir.join("payload.bin");
+    let payload: Vec<u8> = (0..200_000usize).map(|i| ((i * 31) & 0xFF) as u8).collect();
+    std::fs::write(&src_file, &payload).expect("write source file");
+    let (entries, paths) = build_virtual_file_entries(std::slice::from_ref(&src_file));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].size, payload.len() as u64);
+
+    let dest_file = dir.join("received/payload.bin");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async move {
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &server_id).expect("bind");
+        let addr = server.local_addr().expect("local_addr");
+        let src_paths = paths.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            let link = server.accept().await.expect("accept client");
+            let ClientStream::ClipboardSync(mut stream) = ClientStream::accept(&link.connection)
+                .await
+                .expect("accept ARC1 stream")
+            else {
+                panic!("expected ARC1 clipboard stream");
+            };
+            let StreamOpen::FetchFile {
+                generation,
+                index,
+                offset,
+            } = stream.read_open().await.expect("read FetchFile open")
+            else {
+                panic!("expected FetchFile");
+            };
+            assert_eq!(generation, 7);
+            assert_eq!(index, 0);
+            serve_local_file(&mut stream, &src_paths[index as usize], offset)
+                .await
+                .expect("serve file");
+            stream.complete();
+            // Keep the QUIC server connection alive until the client finishes reading all chunks.
+            let _ = done_rx.await;
+            drop(link);
+            drop(server);
+        });
+
+        let link = connect(addr, &client_id).await.expect("connect");
+        stream_remote_file_to_path(&link.connection, 7, 0, &dest_file)
+            .await
+            .expect("stream remote file");
+        let received = std::fs::read(&dest_file).expect("read received file");
+        assert_eq!(received, payload);
+
+        let _ = done_tx.send(());
+        drop(link);
+        srv.await.expect("server join");
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -111,6 +111,7 @@ dependencies = [
  "anyremote-debug-client",
  "anyremote-host-core",
  "anyremote-host-macos",
+ "anyremote-input",
  "anyremote-session",
  "base64 0.22.1",
  "image",

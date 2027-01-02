@@ -702,6 +702,30 @@ pub fn set_remote_session_microphone(
 }
 
 #[tauri::command]
+#[cfg(target_os = "macos")]
+pub fn set_remote_session_audio(
+    view: WebviewWindow,
+    remotes: tauri::State<'_, crate::macos_remote::MacRemotes>,
+    backend_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    remotes.set_session_audio(&backend_id, enabled)
+}
+
+#[tauri::command]
+#[cfg(target_os = "macos")]
+pub fn set_remote_session_microphone(
+    view: WebviewWindow,
+    remotes: tauri::State<'_, crate::macos_remote::MacRemotes>,
+    backend_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    remotes.set_session_microphone(&backend_id, enabled)
+}
+
+#[tauri::command]
 #[cfg(windows)]
 pub async fn exchange_clipboard(
     view: WebviewWindow,

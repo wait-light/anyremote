@@ -89,6 +89,9 @@ mod hotkey;
 #[cfg(windows)]
 #[path = "launcher_mapped_keys.rs"]
 mod mapped_keys;
+#[cfg(target_os = "macos")]
+#[path = "macos_launcher_hotkey.rs"]
+mod macos_hotkey;
 
 #[cfg(windows)]
 pub(crate) fn apply_launcher_shortcut(
@@ -99,6 +102,14 @@ pub(crate) fn apply_launcher_shortcut(
     if SHORTCUT_UNAVAILABLE.load(std::sync::atomic::Ordering::Acquire) {
         report_shortcut_unavailable(app);
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_launcher_shortcut(
+    app: &AppHandle,
+    shortcut: Option<crate::settings::ParsedShortcut>,
+) {
+    macos_hotkey::apply_shortcut(app, shortcut);
 }
 
 #[tauri::command]

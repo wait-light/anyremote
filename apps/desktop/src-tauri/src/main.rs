@@ -86,16 +86,22 @@ fn main() {
                     .ok_or("Missing main window")?;
                 shell::initialize_library(&window)?;
                 launcher::initialize(app.handle(), &window)?;
-                app.manage(std::sync::Arc::new(
+                let layout_store = std::sync::Arc::new(
                     window_layout_store::WindowLayoutStore::new(config_dir.clone()),
-                ));
+                );
+                app.manage(layout_store.clone());
                 #[cfg(target_os = "macos")]
                 {
+                    let initial_shortcut = app
+                        .state::<settings::AppSettings>()
+                        .parsed_launcher_shortcut();
+                    launcher::apply_launcher_shortcut(app.handle(), initial_shortcut);
                     let mac_local_server =
                         macos_local_server::MacLocalServer::new(config_dir.clone());
                     mac_local_server.initialize(app.handle());
                     app.manage(mac_local_server);
-                    let mac_remotes = macos_remote::MacRemotes::new(config_dir.clone());
+                    let mac_remotes =
+                        macos_remote::MacRemotes::new(config_dir.clone(), layout_store);
                     mac_remotes.initialize(app.handle());
                     app.manage(mac_remotes);
                 }
@@ -141,9 +147,9 @@ fn main() {
                 host::exchange_clipboard,
                 #[cfg(windows)]
                 host::set_remote_microphone,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 host::set_remote_session_audio,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 host::set_remote_session_microphone,
                 #[cfg(windows)]
                 host::cancel_exchange,

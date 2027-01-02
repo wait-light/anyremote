@@ -2,20 +2,14 @@
 //! `anyremote-session::clipboard_sync` (`ARC1`).
 
 use anyremote_host_core::HostError;
-use anyremote_session::{
-    clipboard_sync::{
-        ClipboardFormat, ClipboardOffer, MAX_VIRTUAL_FILE_BYTES, MAX_VIRTUAL_FILES, OfferMessage,
-        VirtualFileEntry,
-    },
-    exchange::valid_relative_path,
+use anyremote_session::clipboard_sync::{
+    ClipboardFormat, ClipboardOffer, MAX_VIRTUAL_FILES, OfferMessage, build_virtual_file_entries,
 };
 use bytes::Bytes;
 use std::{
-    collections::{HashMap, HashSet},
-    fs,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::UNIX_EPOCH,
 };
 
 /// Callback invoked lazily when a macOS app pastes a promised remote file.
@@ -461,108 +455,6 @@ impl HostPasteboard for MacHostClipboard {
     }
     fn write_format(&self, _format: ClipboardFormat, _bytes: &[u8]) -> Result<isize, HostError> {
         Ok(0)
-    }
-}
-
-/// Converts a local filesystem `SystemTime` into a Windows `FILETIME` (100-ns since 1601).
-fn system_time_to_filetime(time: std::time::SystemTime) -> u64 {
-    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
-    time.duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| (d.as_secs().saturating_add(EPOCH_DIFF_SECS)).saturating_mul(10_000_000))
-        .unwrap_or(0)
-}
-
-/// Builds validated `ARC1` virtual file descriptors and matching local paths
-/// from a list of copied filesystem paths (files and/or directories).
-pub fn build_virtual_file_entries(paths: &[PathBuf]) -> (Vec<VirtualFileEntry>, Vec<PathBuf>) {
-    let mut entries = Vec::new();
-    let mut local_paths = Vec::new();
-    let mut seen_upper = HashSet::new();
-
-    for root in paths {
-        if entries.len() >= MAX_VIRTUAL_FILES {
-            break;
-        }
-        let Ok(meta) = fs::metadata(root) else {
-            continue;
-        };
-        let Some(name) = root.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let rel = name.replace('\\', "/");
-        collect_entry(
-            root,
-            &rel,
-            &meta,
-            &mut seen_upper,
-            &mut entries,
-            &mut local_paths,
-        );
-    }
-    (entries, local_paths)
-}
-
-fn collect_entry(
-    path: &Path,
-    rel: &str,
-    meta: &fs::Metadata,
-    seen_upper: &mut HashSet<String>,
-    entries: &mut Vec<VirtualFileEntry>,
-    local_paths: &mut Vec<PathBuf>,
-) {
-    if entries.len() >= MAX_VIRTUAL_FILES {
-        return;
-    }
-    if !valid_relative_path(rel) || rel.encode_utf16().count() >= 260 {
-        return;
-    }
-    let upper = rel.to_uppercase();
-    if !seen_upper.insert(upper) {
-        return;
-    }
-    let modified_filetime = meta.modified().map(system_time_to_filetime).unwrap_or(0);
-    if meta.is_dir() {
-        entries.push(VirtualFileEntry {
-            rel_path: rel.to_owned(),
-            is_dir: true,
-            size: 0,
-            modified_filetime,
-            attributes: 0x10,
-        });
-        local_paths.push(path.to_path_buf());
-        if let Ok(rd) = fs::read_dir(path) {
-            for child in rd.flatten() {
-                if entries.len() >= MAX_VIRTUAL_FILES {
-                    break;
-                }
-                let child_path = child.path();
-                let Ok(child_meta) = fs::metadata(&child_path) else {
-                    continue;
-                };
-                let Some(child_name) = child_path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let child_rel = format!("{rel}/{}", child_name.replace('\\', "/"));
-                collect_entry(
-                    &child_path,
-                    &child_rel,
-                    &child_meta,
-                    seen_upper,
-                    entries,
-                    local_paths,
-                );
-            }
-        }
-    } else if meta.is_file() && meta.len() <= MAX_VIRTUAL_FILE_BYTES {
-        entries.push(VirtualFileEntry {
-            rel_path: rel.to_owned(),
-            is_dir: false,
-            size: meta.len(),
-            modified_filetime,
-            attributes: 0x20,
-        });
-        local_paths.push(path.to_path_buf());
     }
 }
 

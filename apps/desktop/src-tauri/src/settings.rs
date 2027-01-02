@@ -394,7 +394,9 @@ impl AppSettings {
         let effective_language = locale_tag_from_pref(language);
         #[cfg(windows)]
         let autostart = crate::local_server::query_user_autostart();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let autostart = crate::macos_local_server::query_user_autostart();
+        #[cfg(not(any(windows, target_os = "macos")))]
         let autostart = false;
         AppSettingsView {
             language,
@@ -458,6 +460,10 @@ impl AppSettings {
         if let Some(autostart) = patch.autostart {
             crate::local_server::set_user_autostart(autostart)?;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(autostart) = patch.autostart {
+            crate::macos_local_server::set_user_autostart(autostart)?;
+        }
         Ok(SettingsChange {
             view: self.view(),
             language_changed,
@@ -482,7 +488,22 @@ pub fn list_local_microphones(view: WebviewWindow) -> Result<Vec<MicrophoneDevic
             })
             .collect())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use anyremote_client_core::platform::AudioInputBackend as _;
+        let devices = anyremote_client_macos::MacAudioInput::new()
+            .list_input_devices()
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(devices
+            .into_iter()
+            .map(|d| MicrophoneDeviceView {
+                id: d.id,
+                name: d.name,
+                is_default: d.is_default,
+            })
+            .collect())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Ok(Vec::new())
     }
@@ -507,7 +528,7 @@ pub fn set_app_settings(
     crate::host::authorize(&view, None)?;
     let change = settings.update(update)?;
     if change.shortcut_changed {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::launcher::apply_launcher_shortcut(&app, settings.parsed_launcher_shortcut());
     }
     if change.microphone_device_changed {

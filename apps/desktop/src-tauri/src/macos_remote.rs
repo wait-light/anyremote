@@ -8,9 +8,11 @@ use crate::{
     host::{Host, authorize},
     model::{
         Application, ApplicationSearch, Backend, Capabilities, LaunchEntry, LaunchTarget, Mapping,
-        RemoteCommands, RemoteDisplay, RemoteWindow, TrayCatalogState, WindowThumbnail,
+        RemoteCommands, RemoteDisplay, RemoteWindow, SessionAudioView, SessionMicrophoneView,
+        TrayCatalogState, WindowThumbnail,
     },
     profiles::{Profile, ProfileDraft, ProfileStore, RemoteAppearance},
+    window_layout_store::WindowLayoutStore,
 };
 use anyremote_client_core::{
     directory_projection::{parse_display_ui_id, parse_window_ui_id, project_remote_directory},
@@ -104,8 +106,10 @@ struct MainThreadViewer {
     host: MacWindowHost,
     presenter: MacVideoPresenter,
     surfaces: HashMap<(String, u64), MacSurfaceId>,
+    surface_groups: HashMap<(String, u64), String>,
     popup_surfaces: HashMap<(String, u64, u64), MacSurfaceId>,
     surface_clients: Arc<Mutex<HashMap<MacSurfaceId, Arc<MacEmbeddedClient>>>>,
+    layout_store: Option<Arc<WindowLayoutStore>>,
 }
 
 fn view_event_surface(ev: &anyremote_client_macos::MacViewEvent) -> MacSurfaceId {
@@ -151,6 +155,7 @@ fn present_on_main_thread(
     profile_id: String,
     decoded: MacDecodedFrame,
     client: Arc<MacEmbeddedClient>,
+    layout_store: Arc<WindowLayoutStore>,
 ) {
     MAIN_VIEWER.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -197,25 +202,50 @@ fn present_on_main_thread(
                 host,
                 presenter,
                 surfaces: HashMap::new(),
+                surface_groups: HashMap::new(),
                 popup_surfaces: HashMap::new(),
                 surface_clients,
+                layout_store: Some(layout_store.clone()),
             });
         }
         let Some(viewer) = slot.as_mut() else {
             return;
         };
+        if viewer.layout_store.is_none() {
+            viewer.layout_store = Some(layout_store.clone());
+        }
 
         let key = (profile_id.clone(), decoded.header.attachment);
         let surface_id = if let Some(&id) = viewer.surfaces.get(&key) {
             id
         } else {
             let [w, h] = decoded.header.size;
+            let app_group = match &decoded.header.mapping {
+                anyremote_session::media::ViewMapping::Window { window_id, .. } => {
+                    format!("win-{window_id}")
+                }
+                anyremote_session::media::ViewMapping::Desktop { display_id, .. } => {
+                    format!("desktop-{display_id}")
+                }
+            };
+            let initial_bounds = layout_store
+                .resolve_app_placement(
+                    &profile_id,
+                    "macos-default",
+                    &app_group,
+                    &std::collections::BTreeSet::new(),
+                    None,
+                )
+                .map(|(_, p)| {
+                    VirtualRectPx::new(p.bounds[0], p.bounds[1], p.bounds[2], p.bounds[3])
+                })
+                .unwrap_or_else(|| VirtualRectPx::new(120, 120, 120 + w as i32, 120 + h as i32));
             let spec = SurfaceSpec {
                 title: "AnyRemote".into(),
                 kind: SurfaceKind::Independent,
                 alpha_composed: decoded.frame.has_alpha,
                 no_activate: false,
-                initial_bounds: Some(VirtualRectPx::new(120, 120, 120 + w as i32, 120 + h as i32)),
+                initial_bounds: Some(initial_bounds),
                 frame_caps: None,
             };
             let id = match viewer.host.create_surface(&spec) {
@@ -239,7 +269,8 @@ fn present_on_main_thread(
                 decoded.frame.has_alpha,
                 has_layer
             );
-            viewer.surfaces.insert(key, id);
+            viewer.surfaces.insert(key.clone(), id);
+            viewer.surface_groups.insert(key, app_group);
             viewer
                 .surface_clients
                 .lock()
@@ -397,6 +428,23 @@ fn close_profile_surfaces(profile_id: &str) {
                 .collect();
             for key in stale {
                 if let Some(id) = viewer.surfaces.remove(&key) {
+                    if let (Some(store), Some(group), Some(rect)) = (
+                        viewer.layout_store.as_ref(),
+                        viewer.surface_groups.remove(&key),
+                        viewer.host.surface_virtual_rect(id),
+                    ) {
+                        store.record_app_placement(
+                            &key.0,
+                            "macos-default",
+                            &group,
+                            0,
+                            anyremote_client_core::platform::MappedWindowPlacement {
+                                bounds: [rect.left, rect.top, rect.right, rect.bottom],
+                                maximized: false,
+                                minimized: false,
+                            },
+                        );
+                    }
                     viewer
                         .surface_clients
                         .lock()
@@ -451,6 +499,7 @@ fn shutdown_main_thread_viewer() {
 pub(crate) struct MacRemotes {
     store: ProfileStore,
     config_dir: PathBuf,
+    layout_store: Arc<WindowLayoutStore>,
     sessions: Arc<Mutex<HashMap<String, ManagedSession>>>,
 }
 
@@ -468,10 +517,11 @@ pub(crate) struct MacProfileStatus {
 }
 
 impl MacRemotes {
-    pub(crate) fn new(config_dir: PathBuf) -> Self {
+    pub(crate) fn new(config_dir: PathBuf, layout_store: Arc<WindowLayoutStore>) -> Self {
         Self {
             store: ProfileStore::new(config_dir.clone()),
             config_dir,
+            layout_store,
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -551,8 +601,17 @@ impl MacRemotes {
                 tray_state: TrayCatalogState::Unsupported,
                 exchange: None,
                 microphone: None,
-                session_audio: None,
-                session_microphone: None,
+                session_audio: Some(SessionAudioView {
+                    supported: snap.session_audio_supported,
+                    allowed: snap.session_audio_allowed,
+                }),
+                session_microphone: Some(SessionMicrophoneView {
+                    supported: snap.session_mic_supported,
+                    allowed: entry.profile.allow_microphone,
+                    demanded: false,
+                    capturing: snap.session_mic_capturing,
+                    error: None,
+                }),
                 compatibility: None,
             });
 
@@ -637,6 +696,7 @@ impl MacRemotes {
         let app_handle = app.clone();
         let profile_id = profile.id.clone();
         let sessions_ref = self.sessions.clone();
+        let layout_store_cb = self.layout_store.clone();
         let client_slot: Arc<Mutex<Option<Arc<MacEmbeddedClient>>>> = Arc::new(Mutex::new(None));
         let client_slot_cb = client_slot.clone();
 
@@ -672,8 +732,9 @@ impl MacRemotes {
                         .clone()
                     {
                         let pid = profile_id.clone();
+                        let ls = layout_store_cb.clone();
                         let _ = app_handle.run_on_main_thread(move || {
-                            present_on_main_thread(pid, *decoded, client_arc);
+                            present_on_main_thread(pid, *decoded, client_arc, ls);
                         });
                     }
                 }
@@ -784,6 +845,36 @@ impl MacRemotes {
         session
             .client
             .open_display(display_id)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    pub(crate) fn set_session_audio(
+        &self,
+        profile_id: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard
+            .get(profile_id)
+            .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+        session
+            .client
+            .set_session_audio(enabled)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    pub(crate) fn set_session_microphone(
+        &self,
+        profile_id: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = guard
+            .get(profile_id)
+            .ok_or_else(|| format!("unknown remote profile: {profile_id}"))?;
+        session
+            .client
+            .set_microphone(enabled)
             .map_err(|e| format!("{e:#}"))
     }
 
