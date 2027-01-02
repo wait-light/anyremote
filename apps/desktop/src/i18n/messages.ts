@@ -380,6 +380,7 @@ const zhCN = {
     sectionLanguage: '界面语言',
     languageTitle: '显示语言',
     languageDesc: '立即生效于启动器、托盘、任务栏及系统弹窗。',
+    languageDescMac: '立即生效于启动器、顶部菜单栏及系统弹窗。',
     languageSystem: '跟随系统',
     languageZhCn: '简体中文',
     languageEn: 'English',
@@ -388,6 +389,9 @@ const zhCN = {
     sectionStartup: '启动与常驻',
     autostartLabel: '登录 Windows 后自动在后台启动 AnyRemote',
     autostartDesc: '驻留系统托盘并监听全局快捷键，不会自动弹出启动器窗口。',
+    autostartLabelMac: '登录 macOS 后自动在后台启动 AnyRemote',
+    autostartDescMac:
+      '驻留顶部菜单栏并监听全局快捷键，不会自动弹出启动器窗口。',
     sectionAudio: '音频与麦克风',
     microphoneTitle: '麦克风设备',
     microphoneDesc: '开启远端转发麦克风时使用；仅在远端应用录音时按需采集。',
@@ -399,13 +403,17 @@ const zhCN = {
     shortcutOpenLauncherSub: '全局有效，可自定义或禁用',
     shortcutRecordHint:
       '按下组合键（需含 Win / Ctrl / Alt），Esc 取消，Backspace 禁用',
+    shortcutRecordHintMac:
+      '按下组合键（需含 ⌘ / ⌃ / ⌥），Esc 取消，Backspace 禁用',
     shortcutRecording: '请按下快捷键…',
     shortcutDisabled: '已禁用',
     shortcutEditAria: '修改唤起窗口启动器快捷键',
     shortcutDisable: '禁用',
     shortcutReset: '恢复默认',
     shortcutInvalidMod: '快捷键需包含 Win、Ctrl 或 Alt 修饰键。',
+    shortcutInvalidModMac: '快捷键需包含 ⌘、⌃ 或 ⌥ 修饰键。',
     shortcutInvalidReserved: '该组合键为系统保留，请选择其他快捷键。',
+    shortcutInvalidReservedMac: '该组合键为 macOS 系统保留，请选择其他快捷键。',
     shortcutInvalidKey: '不支持该按键，请使用字母、数字、空格或功能键。',
     shortcutOpenSettings: '打开设置',
     shortcutWindowActions: '打开当前窗口操作',
@@ -818,6 +826,8 @@ const en: Messages = {
     languageTitle: 'Display Language',
     languageDesc:
       'Applies immediately to the Launcher, tray menu, Jump Lists, and native dialogs.',
+    languageDescMac:
+      'Applies immediately to the Launcher, menu bar, and native dialogs.',
     languageSystem: 'Follow system',
     languageZhCn: '简体中文',
     languageEn: 'English',
@@ -827,6 +837,9 @@ const en: Messages = {
     autostartLabel: 'Start AnyRemote in background when signing in to Windows',
     autostartDesc:
       'Keeps AnyRemote in the system tray for instant hotkey access without opening the Launcher on sign-in.',
+    autostartLabelMac: 'Start AnyRemote in background when signing in to macOS',
+    autostartDescMac:
+      'Keeps AnyRemote in the menu bar for instant hotkey access without opening the Launcher on sign-in.',
     sectionAudio: 'Audio & Microphone',
     microphoneTitle: 'Microphone Device',
     microphoneDesc:
@@ -839,13 +852,17 @@ const en: Messages = {
     shortcutOpenLauncherSub: 'Global hotkey, customizable or optional',
     shortcutRecordHint:
       'Press a chord with Win, Ctrl, or Alt · Esc to cancel · Backspace to disable',
+    shortcutRecordHintMac:
+      'Press a chord with ⌘, ⌃, or ⌥ · Esc to cancel · Backspace to disable',
     shortcutRecording: 'Press shortcut…',
     shortcutDisabled: 'Disabled',
     shortcutEditAria: 'Change Open Launcher shortcut',
     shortcutDisable: 'Disable',
     shortcutReset: 'Reset',
     shortcutInvalidMod: 'Shortcut must include Win, Ctrl, or Alt.',
+    shortcutInvalidModMac: 'Shortcut must include ⌘, ⌃, or ⌥.',
     shortcutInvalidReserved: 'That chord is reserved by Windows.',
+    shortcutInvalidReservedMac: 'That chord is reserved by macOS.',
     shortcutInvalidKey:
       'Unsupported key. Use a letter, number, Space, or F1–F12.',
     shortcutOpenSettings: 'Open Settings',

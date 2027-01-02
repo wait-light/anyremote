@@ -74,12 +74,36 @@ function domEventKeyName(e: KeyboardEvent<HTMLElement>): string | null {
   return null;
 }
 
-function localizeShortcutError(reason: string, t: Messages['general']): string {
+function localizeShortcutError(
+  reason: string,
+  t: Messages['general'],
+  isMac: boolean,
+): string {
   const lower = reason.toLowerCase();
-  if (lower.includes('win, ctrl, or alt')) return t.shortcutInvalidMod;
-  if (lower.includes('reserved')) return t.shortcutInvalidReserved;
+  if (lower.includes('win, ctrl, or alt')) {
+    return isMac ? t.shortcutInvalidModMac : t.shortcutInvalidMod;
+  }
+  if (lower.includes('reserved')) {
+    return isMac ? t.shortcutInvalidReservedMac : t.shortcutInvalidReserved;
+  }
   if (lower.includes('unsupported')) return t.shortcutInvalidKey;
   return reason;
+}
+
+function formatShortcutPart(part: string, isMac: boolean): string {
+  if (!isMac) return part;
+  switch (part) {
+    case 'Win':
+      return '⌘';
+    case 'Ctrl':
+      return '⌃';
+    case 'Alt':
+      return '⌥';
+    case 'Shift':
+      return '⇧';
+    default:
+      return part;
+  }
 }
 
 export function GeneralSettingsPanel({
@@ -130,12 +154,14 @@ export function GeneralSettingsPanel({
   const [micLoaded, setMicLoaded] = useState(false);
   const [micMenuOpen, setMicMenuOpen] = useState(false);
   const [micActiveIndex, setMicActiveIndex] = useState(0);
-  const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+  const modifier = isMac ? '⌘' : 'Ctrl';
 
   const currentShortcut =
     settings === null ? DEFAULT_LAUNCHER_SHORTCUT : settings.launcherShortcut;
   const selectedMicId = settings?.microphoneDeviceId ?? null;
-  const usesNativeRecorder = Boolean(settingsGateway?.setShortcutRecording);
+  const usesNativeRecorder =
+    !isMac && Boolean(settingsGateway?.setShortcutRecording);
 
   const refreshMicrophones = useCallback(() => {
     const listMicrophones = settingsGateway?.listMicrophones;
@@ -217,7 +243,7 @@ export function GeneralSettingsPanel({
           },
           onInvalid: (reason) => {
             if (disposed) return;
-            setShortcutError(localizeShortcutError(reason, t.general));
+            setShortcutError(localizeShortcutError(reason, t.general, isMac));
           },
         })
         .then((stop) => {
@@ -241,6 +267,7 @@ export function GeneralSettingsPanel({
       }
     };
   }, [
+    isMac,
     recording,
     settingsGateway,
     setLauncherShortcut,
@@ -273,7 +300,9 @@ export function GeneralSettingsPanel({
       return;
     }
     if (!e.metaKey && !e.ctrlKey && !e.altKey) {
-      setShortcutError(t.general.shortcutInvalidMod);
+      setShortcutError(
+        isMac ? t.general.shortcutInvalidModMac : t.general.shortcutInvalidMod,
+      );
       return;
     }
     if (
@@ -284,7 +313,11 @@ export function GeneralSettingsPanel({
         keyName === 'F4') ||
       (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && keyName === 'L')
     ) {
-      setShortcutError(t.general.shortcutInvalidReserved);
+      setShortcutError(
+        isMac
+          ? t.general.shortcutInvalidReservedMac
+          : t.general.shortcutInvalidReserved,
+      );
       return;
     }
 
@@ -629,7 +662,7 @@ export function GeneralSettingsPanel({
                     {t.general.languageTitle}
                   </div>
                   <div className="server-service-sub">
-                    {t.general.languageDesc}
+                    {isMac ? t.general.languageDescMac : t.general.languageDesc}
                   </div>
                 </div>
                 <div
@@ -882,10 +915,14 @@ export function GeneralSettingsPanel({
                   />
                   <span>
                     <span className="general-check-title">
-                      {t.general.autostartLabel}
+                      {isMac
+                        ? t.general.autostartLabelMac
+                        : t.general.autostartLabel}
                     </span>
                     <span className="general-check-sub">
-                      {t.general.autostartDesc}
+                      {isMac
+                        ? t.general.autostartDescMac
+                        : t.general.autostartDesc}
                     </span>
                   </span>
                 </label>
@@ -915,7 +952,9 @@ export function GeneralSettingsPanel({
                     {shortcutError
                       ? shortcutError
                       : recording
-                        ? t.general.shortcutRecordHint
+                        ? isMac
+                          ? t.general.shortcutRecordHintMac
+                          : t.general.shortcutRecordHint
                         : t.general.shortcutOpenLauncherSub}
                   </div>
                 </div>
@@ -944,7 +983,9 @@ export function GeneralSettingsPanel({
                     ) : shortcutParts.length > 0 ? (
                       <span className="launcher-keys">
                         {shortcutParts.map((part) => (
-                          <kbd key={part}>{part}</kbd>
+                          <kbd key={part}>
+                            {formatShortcutPart(part, isMac)}
+                          </kbd>
                         ))}
                       </span>
                     ) : (
@@ -1007,9 +1048,18 @@ export function GeneralSettingsPanel({
               <div className="general-kv-row">
                 <span>{t.general.shortcutSwitchDesktop}</span>
                 <span className="launcher-keys">
-                  <kbd>Win</kbd>
-                  <kbd>Ctrl</kbd>
-                  <kbd>← / →</kbd>
+                  {isMac ? (
+                    <>
+                      <kbd>⌃</kbd>
+                      <kbd>← / →</kbd>
+                    </>
+                  ) : (
+                    <>
+                      <kbd>Win</kbd>
+                      <kbd>Ctrl</kbd>
+                      <kbd>← / →</kbd>
+                    </>
+                  )}
                 </span>
               </div>
               <div className="general-kv-row">
