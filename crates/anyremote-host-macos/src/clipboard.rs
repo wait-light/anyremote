@@ -18,6 +18,9 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+/// Callback invoked lazily when a macOS app pastes a promised remote file.
+pub type HostFilePromiseFetcher = std::sync::Arc<dyn Fn(u64, u32, &Path) -> bool + Send + Sync>;
+
 /// Abstraction over the host OS pasteboard so production uses `NSPasteboard`
 /// while tests can run without mutating the developer's macOS clipboard.
 pub trait HostPasteboard: Send + Sync + 'static {
@@ -29,6 +32,14 @@ pub trait HostPasteboard: Send + Sync + 'static {
         Vec::new()
     }
     fn write_file_paths(&self, _paths: &[PathBuf]) -> Result<isize, HostError> {
+        Ok(self.change_count())
+    }
+    fn write_file_promises(
+        &self,
+        _generation: u64,
+        _items: &[(u32, String)],
+        _fetcher: HostFilePromiseFetcher,
+    ) -> Result<isize, HostError> {
         Ok(self.change_count())
     }
 }
@@ -338,6 +349,88 @@ mod native_pasteboard {
                 Ok(count_fn(pb, sel(c"changeCount")))
             }
         }
+
+        fn write_file_promises(
+            &self,
+            generation: u64,
+            items: &[(u32, String)],
+            fetcher: HostFilePromiseFetcher,
+        ) -> Result<isize, HostError> {
+            use std::ffi::CString;
+
+            unsafe extern "C" fn fetch_trampoline(
+                ctx: *mut c_void,
+                generation: u64,
+                entry_index: u32,
+                dest_path_utf8: *const c_char,
+            ) -> bool {
+                if ctx.is_null() || dest_path_utf8.is_null() {
+                    return false;
+                }
+                // SAFETY: `ctx` is a heap-allocated `Box<HostFilePromiseFetcher>` alive until `release_trampoline`.
+                let fetcher = unsafe { &*(ctx as *const HostFilePromiseFetcher) };
+                // SAFETY: Objective-C passes a valid NUL-terminated UTF-8 path string.
+                let Ok(path_str) = unsafe { CStr::from_ptr(dest_path_utf8) }.to_str() else {
+                    return false;
+                };
+                fetcher(generation, entry_index, Path::new(path_str))
+            }
+
+            unsafe extern "C" fn release_trampoline(ctx: *mut c_void) {
+                if !ctx.is_null() {
+                    // SAFETY: Matches `Box::into_raw(Box::new(fetcher))` below.
+                    unsafe {
+                        let _ = Box::from_raw(ctx as *mut HostFilePromiseFetcher);
+                    }
+                }
+            }
+
+            unsafe extern "C" {
+                fn anyremote_host_write_file_promises(
+                    generation: u64,
+                    names_utf8: *const *const c_char,
+                    entry_indices: *const u32,
+                    count: usize,
+                    ctx: *mut c_void,
+                    fetch_cb: unsafe extern "C" fn(*mut c_void, u64, u32, *const c_char) -> bool,
+                    release_cb: unsafe extern "C" fn(*mut c_void),
+                ) -> isize;
+            }
+
+            let mut c_names = Vec::with_capacity(items.len());
+            let mut indices = Vec::with_capacity(items.len());
+            for (idx, name) in items {
+                if let Ok(cstr) = CString::new(name.as_str()) {
+                    c_names.push(cstr);
+                    indices.push(*idx);
+                }
+            }
+            if c_names.is_empty() {
+                return Err(HostError::Native(
+                    "no valid file promise names to publish".into(),
+                ));
+            }
+            let ptrs: Vec<*const c_char> = c_names.iter().map(|s| s.as_ptr()).collect();
+            let ctx = Box::into_raw(Box::new(fetcher)) as *mut c_void;
+            // SAFETY: Synchronous FFI call; Objective-C owns `ctx` and invokes `release_trampoline`.
+            let new_count = unsafe {
+                anyremote_host_write_file_promises(
+                    generation,
+                    ptrs.as_ptr(),
+                    indices.as_ptr(),
+                    ptrs.len(),
+                    ctx,
+                    fetch_trampoline,
+                    release_trampoline,
+                )
+            };
+            if new_count < 0 {
+                return Err(HostError::Native(
+                    "NSPasteboard writeObjects(NSFilePromiseProvider) failed".into(),
+                ));
+            }
+            Ok(new_count)
+        }
     }
 }
 
@@ -590,6 +683,22 @@ impl ClipboardSyncState {
     /// Applies remotely downloaded file URLs into the host pasteboard and suppresses echo.
     pub fn apply_remote_files(&self, paths: &[PathBuf]) -> Result<(), HostError> {
         let new_count = self.pasteboard.write_file_paths(paths)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_seen_change_count = new_count;
+        guard.suppressed_change_count = Some(new_count);
+        Ok(())
+    }
+
+    /// Publishes lazy `NSFilePromiseProvider` promises for large remote files and suppresses echo.
+    pub fn apply_remote_file_promises(
+        &self,
+        generation: u64,
+        items: &[(u32, String)],
+        fetcher: HostFilePromiseFetcher,
+    ) -> Result<(), HostError> {
+        let new_count = self
+            .pasteboard
+            .write_file_promises(generation, items, fetcher)?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.last_seen_change_count = new_count;
         guard.suppressed_change_count = Some(new_count);

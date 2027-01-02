@@ -57,6 +57,12 @@ pub enum HidBrokerCommand {
     Ping,
     /// Updates a single mouse button state and posts a virtual HID pointing report.
     SetButton { button: HidMouseButton, down: bool },
+    /// Updates a single USB HID keyboard key state (`usage_page = 0x07` for Keyboard/Keypad).
+    SetKey {
+        usage_page: u16,
+        usage: u16,
+        down: bool,
+    },
     /// Posts a relative pointer motion report (`dx`, `dy` in `i8` HID units).
     MoveRelative { dx: i8, dy: i8 },
     /// Posts a vertical/horizontal scroll wheel report.
@@ -89,6 +95,7 @@ pub struct HidBrokerClient {
     stream: Option<std::os::unix::net::UnixStream>,
     last_attempt: Option<Instant>,
     any_button_down: bool,
+    any_key_down: bool,
 }
 
 impl Default for HidBrokerClient {
@@ -106,6 +113,7 @@ impl HidBrokerClient {
             stream: None,
             last_attempt: None,
             any_button_down: false,
+            any_key_down: false,
         }
     }
 
@@ -180,11 +188,32 @@ impl HidBrokerClient {
         .is_ok()
     }
 
-    /// Releases all virtual mouse buttons if any were pressed through this client.
+    /// Sends a USB HID keyboard key transition to the virtual HID broker.
+    ///
+    /// Returns `true` if handled by DriverKit virtual keyboard, or `false` if unavailable
+    /// so the caller can fall back to `CGEventPost`.
+    pub fn try_set_key(&mut self, usage_page: u16, usage: u16, down: bool) -> bool {
+        let cmd = HidBrokerCommand::SetKey {
+            usage_page,
+            usage,
+            down,
+        };
+        if self.send_command(&cmd).is_ok() {
+            if down {
+                self.any_key_down = true;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Releases all virtual mouse buttons and keys if any were pressed through this client.
     pub fn release_all(&mut self) {
-        if self.any_button_down {
+        if self.any_button_down || self.any_key_down {
             let _ = self.send_command(&HidBrokerCommand::ReleaseAll);
             self.any_button_down = false;
+            self.any_key_down = false;
         }
     }
 
@@ -291,6 +320,8 @@ mod tests {
         assert!(client.try_move_relative(200, -150));
         assert!(client.try_scroll(-3, 0));
         assert!(client.try_set_button(Button::Left, false));
+        assert!(client.try_set_key(0x07, 0x04, true));
+        assert!(client.try_set_key(0x07, 0x04, false));
         drop(client);
 
         let received = server.join().expect("server thread");
@@ -310,6 +341,16 @@ mod tests {
                 },
                 HidBrokerCommand::SetButton {
                     button: HidMouseButton::Left,
+                    down: false,
+                },
+                HidBrokerCommand::SetKey {
+                    usage_page: 0x07,
+                    usage: 0x04,
+                    down: true,
+                },
+                HidBrokerCommand::SetKey {
+                    usage_page: 0x07,
+                    usage: 0x04,
                     down: false,
                 },
                 HidBrokerCommand::ReleaseAll,

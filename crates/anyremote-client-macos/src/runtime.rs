@@ -411,7 +411,49 @@ fn spawn_decode_worker(
         .expect("spawn VideoToolbox decode worker")
 }
 
-const MAX_AUTO_STAGED_CLIPBOARD_BYTES: u64 = 512 * 1024 * 1024;
+const LAZY_FILE_PROMISE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_AUTO_STAGED_CLIPBOARD_BYTES: u64 = LAZY_FILE_PROMISE_THRESHOLD_BYTES;
+
+async fn stream_single_remote_file_to_path(
+    conn: &quinn::Connection,
+    generation: u64,
+    index: u32,
+    dest: &std::path::Path,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let open = StreamOpen::FetchFile {
+        generation,
+        index,
+        offset: 0,
+    };
+    let mut fetch = clipboard_sync::Stream::open(conn, &open).await?;
+    let FetchReply::Ok { size } = read_message::<_, FetchReply>(fetch.recv_mut()).await? else {
+        anyhow::bail!("remote clipboard file unavailable");
+    };
+    anyhow::ensure!(
+        size <= clipboard_sync::MAX_VIRTUAL_FILE_BYTES,
+        "remote clipboard file exceeds protocol limit"
+    );
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = std::fs::File::create(dest)?;
+    let mut buf = vec![0u8; clipboard_sync::CHUNK_BYTES];
+    let mut left = size;
+    while left > 0 {
+        let want = (left as usize).min(buf.len());
+        let n = fetch.recv_mut().read(&mut buf[..want]).await?.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        left -= n as u64;
+    }
+    out.flush()?;
+    fetch.complete();
+    Ok(())
+}
 
 async fn serve_local_clipboard_file(
     stream: &mut clipboard_sync::Stream,
@@ -552,7 +594,39 @@ fn spawn_client_server_stream_task(
                 while let Ok(msg) = read_message::<_, OfferMessage>(&mut offer_recv).await {
                     if let OfferMessage::Offer(offer) = msg {
                         if !offer.files.is_empty() {
-                            if let Ok(paths) = fetch_remote_clipboard_files(&conn_rx, &offer).await
+                            let total_bytes: u64 = offer
+                                .files
+                                .iter()
+                                .filter(|e| !e.is_dir)
+                                .try_fold(0u64, |acc, e| acc.checked_add(e.size))
+                                .unwrap_or(u64::MAX);
+                            let all_top_files = offer
+                                .files
+                                .iter()
+                                .all(|e| !e.is_dir && !e.rel_path.contains('/'));
+                            if total_bytes > LAZY_FILE_PROMISE_THRESHOLD_BYTES && all_top_files {
+                                let items: Vec<(u32, String)> = offer
+                                    .files
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, e)| (i as u32, e.rel_path.clone()))
+                                    .collect();
+                                let conn_lazy = conn_rx.clone();
+                                let rt_handle = tokio::runtime::Handle::current();
+                                let fetcher: crate::clipboard::ClientFilePromiseFetcher =
+                                    Arc::new(move |gen_id, idx, dest| {
+                                        rt_handle
+                                            .block_on(stream_single_remote_file_to_path(
+                                                &conn_lazy, gen_id, idx, dest,
+                                            ))
+                                            .is_ok()
+                                    });
+                                let _ = cb_rx
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .write_local_file_promises(offer.generation, &items, fetcher);
+                            } else if let Ok(paths) =
+                                fetch_remote_clipboard_files(&conn_rx, &offer).await
                                 && !paths.is_empty()
                             {
                                 let _ = cb_rx

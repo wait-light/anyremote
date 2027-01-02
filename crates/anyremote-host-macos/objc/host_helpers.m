@@ -395,3 +395,236 @@ bool anyremote_macos_read_current_cursor(
         return true;
     }
 }
+
+typedef void (*anyremote_sys_event_cb)(void *ctx);
+
+@interface AnyRemoteSystemMonitor : NSObject
+@property (nonatomic, assign) void *ctx;
+@property (nonatomic, assign) anyremote_sys_event_cb displayCb;
+@property (nonatomic, assign) anyremote_sys_event_cb wakeCb;
+@property (nonatomic, assign) BOOL stopped;
+@end
+
+@implementation AnyRemoteSystemMonitor
+
+- (void)handleWakeOrUnlock:(NSNotification *)note {
+    (void)note;
+    if (!self.stopped && self.wakeCb != NULL) {
+        self.wakeCb(self.ctx);
+    }
+}
+
+@end
+
+static void anyremote_display_reconfig_cb(
+    CGDirectDisplayID display,
+    CGDisplayChangeSummaryFlags flags,
+    void *userInfo
+) {
+    (void)display;
+    if ((flags & kCGDisplayBeginConfigurationFlag) != 0) {
+        return;
+    }
+    if (userInfo == NULL) {
+        return;
+    }
+    AnyRemoteSystemMonitor *mon = (__bridge AnyRemoteSystemMonitor *)userInfo;
+    if (!mon.stopped && mon.displayCb != NULL) {
+        mon.displayCb(mon.ctx);
+    }
+}
+
+void *anyremote_macos_start_system_monitor(
+    void *ctx,
+    anyremote_sys_event_cb on_display_change,
+    anyremote_sys_event_cb on_wake
+) {
+    @autoreleasepool {
+        AnyRemoteSystemMonitor *mon = [[AnyRemoteSystemMonitor alloc] init];
+        mon.ctx = ctx;
+        mon.displayCb = on_display_change;
+        mon.wakeCb = on_wake;
+        mon.stopped = NO;
+
+        void *raw = (__bridge_retained void *)mon;
+        CGDisplayRegisterReconfigurationCallback(anyremote_display_reconfig_cb, raw);
+
+        NSNotificationCenter *ws_nc = [[NSWorkspace sharedWorkspace] notificationCenter];
+        [ws_nc addObserver:mon
+                  selector:@selector(handleWakeOrUnlock:)
+                      name:NSWorkspaceDidWakeNotification
+                    object:nil];
+        [ws_nc addObserver:mon
+                  selector:@selector(handleWakeOrUnlock:)
+                      name:NSWorkspaceScreensDidWakeNotification
+                    object:nil];
+
+        NSDistributedNotificationCenter *dist_nc = [NSDistributedNotificationCenter defaultCenter];
+        [dist_nc addObserver:mon
+                    selector:@selector(handleWakeOrUnlock:)
+                        name:@"com.apple.screenIsUnlocked"
+                      object:nil];
+
+        return raw;
+    }
+}
+
+void anyremote_macos_stop_system_monitor(void *raw_handle) {
+    if (raw_handle == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        AnyRemoteSystemMonitor *mon = (__bridge_transfer AnyRemoteSystemMonitor *)raw_handle;
+        mon.stopped = YES;
+        mon.displayCb = NULL;
+        mon.wakeCb = NULL;
+        CGDisplayRemoveReconfigurationCallback(anyremote_display_reconfig_cb, raw_handle);
+        [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:mon];
+        [[NSDistributedNotificationCenter defaultCenter] removeObserver:mon];
+    }
+}
+
+typedef bool (*anyremote_host_promise_fetch_cb)(
+    void *ctx,
+    uint64_t generation,
+    uint32_t entry_index,
+    const char *dest_path_utf8
+);
+
+typedef void (*anyremote_host_promise_release_cb)(void *ctx);
+
+@interface AnyRemoteHostPromiseBatch : NSObject
+@property (nonatomic, assign) void *ctx;
+@property (nonatomic, assign) anyremote_host_promise_fetch_cb fetchCb;
+@property (nonatomic, assign) anyremote_host_promise_release_cb releaseCb;
+@end
+
+@implementation AnyRemoteHostPromiseBatch
+- (void)dealloc {
+    if (self.ctx != NULL && self.releaseCb != NULL) {
+        self.releaseCb(self.ctx);
+        self.ctx = NULL;
+    }
+}
+@end
+
+@interface AnyRemoteHostPromiseDelegate : NSObject <NSFilePromiseProviderDelegate>
+@property (nonatomic, strong) AnyRemoteHostPromiseBatch *batch;
+@property (nonatomic, assign) uint64_t generation;
+@property (nonatomic, assign) uint32_t entryIndex;
+@property (nonatomic, copy) NSString *fileName;
+@end
+
+@implementation AnyRemoteHostPromiseDelegate
+
++ (NSOperationQueue *)sharedQueue {
+    static NSOperationQueue *queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = [[NSOperationQueue alloc] init];
+        queue.name = @"dev.anyremote.host.filePromiseQueue";
+        queue.maxConcurrentOperationCount = 2;
+    });
+    return queue;
+}
+
+- (NSString *)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
+                  fileNameForType:(NSString *)fileType {
+    (void)filePromiseProvider;
+    (void)fileType;
+    return self.fileName ?: @"remote-file";
+}
+
+- (NSOperationQueue *)operationQueueForFilePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider {
+    (void)filePromiseProvider;
+    return [AnyRemoteHostPromiseDelegate sharedQueue];
+}
+
+- (void)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
+          writePromiseToURL:(NSURL *)url
+          completionHandler:(void (^)(NSError * _Nullable))completionHandler {
+    (void)filePromiseProvider;
+    const char *destPath = url.path.UTF8String;
+    if (destPath == NULL || self.batch == nil || self.batch.fetchCb == NULL) {
+        NSError *err = [NSError errorWithDomain:@"dev.anyremote.clipboard"
+                                           code:-1
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Invalid file promise target" }];
+        completionHandler(err);
+        return;
+    }
+    BOOL ok = self.batch.fetchCb(self.batch.ctx, self.generation, self.entryIndex, destPath);
+    if (ok) {
+        completionHandler(nil);
+    } else {
+        NSError *err = [NSError errorWithDomain:@"dev.anyremote.clipboard"
+                                           code:-2
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Remote ARC1 file transfer failed" }];
+        completionHandler(err);
+    }
+}
+
+@end
+
+static NSArray<AnyRemoteHostPromiseDelegate *> *gHostActivePromiseDelegates = nil;
+
+intptr_t anyremote_host_write_file_promises(
+    uint64_t generation,
+    const char *const *names_utf8,
+    const uint32_t *entry_indices,
+    size_t count,
+    void *ctx,
+    anyremote_host_promise_fetch_cb fetch_cb,
+    anyremote_host_promise_release_cb release_cb
+) {
+    if (names_utf8 == NULL || entry_indices == NULL || count == 0 || fetch_cb == NULL) {
+        if (ctx != NULL && release_cb != NULL) {
+            release_cb(ctx);
+        }
+        return -1;
+    }
+    @autoreleasepool {
+        AnyRemoteHostPromiseBatch *batch = [[AnyRemoteHostPromiseBatch alloc] init];
+        batch.ctx = ctx;
+        batch.fetchCb = fetch_cb;
+        batch.releaseCb = release_cb;
+
+        NSMutableArray<NSFilePromiseProvider *> *providers = [NSMutableArray arrayWithCapacity:count];
+        NSMutableArray<AnyRemoteHostPromiseDelegate *> *delegates = [NSMutableArray arrayWithCapacity:count];
+
+        for (size_t i = 0; i < count; i++) {
+            if (names_utf8[i] == NULL) {
+                continue;
+            }
+            NSString *name = [NSString stringWithUTF8String:names_utf8[i]];
+            if (name == nil || name.length == 0) {
+                continue;
+            }
+            AnyRemoteHostPromiseDelegate *del = [[AnyRemoteHostPromiseDelegate alloc] init];
+            del.batch = batch;
+            del.generation = generation;
+            del.entryIndex = entry_indices[i];
+            del.fileName = name;
+
+            NSFilePromiseProvider *provider =
+                [[NSFilePromiseProvider alloc] initWithFileType:@"public.data" delegate:del];
+            [delegates addObject:del];
+            [providers addObject:provider];
+        }
+
+        if (providers.count == 0) {
+            return -1;
+        }
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) {
+            return -1;
+        }
+        [pb clearContents];
+        BOOL ok = [pb writeObjects:providers];
+        if (!ok) {
+            return -1;
+        }
+        gHostActivePromiseDelegates = [delegates copy];
+        return (intptr_t)[pb changeCount];
+    }
+}

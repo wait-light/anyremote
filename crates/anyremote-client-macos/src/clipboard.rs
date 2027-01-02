@@ -117,6 +117,9 @@ impl ClipboardChunkReader for FileChunkReader {
     }
 }
 
+/// Callback invoked lazily when a macOS app pastes a promised remote file.
+pub type ClientFilePromiseFetcher = std::sync::Arc<dyn Fn(u64, u32, &Path) -> bool + Send + Sync>;
+
 /// macOS `ClipboardBackend` reading/writing `NSPasteboard` formats and serving
 /// locally offered virtual files in bounded streaming chunks.
 pub struct MacClipboardBackend {
@@ -336,6 +339,97 @@ impl MacClipboardBackend {
                 transmute(objc_msgSend as *const ());
             count_fn(pb, sel(c"changeCount"))
         };
+        self.last_seen_change_count = new_count;
+        self.suppressed_change_count = Some(new_count);
+        Ok(new_count)
+    }
+
+    /// Writes lazy `NSFilePromiseProvider` entries to `[NSPasteboard generalPasteboard]`
+    /// so gigabyte-scale files are streamed over QUIC (`ARC1`) on demand only when the
+    /// user actually pastes them in Finder or another macOS app.
+    pub fn write_local_file_promises(
+        &mut self,
+        generation: u64,
+        items: &[(u32, String)],
+        fetcher: ClientFilePromiseFetcher,
+    ) -> Result<isize, PlatformError> {
+        use std::ffi::CString;
+
+        type FetcherBox = ClientFilePromiseFetcher;
+
+        unsafe extern "C" fn fetch_trampoline(
+            ctx: *mut c_void,
+            generation: u64,
+            entry_index: u32,
+            dest_path_utf8: *const c_char,
+        ) -> bool {
+            if ctx.is_null() || dest_path_utf8.is_null() {
+                return false;
+            }
+            // SAFETY: `ctx` is a heap-allocated `Box<FetcherBox>` alive until `release_trampoline`.
+            let fetcher = unsafe { &*(ctx as *const FetcherBox) };
+            // SAFETY: Objective-C passes a valid NUL-terminated UTF-8 path string.
+            let Ok(path_str) = unsafe { CStr::from_ptr(dest_path_utf8) }.to_str() else {
+                return false;
+            };
+            fetcher(generation, entry_index, Path::new(path_str))
+        }
+
+        unsafe extern "C" fn release_trampoline(ctx: *mut c_void) {
+            if !ctx.is_null() {
+                // SAFETY: Matches `Box::into_raw(Box::new(fetcher))` below.
+                unsafe {
+                    let _ = Box::from_raw(ctx as *mut FetcherBox);
+                }
+            }
+        }
+
+        unsafe extern "C" {
+            fn anyremote_client_write_file_promises(
+                generation: u64,
+                names_utf8: *const *const c_char,
+                entry_indices: *const u32,
+                count: usize,
+                ctx: *mut c_void,
+                fetch_cb: unsafe extern "C" fn(*mut c_void, u64, u32, *const c_char) -> bool,
+                release_cb: unsafe extern "C" fn(*mut c_void),
+            ) -> isize;
+        }
+
+        let mut c_names = Vec::with_capacity(items.len());
+        let mut indices = Vec::with_capacity(items.len());
+        for (idx, name) in items {
+            if let Ok(cstr) = CString::new(name.as_str()) {
+                c_names.push(cstr);
+                indices.push(*idx);
+            }
+        }
+        if c_names.is_empty() {
+            return Err(PlatformError::Native(
+                "no valid file promise names to publish".into(),
+            ));
+        }
+        let ptrs: Vec<*const c_char> = c_names.iter().map(|s| s.as_ptr()).collect();
+        let ctx = Box::into_raw(Box::new(fetcher)) as *mut c_void;
+
+        // SAFETY: `ptrs` and `indices` stay valid for the synchronous FFI call;
+        // Objective-C takes ownership of `ctx` and invokes `release_trampoline` on dealloc.
+        let new_count = unsafe {
+            anyremote_client_write_file_promises(
+                generation,
+                ptrs.as_ptr(),
+                indices.as_ptr(),
+                ptrs.len(),
+                ctx,
+                fetch_trampoline,
+                release_trampoline,
+            )
+        };
+        if new_count < 0 {
+            return Err(PlatformError::Native(
+                "NSPasteboard writeObjects(NSFilePromiseProvider) failed".into(),
+            ));
+        }
         self.last_seen_change_count = new_count;
         self.suppressed_change_count = Some(new_count);
         Ok(new_count)

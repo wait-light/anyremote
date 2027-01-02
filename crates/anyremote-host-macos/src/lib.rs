@@ -11,6 +11,7 @@ pub mod observer;
 pub mod runtime;
 #[cfg(target_os = "macos")]
 pub mod sck;
+pub mod system_events;
 pub mod text;
 
 pub use audio::{MacAudioCaptureBackend, MacAudioPacketizer};

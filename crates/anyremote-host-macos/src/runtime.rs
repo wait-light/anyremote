@@ -629,11 +629,48 @@ async fn serve_link_session(
     let mut attachment_viewports: HashMap<u64, (WindowOutputOverride, u32)> = HashMap::new();
     let mut cursor_watch = false;
     let mut last_cursor_hash: Option<u64> = None;
+    let sys_monitor = crate::system_events::MacSystemMonitor::start();
     let mut directory_tick = tokio::time::interval(Duration::from_secs(2));
     directory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let req = tokio::select! {
+            _ = sys_monitor.display_changed().notified() => {
+                // Display hotplug / resolution / scale change: push updated display topology
+                // immediately and force all active SCStream capture/encoder pipelines to rebuild.
+                for stream in active_streams.values() {
+                    stream.force_reconfigure.store(true, Ordering::Release);
+                    stream.force_keyframe.store(true, Ordering::Release);
+                }
+                let cur_displays: Vec<_> = observer
+                    .snapshot_displays()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.info)
+                    .collect();
+                if cur_displays != last_displays {
+                    last_displays = cur_displays.clone();
+                    if write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::DisplaysChanged { displays: cur_displays },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
+            _ = sys_monitor.woke_or_unlocked().notified() => {
+                // System wake or screen unlock: rebuild active SCStream capture sessions
+                // and emit a fresh IDR keyframe so clients recover without reconnecting.
+                for stream in active_streams.values() {
+                    stream.force_reconfigure.store(true, Ordering::Release);
+                    stream.force_keyframe.store(true, Ordering::Release);
+                }
+                continue;
+            }
             _ = cursor_probe_notify.notified(), if cursor_watch => {
                 if let Some((hash, shape)) = crate::launchers::read_current_cursor()
                     && last_cursor_hash != Some(hash)
@@ -1810,7 +1847,43 @@ fn spawn_clipboard_sync_task(connection: quinn::Connection) -> tokio::task::Join
                             {
                                 if let OfferMessage::Offer(offer) = msg {
                                     if !offer.files.is_empty() {
-                                        if let Ok(paths) =
+                                        let total_bytes: u64 = offer
+                                            .files
+                                            .iter()
+                                            .filter(|e| !e.is_dir)
+                                            .try_fold(0u64, |acc, e| acc.checked_add(e.size))
+                                            .unwrap_or(u64::MAX);
+                                        let all_top_files = offer
+                                            .files
+                                            .iter()
+                                            .all(|e| !e.is_dir && !e.rel_path.contains('/'));
+                                        if total_bytes > LAZY_FILE_PROMISE_THRESHOLD_BYTES
+                                            && all_top_files
+                                        {
+                                            let items: Vec<(u32, String)> = offer
+                                                .files
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, e)| (i as u32, e.rel_path.clone()))
+                                                .collect();
+                                            let conn_lazy = conn_rx.clone();
+                                            let rt_handle = tokio::runtime::Handle::current();
+                                            let fetcher: crate::clipboard::HostFilePromiseFetcher =
+                                                Arc::new(move |gen_id, idx, dest| {
+                                                    rt_handle
+                                                        .block_on(
+                                                            stream_single_remote_file_to_path(
+                                                                &conn_lazy, gen_id, idx, dest,
+                                                            ),
+                                                        )
+                                                        .is_ok()
+                                                });
+                                            let _ = state_rx.apply_remote_file_promises(
+                                                offer.generation,
+                                                &items,
+                                                fetcher,
+                                            );
+                                        } else if let Ok(paths) =
                                             fetch_remote_clipboard_files(&conn_rx, &offer).await
                                             && !paths.is_empty()
                                         {
@@ -1910,7 +1983,49 @@ fn spawn_clipboard_sync_task(connection: quinn::Connection) -> tokio::task::Join
     })
 }
 
-const MAX_AUTO_STAGED_CLIPBOARD_BYTES: u64 = 512 * 1024 * 1024;
+const LAZY_FILE_PROMISE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_AUTO_STAGED_CLIPBOARD_BYTES: u64 = LAZY_FILE_PROMISE_THRESHOLD_BYTES;
+
+async fn stream_single_remote_file_to_path(
+    conn: &quinn::Connection,
+    generation: u64,
+    index: u32,
+    dest: &std::path::Path,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let open = StreamOpen::FetchFile {
+        generation,
+        index,
+        offset: 0,
+    };
+    let mut fetch = clipboard_sync::Stream::open(conn, &open).await?;
+    let FetchReply::Ok { size } = read_message::<_, FetchReply>(fetch.recv_mut()).await? else {
+        anyhow::bail!("remote clipboard file unavailable");
+    };
+    anyhow::ensure!(
+        size <= clipboard_sync::MAX_VIRTUAL_FILE_BYTES,
+        "remote clipboard file exceeds protocol limit"
+    );
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = std::fs::File::create(dest)?;
+    let mut buf = vec![0u8; clipboard_sync::CHUNK_BYTES];
+    let mut left = size;
+    while left > 0 {
+        let want = (left as usize).min(buf.len());
+        let n = fetch.recv_mut().read(&mut buf[..want]).await?.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        left -= n as u64;
+    }
+    out.flush()?;
+    fetch.complete();
+    Ok(())
+}
 
 async fn serve_local_clipboard_file(
     stream: &mut clipboard_sync::Stream,

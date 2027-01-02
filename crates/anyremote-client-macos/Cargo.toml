@@ -22,6 +22,9 @@ tokio.workspace = true
 opus = "0.4.0"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

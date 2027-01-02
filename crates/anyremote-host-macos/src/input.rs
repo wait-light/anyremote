@@ -705,8 +705,15 @@ impl KeyboardBackend for MacInputInjector {
         repeat_count: u16,
     ) -> Result<u16, Self::Error> {
         let mac_vk = self.key_code(key)?.saturating_sub(1);
+        let hid_usage = key.to_physical_key().map(|p| p.0);
         let mut accepted = 0u16;
         for _ in 0..repeat_count {
+            if let Some(usage) = hid_usage
+                && self.hid_broker.try_set_key(0x07, usage, down)
+            {
+                accepted += 1;
+                continue;
+            }
             #[cfg(target_os = "macos")]
             native::post_key(mac_vk, down)?;
             #[cfg(not(target_os = "macos"))]
