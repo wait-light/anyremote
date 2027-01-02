@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_EARLY_AUDIO_STREAMS: usize = 4;
+const MAX_EARLY_AUDIO_STREAMS: usize = 8;
 const MAX_EARLY_AUDIO_PACKETS: usize = 48;
 const EARLY_AUDIO_TTL: Duration = Duration::from_millis(250);
 
@@ -38,16 +38,24 @@ pub trait AudioPlaybackSink: AudioOutputBackend {
     fn reset_buffer(&mut self) {}
 }
 
-struct ActiveStream {
+type SinkFactory<S> = Box<dyn Fn() -> Option<S> + Send + Sync>;
+
+struct ActiveStream<S> {
     generation: u64,
     reorder: AudioReorder,
     decoder: AudioStreamDecoder,
+    sink: Option<S>,
 }
 
 struct ReceiverState<S> {
-    sink: Option<S>,
+    /// Shared fallback sink used by [`MacAudioReceiver::new`] (primarily tests).
+    shared_sink: Option<S>,
+    /// Per-stream sink factory used in production so concurrent mapped-window
+    /// audio streams each own an independent `MacAudioOutput` mixed natively by
+    /// CoreAudio, and 0 active streams keep 0 CoreAudio queues open.
+    sink_factory: Option<SinkFactory<S>>,
     muted: bool,
-    streams: HashMap<u64, ActiveStream>,
+    streams: HashMap<u64, ActiveStream<S>>,
     pending: HashMap<(u64, u64), VecDeque<(Instant, AudioPacket)>>,
 }
 
@@ -60,10 +68,27 @@ pub struct MacAudioReceiver<S: AudioPlaybackSink> {
 }
 
 impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
+    /// Creates a receiver routing all streams to a single shared sink.
     pub fn new(sink: Option<S>) -> Self {
         Self {
             state: Mutex::new(ReceiverState {
-                sink,
+                shared_sink: sink,
+                sink_factory: None,
+                muted: false,
+                streams: HashMap::new(),
+                pending: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Creates a receiver that allocates one dedicated playback sink per active
+    /// remote audio stream via `factory`, dropping the sink immediately when
+    /// that stream stops or is removed.
+    pub fn with_sink_factory(factory: impl Fn() -> Option<S> + Send + Sync + 'static) -> Self {
+        Self {
+            state: Mutex::new(ReceiverState {
+                shared_sink: None,
+                sink_factory: Some(Box::new(factory)),
                 muted: false,
                 streams: HashMap::new(),
                 pending: HashMap::new(),
@@ -87,8 +112,14 @@ impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
             .streams
             .get(&attachment)
             .is_some_and(|existing| existing.generation != generation);
-        if replacing && let Some(sink) = state.sink.as_mut() {
+        if replacing && let Some(sink) = state.shared_sink.as_mut() {
             sink.reset_buffer();
+        }
+        let mut per_stream_sink = state.sink_factory.as_ref().and_then(|factory| factory());
+        if state.muted
+            && let Some(sink) = per_stream_sink.as_mut()
+        {
+            sink.set_muted(true);
         }
         state.streams.insert(
             attachment,
@@ -96,6 +127,7 @@ impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
                 generation,
                 reorder,
                 decoder,
+                sink: per_stream_sink,
             },
         );
         if let Some(early) = state.pending.remove(&(attachment, generation)) {
@@ -107,6 +139,20 @@ impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
             }
         }
         Ok(())
+    }
+
+    /// Immediately silences and removes any active or staged audio for
+    /// `attachment` (e.g. as soon as the user exits Desktop mode or unmaps a
+    /// window, without waiting for the host's `AppAudioStopped` round-trip).
+    pub fn remove_attachment(&self, attachment: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.retain(|&(att, _), _| att != attachment);
+        if state.streams.remove(&attachment).is_some()
+            && state.streams.is_empty()
+            && let Some(sink) = state.shared_sink.as_mut()
+        {
+            sink.reset_buffer();
+        }
     }
 
     /// Retires an authorized stream upon `ServerEvent::AppAudioStopped`.
@@ -122,7 +168,7 @@ impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
         {
             state.streams.remove(&attachment);
             if state.streams.is_empty()
-                && let Some(sink) = state.sink.as_mut()
+                && let Some(sink) = state.shared_sink.as_mut()
             {
                 sink.reset_buffer();
             }
@@ -134,7 +180,7 @@ impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.streams.clear();
         state.pending.clear();
-        if let Some(sink) = state.sink.as_mut() {
+        if let Some(sink) = state.shared_sink.as_mut() {
             sink.reset_buffer();
         }
     }
@@ -143,10 +189,18 @@ impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
     pub fn set_muted(&self, muted: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.muted = muted;
-        if let Some(sink) = state.sink.as_mut() {
+        if let Some(sink) = state.shared_sink.as_mut() {
             sink.set_muted(muted);
             if muted {
                 sink.reset_buffer();
+            }
+        }
+        for stream in state.streams.values_mut() {
+            if let Some(sink) = stream.sink.as_mut() {
+                sink.set_muted(muted);
+                if muted {
+                    sink.reset_buffer();
+                }
             }
         }
     }
@@ -160,7 +214,16 @@ impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
     #[cfg(test)]
     pub(crate) fn with_sink<R>(&self, f: impl FnOnce(Option<&S>) -> R) -> R {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        f(state.sink.as_ref())
+        f(state.shared_sink.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_stream_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .len()
     }
 
     #[cfg(test)]
@@ -228,6 +291,7 @@ impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
             return;
         }
 
+        let muted = state.muted;
         for pkt in ordered {
             let decoded = {
                 let Some(stream) = state.streams.get_mut(&attachment) else {
@@ -237,10 +301,16 @@ impl<S: AudioPlaybackSink> MacAudioReceiver<S> {
             };
             match decoded {
                 Ok(Some(pcm)) => {
-                    if !state.muted
-                        && let Some(sink) = state.sink.as_mut()
-                    {
-                        let _ = sink.write_pcm(&pcm);
+                    if !muted {
+                        if let Some(stream_sink) = state
+                            .streams
+                            .get_mut(&attachment)
+                            .and_then(|s| s.sink.as_mut())
+                        {
+                            let _ = stream_sink.write_pcm(&pcm);
+                        } else if let Some(sink) = state.shared_sink.as_mut() {
+                            let _ = sink.write_pcm(&pcm);
+                        }
                     }
                 }
                 Ok(None) => {}

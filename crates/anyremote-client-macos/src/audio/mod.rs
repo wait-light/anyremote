@@ -8,9 +8,11 @@
 
 mod hal;
 pub mod pipeline;
+pub mod routes;
 mod spsc;
 
 pub use pipeline::{AudioPlaybackSink, AudioReorder, AudioStreamDecoder, MacAudioReceiver};
+pub use routes::MacAudioRoutes;
 
 use anyremote_audio_pipeline::{
     AdaptivePacer, CAPACITY_FRAMES, Opus10Packetizer, PcmQueue, apply_tail_fade_out,

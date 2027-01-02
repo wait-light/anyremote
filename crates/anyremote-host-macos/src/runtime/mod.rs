@@ -578,7 +578,7 @@ async fn serve_link_session(
     let mut active_codec = VideoCodec::H264;
     let mut persistent_video = false;
     let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
-    let mut active_audio: Option<ActiveAudioStream> = None;
+    let mut active_audios: HashMap<u64, ActiveAudioStream> = HashMap::new();
     let active_virtual_mic: Arc<Mutex<Option<(u64, crate::audio::MacVirtualMicSink)>>> =
         Arc::new(Mutex::new(None));
     let mic_rx_sink = active_virtual_mic.clone();
@@ -1697,6 +1697,20 @@ async fn serve_link_session(
                 if let Some(stream) = active_streams.remove(&attachment) {
                     stream.shutdown();
                 }
+                if let Some(audio) = active_audios.remove(&attachment) {
+                    let generation = audio.generation;
+                    audio.shutdown();
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &ServerEvent::AppAudioStopped {
+                            request_id: None,
+                            attachment,
+                            generation,
+                            reason: None,
+                        },
+                    )
+                    .await;
+                }
                 attachment_pids.remove(&attachment);
                 attachment_windows.remove(&attachment);
                 attachment_viewports.remove(&attachment);
@@ -1722,7 +1736,7 @@ async fn serve_link_session(
                 attachment,
                 profile,
             } => {
-                if let Some(old) = active_audio.take() {
+                if let Some(old) = active_audios.remove(&attachment) {
                     old.shutdown();
                 }
                 let generation = next_audio_generation;
@@ -1736,7 +1750,7 @@ async fn serve_link_session(
                     audio_sender.clone(),
                 ) {
                     Ok(stream) => {
-                        active_audio = Some(stream);
+                        active_audios.insert(attachment, stream);
                         let _ = write_message(
                             &mut ctrl_send,
                             &ServerEvent::AppAudioStarted {
@@ -1821,13 +1835,11 @@ async fn serve_link_session(
                 attachment,
                 generation,
             } => {
-                if let Some(old) = active_audio.take() {
-                    if old.attachment == attachment
-                        && (generation == 0 || old.generation == generation)
-                    {
+                if let Some(old) = active_audios.remove(&attachment) {
+                    if generation == 0 || old.generation == generation {
                         old.shutdown();
                     } else {
-                        active_audio = Some(old);
+                        active_audios.insert(attachment, old);
                     }
                 }
                 let _ = write_message(
@@ -1858,7 +1870,7 @@ async fn serve_link_session(
         }
     }
 
-    if let Some(audio) = active_audio.take() {
+    for (_, audio) in active_audios.drain() {
         audio.shutdown();
     }
     for (_, stream) in active_streams.drain() {

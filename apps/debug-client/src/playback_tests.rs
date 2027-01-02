@@ -699,3 +699,45 @@ fn mapped_tray_icon_streams_audio_deduplicates_with_mapped_windows_and_restarts_
     assert!(sync(&mut output, &mut core).is_empty());
     assert!(output.tray_routes.is_empty());
 }
+
+#[test]
+fn session_audio_is_scoped_to_desktop_mode_and_stops_on_exit() {
+    let mut core = connected(15);
+    core.session_audio = true;
+    core.app_audio = true;
+    core.tray_audio = true;
+    let mut output = Output::new(Arc::new(|| {}));
+
+    // Connected with 0 open views must NOT start global session audio.
+    assert!(sync(&mut output, &mut core).is_empty());
+
+    // Entering Desktop mode starts SESSION_AUDIO_ATTACHMENT.
+    core.attachment = Some(Attachment {
+        id: 50,
+        connection_id: 15,
+        target: ViewTarget::Desktop { display_id: 1 },
+    });
+    only(&mut output, &mut core, start(SESSION_AUDIO_ATTACHMENT));
+    let desktop_audio = Binding {
+        attachment: SESSION_AUDIO_ATTACHMENT,
+        generation: 3,
+    };
+    output
+        .routes
+        .get_mut(&SESSION_AUDIO_ATTACHMENT)
+        .unwrap()
+        .route = Route::Active(desktop_audio);
+
+    // Exiting Desktop mode (0 views) immediately stops SESSION_AUDIO_ATTACHMENT.
+    core.attachment = None;
+    let stopping = only(&mut output, &mut core, stop(desktop_audio));
+    output.server(&stopped(Some(stopping), desktop_audio));
+    assert!(sync(&mut output, &mut core).is_empty());
+
+    // Window mode uses per-window ProcessTree audio (not SESSION_AUDIO_ATTACHMENT).
+    retain(&mut core, 60, 10, 600);
+    core.windows
+        .push(window_info(600, 10, 7777, WindowRole::Independent, false));
+    core.attachment = Some(core.retained[&60].clone());
+    only(&mut output, &mut core, start(60));
+}

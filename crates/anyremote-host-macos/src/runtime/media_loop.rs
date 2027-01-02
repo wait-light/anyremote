@@ -36,7 +36,6 @@ impl ActiveStream {
 }
 
 pub(super) struct ActiveAudioStream {
-    pub(super) attachment: u64,
     pub(super) generation: u64,
     backend: MacAudioCaptureBackend,
     task: tokio::task::JoinHandle<()>,
@@ -100,7 +99,6 @@ pub(super) fn start_audio_stream(
     });
 
     Ok(ActiveAudioStream {
-        attachment,
         generation,
         backend,
         task,

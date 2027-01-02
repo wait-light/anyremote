@@ -31,7 +31,7 @@ pub use appkit_view::{MacEventQueue, MacViewEvent};
 #[cfg(target_os = "macos")]
 pub use audio::{
     AudioPlaybackSink, AudioReorder, AudioStreamDecoder, MacAudioInput, MacAudioOutput,
-    MacAudioReceiver, MacOpusDecoder, MacOpusEncoder,
+    MacAudioReceiver, MacAudioRoutes, MacOpusDecoder, MacOpusEncoder,
 };
 #[cfg(target_os = "macos")]
 pub use clipboard::MacClipboardBackend;

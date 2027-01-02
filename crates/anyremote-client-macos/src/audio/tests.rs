@@ -743,3 +743,396 @@ fn output_worker_does_not_stuff_silence_into_spsc_during_cold_start_prebuffer() 
         "first SPSC quantum after prebuffer must contain real audio, not stuffed silence"
     );
 }
+
+#[test]
+fn mac_audio_receiver_per_stream_sinks_isolate_and_drop_independently() {
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct SharedRecordingSink {
+        samples: Arc<Mutex<Vec<i16>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl AudioOutputBackend for SharedRecordingSink {
+        fn write_pcm(&mut self, interleaved_s16: &[i16]) -> Result<(), PlatformError> {
+            self.samples
+                .lock()
+                .unwrap()
+                .extend_from_slice(interleaved_s16);
+            Ok(())
+        }
+
+        fn set_muted(&mut self, _muted: bool) {}
+    }
+
+    impl AudioPlaybackSink for SharedRecordingSink {}
+
+    impl Drop for SharedRecordingSink {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    type SinkRecord = (Arc<Mutex<Vec<i16>>>, Arc<AtomicBool>);
+    let created: Arc<Mutex<Vec<SinkRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let created_factory = created.clone();
+    let receiver = MacAudioReceiver::with_sink_factory(move || {
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let dropped = Arc::new(AtomicBool::new(false));
+        created_factory
+            .lock()
+            .unwrap()
+            .push((samples.clone(), dropped.clone()));
+        Some(SharedRecordingSink { samples, dropped })
+    });
+
+    assert_eq!(receiver.active_stream_count(), 0);
+    assert!(created.lock().unwrap().is_empty());
+
+    receiver.start_stream(10, 1, AudioProfile::Pcm).unwrap();
+    receiver.start_stream(20, 1, AudioProfile::Pcm).unwrap();
+    assert_eq!(receiver.active_stream_count(), 2);
+    assert_eq!(created.lock().unwrap().len(), 2);
+
+    let make_pcm = |attachment: u64, seq: u64, sample: i16| {
+        let pcm: Vec<u8> = (0..480)
+            .flat_map(|_| [sample, sample].into_iter().flat_map(i16::to_le_bytes))
+            .collect();
+        AudioPacket::Pcm(PcmFrame {
+            header: PcmHeader {
+                attachment,
+                generation: 1,
+                sequence: seq,
+                frames: 480,
+                device_position: (seq - 1) * 480,
+                qpc_100ns: seq * 100_000,
+                timestamp_valid: true,
+                discontinuity: seq == 1,
+                silent: false,
+            },
+            pcm,
+        })
+    };
+
+    receiver.push_packet(make_pcm(10, 1, 1111));
+    receiver.push_packet(make_pcm(20, 1, 2222));
+
+    let sinks = created.lock().unwrap().clone();
+    assert_eq!(sinks[0].0.lock().unwrap().len(), 480 * 2);
+    assert!(sinks[0].0.lock().unwrap().iter().all(|&s| s == 1111));
+    assert_eq!(sinks[1].0.lock().unwrap().len(), 480 * 2);
+    assert!(sinks[1].0.lock().unwrap().iter().all(|&s| s == 2222));
+
+    // Removing attachment 10 drops only sink 0; attachment 20 keeps playing cleanly.
+    receiver.remove_attachment(10);
+    assert_eq!(receiver.active_stream_count(), 1);
+    assert!(sinks[0].1.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!sinks[1].1.load(std::sync::atomic::Ordering::Acquire));
+
+    receiver.push_packet(make_pcm(20, 2, 3333));
+    assert_eq!(sinks[1].0.lock().unwrap().len(), 2 * 480 * 2);
+
+    receiver.remove_attachment(20);
+    assert_eq!(receiver.active_stream_count(), 0);
+    assert!(sinks[1].1.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+fn mac_audio_routes_desktop_idle_and_window_lifecycle() {
+    use anyremote_client_core::core::ClientCore;
+    use anyremote_session::{
+        Attachment, CleanupResult, Command, ErrorCode, Failure, Geometry, InputDesktopState,
+        ServerEvent, ViewTarget, WindowInfo, WindowRole, WindowsSessionInfo, WindowsSessionState,
+    };
+
+    let mut core = ClientCore::new(None);
+    core.connect(1).unwrap();
+    core.on_connected();
+    core.connection_id = Some(42);
+    let now = Instant::now();
+    core.server(
+        ServerEvent::WindowsSessionChanged {
+            status: WindowsSessionInfo {
+                windows_session_id: 1,
+                session_identity: "ab".repeat(32),
+                generation: 1,
+                revision: 1,
+                state: WindowsSessionState::RemoteAllowed,
+                reason: None,
+                cleanup: CleanupResult::Complete,
+            },
+        },
+        now,
+    )
+    .unwrap();
+    core.input_desktop = Some((1, InputDesktopState::DefaultActive));
+    core.desktop_ready_revision = Some(1);
+    core.take_effects();
+
+    let make_win = |window_id: u64, app_id: u64, pid: u32, popup: bool| WindowInfo {
+        window_id,
+        app_id,
+        parent_window_id: None,
+        role: WindowRole::Independent,
+        transient_popup: popup,
+        floating_overlay: false,
+        no_activate: false,
+        fullscreen: false,
+        title: format!("win-{window_id}"),
+        app_name: Some("App".into()),
+        app_group_id: None,
+        process_id: pid,
+        process_start_time: Some(500),
+        dpi: 96,
+        monitor_dpi: 96,
+        geometry: Geometry {
+            position_revision: 1,
+            layout_revision: 1,
+            input_revision: 1,
+            window: [0, 0, 800, 600],
+            client: [0, 0, 800, 600],
+            capture_origin: [0, 0],
+        },
+        visible: true,
+        minimized: false,
+        foreground: false,
+        enabled: true,
+        frame: None,
+        mode: None,
+    };
+
+    let receiver = MacAudioReceiver::with_sink_factory(|| Some(RecordingSink::default()));
+    let mut routes = MacAudioRoutes::new();
+    routes.set_welcome_capabilities(true, true, true);
+    let mut next_req_id = 100u64;
+
+    // 1. Connected with 0 views -> no remote audio started.
+    assert!(
+        routes
+            .reconcile(&core, &receiver, &mut next_req_id, now)
+            .is_empty()
+    );
+    assert_eq!(receiver.active_stream_count(), 0);
+
+    // 2. Enter Desktop mode -> starts SESSION_AUDIO_ATTACHMENT with Opus10.
+    let desktop_att = Attachment {
+        id: 1,
+        connection_id: 42,
+        target: ViewTarget::Desktop { display_id: 1 },
+    };
+    core.attachment = Some(desktop_att.clone());
+    let cmds = routes.reconcile(&core, &receiver, &mut next_req_id, now);
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(
+        cmds[0].command,
+        Command::StartAppAudio {
+            attachment: SESSION_AUDIO_ATTACHMENT,
+            profile: AudioProfile::Opus10,
+        }
+    );
+    assert!(routes.on_server_event(
+        &ServerEvent::AppAudioStarted {
+            request_id: cmds[0].id,
+            attachment: SESSION_AUDIO_ATTACHMENT,
+            generation: 7,
+            profile: AudioProfile::Opus10,
+        },
+        &receiver,
+        now,
+    ));
+    assert_eq!(receiver.active_stream_count(), 1);
+
+    // 3. Exit Desktop mode (0 views) -> immediately drops local sink and emits StopAppAudio.
+    core.attachment = None;
+    let cmds = routes.reconcile(&core, &receiver, &mut next_req_id, now);
+    assert_eq!(receiver.active_stream_count(), 0);
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(
+        cmds[0].command,
+        Command::StopAppAudio {
+            attachment: SESSION_AUDIO_ATTACHMENT,
+            generation: 7,
+        }
+    );
+    let stop_req_id = cmds[0].id;
+
+    // 4. Rapidly re-entering Desktop before AppAudioStopped arrives waits cleanly
+    //    and restarts once the stop completes.
+    core.attachment = Some(desktop_att.clone());
+    assert!(
+        routes
+            .reconcile(&core, &receiver, &mut next_req_id, now)
+            .is_empty()
+    );
+    assert!(routes.on_server_event(
+        &ServerEvent::AppAudioStopped {
+            request_id: Some(stop_req_id),
+            attachment: SESSION_AUDIO_ATTACHMENT,
+            generation: 7,
+            reason: None,
+        },
+        &receiver,
+        now,
+    ));
+    let cmds = routes.reconcile(&core, &receiver, &mut next_req_id, now);
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(
+        cmds[0].command,
+        Command::StartAppAudio {
+            attachment: SESSION_AUDIO_ATTACHMENT,
+            profile: AudioProfile::Opus10,
+        }
+    );
+    routes.on_server_event(
+        &ServerEvent::AppAudioStarted {
+            request_id: cmds[0].id,
+            attachment: SESSION_AUDIO_ATTACHMENT,
+            generation: 8,
+            profile: AudioProfile::Opus10,
+        },
+        &receiver,
+        now,
+    );
+    assert_eq!(receiver.active_stream_count(), 1);
+
+    // 5. Switch Desktop -> Window mode with two windows sharing PID 1000 + one
+    //    popup + one second app PID 2000: stops SESSION_AUDIO_ATTACHMENT and
+    //    starts only one stream per unique remote process tree.
+    let win_a1 = Attachment {
+        id: 10,
+        connection_id: 42,
+        target: ViewTarget::Window {
+            app_id: 100,
+            window_id: 1000,
+        },
+    };
+    let win_a2 = Attachment {
+        id: 11,
+        connection_id: 42,
+        target: ViewTarget::Window {
+            app_id: 100,
+            window_id: 1001,
+        },
+    };
+    let popup = Attachment {
+        id: 12,
+        connection_id: 42,
+        target: ViewTarget::Window {
+            app_id: 100,
+            window_id: 1002,
+        },
+    };
+    let win_b = Attachment {
+        id: 20,
+        connection_id: 42,
+        target: ViewTarget::Window {
+            app_id: 200,
+            window_id: 2000,
+        },
+    };
+    core.windows = vec![
+        make_win(1000, 100, 1000, false),
+        make_win(1001, 100, 1000, false),
+        make_win(1002, 100, 3000, true),
+        make_win(2000, 200, 2000, false),
+    ];
+    core.retained.insert(10, win_a1.clone());
+    core.retained.insert(11, win_a2);
+    core.retained.insert(12, popup);
+    core.retained.insert(20, win_b);
+    core.attachment = Some(win_a1);
+
+    let cmds = routes.reconcile(&core, &receiver, &mut next_req_id, now);
+    assert_eq!(receiver.active_stream_count(), 0);
+    assert_eq!(cmds.len(), 3);
+    assert!(cmds.iter().any(|c| {
+        c.command
+            == Command::StopAppAudio {
+                attachment: SESSION_AUDIO_ATTACHMENT,
+                generation: 8,
+            }
+    }));
+    let start_10 = cmds
+        .iter()
+        .find(|c| {
+            c.command
+                == Command::StartAppAudio {
+                    attachment: 10,
+                    profile: AudioProfile::Opus10,
+                }
+        })
+        .expect("start window 10");
+    let start_20 = cmds
+        .iter()
+        .find(|c| {
+            c.command
+                == Command::StartAppAudio {
+                    attachment: 20,
+                    profile: AudioProfile::Opus10,
+                }
+        })
+        .expect("start window 20");
+    // Retryable failure on window 20 schedules bounded backoff and retries after deadline.
+    assert!(routes.on_server_event(
+        &ServerEvent::Error {
+            request_id: start_20.id,
+            attachment: Some(20),
+            error: Failure {
+                code: ErrorCode::Busy,
+                message: "settling".into(),
+            },
+        },
+        &receiver,
+        now,
+    ));
+    let retry_at = routes.next_deadline().expect("retry deadline scheduled");
+    assert!(
+        routes
+            .reconcile(&core, &receiver, &mut next_req_id, now)
+            .is_empty()
+    );
+    let retry_cmds = routes.reconcile(
+        &core,
+        &receiver,
+        &mut next_req_id,
+        retry_at + Duration::from_millis(1),
+    );
+    assert_eq!(retry_cmds.len(), 1);
+    assert_eq!(
+        retry_cmds[0].command,
+        Command::StartAppAudio {
+            attachment: 20,
+            profile: AudioProfile::Opus10,
+        }
+    );
+
+    routes.on_server_event(
+        &ServerEvent::AppAudioStarted {
+            request_id: start_10.id,
+            attachment: 10,
+            generation: 9,
+            profile: AudioProfile::Opus10,
+        },
+        &receiver,
+        now,
+    );
+    routes.on_server_event(
+        &ServerEvent::AppAudioStarted {
+            request_id: retry_cmds[0].id,
+            attachment: 20,
+            generation: 10,
+            profile: AudioProfile::Opus10,
+        },
+        &receiver,
+        now,
+    );
+    assert_eq!(receiver.active_stream_count(), 2);
+
+    // 6. Disabling speaker silences and stops all active streams immediately.
+    routes.set_speaker_allowed(false);
+    let stop_cmds = routes.reconcile(&core, &receiver, &mut next_req_id, now);
+    assert_eq!(receiver.active_stream_count(), 0);
+    assert_eq!(stop_cmds.len(), 2);
+}

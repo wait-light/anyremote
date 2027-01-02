@@ -358,22 +358,29 @@ impl Output {
         connection: u64,
         desired_tray: &BTreeSet<(String, u32)>,
     ) -> BTreeSet<u64> {
-        if !self.speaker_allowed || !core.app_audio || !core.remote_allowed() {
+        if !self.speaker_allowed
+            || !core.remote_allowed()
+            || (!core.app_audio && !core.session_audio)
+        {
             return BTreeSet::new();
         }
-        if core.session_audio {
-            return BTreeSet::from([SESSION_AUDIO_ATTACHMENT]);
-        }
         if core.is_desktop() {
+            if core.session_audio {
+                return BTreeSet::from([SESSION_AUDIO_ATTACHMENT]);
+            }
             let mut desired = BTreeSet::new();
-            if let Some(att) = core
-                .attachment
-                .as_ref()
-                .filter(|att| att.connection_id == connection)
+            if core.app_audio
+                && let Some(att) = core
+                    .attachment
+                    .as_ref()
+                    .filter(|att| att.connection_id == connection)
             {
                 desired.insert(att.id);
             }
             return desired;
+        }
+        if !core.app_audio {
+            return BTreeSet::new();
         }
         // When a mapped tray icon owns a healthy continuous ProcessTree audio
         // route for an application, keep that single stream uninterrupted
@@ -459,7 +466,6 @@ impl Output {
 
     fn desired_tray_icons(&self, core: &ClientCore) -> BTreeSet<(String, u32)> {
         if !self.speaker_allowed
-            || core.session_audio
             || !core.app_audio
             || !core.tray_audio
             || !core.remote_allowed()

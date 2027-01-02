@@ -6,7 +6,7 @@
 
 use crate::{
     appkit_view::MacViewEvent,
-    audio::{MacAudioInput, MacAudioOutput, MacAudioReceiver, MacOpusEncoder},
+    audio::{MacAudioInput, MacAudioOutput, MacAudioReceiver, MacAudioRoutes, MacOpusEncoder},
     clipboard::MacClipboardBackend,
     graphics::MacFrame,
     keymap::ModifierPolicy,
@@ -517,7 +517,10 @@ async fn run_client_loop(
     let mut mic_input = MacAudioInput::new();
     let mut mic_device_id = config.microphone_device_id.clone();
     let mut active_mic_profile = AudioProfile::Opus10;
-    let audio_receiver = Arc::new(MacAudioReceiver::new(MacAudioOutput::new().ok()));
+    let audio_receiver = Arc::new(MacAudioReceiver::with_sink_factory(|| {
+        MacAudioOutput::new().ok()
+    }));
+    let mut audio_routes = MacAudioRoutes::new();
     let clipboard = Arc::new(Mutex::new(MacClipboardBackend::new()));
     let clipboard_enabled = Arc::new(AtomicBool::new(false));
     let mut server_clipboard_sync = false;
@@ -551,13 +554,6 @@ async fn run_client_loop(
     let mut pending_searches: std::collections::HashMap<u64, PendingSearchReply> =
         std::collections::HashMap::new();
     let mut window_mode_gen = 1u64;
-    let mut session_audio_supported = false;
-    let mut session_audio_opus10 = false;
-    let mut session_audio_allowed = true;
-    let mut session_audio_generation: Option<u64> = None;
-    let mut session_audio_start_req: Option<u64> = None;
-    let mut session_audio_retry_on_ready = false;
-    let mut session_audio_retry_attempts = 0u8;
     let mut session_mic_supported = false;
     let mut session_mic_allowed = false;
     let mut session_mic_demanded = false;
@@ -746,13 +742,23 @@ async fn run_client_loop(
         ($core:expr) => {
             publish_with_media(
                 $core,
-                session_audio_supported,
-                session_audio_allowed,
+                audio_routes.audio_supported(),
+                audio_routes.speaker_allowed(),
                 session_mic_supported,
                 session_mic_demanded,
                 session_mic_capturing,
             )
         };
+    }
+    macro_rules! reconcile_audio {
+        ($core:expr, $now:expr) => {{
+            let cmds = audio_routes.reconcile($core, &audio_receiver, &mut next_req_id, $now);
+            if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
+                for req in cmds {
+                    let _ = ctrl_tx.try_send(req);
+                }
+            }
+        }};
     }
     macro_rules! drain_effects {
         ($core:expr, $reason:expr) => {
@@ -946,6 +952,7 @@ async fn run_client_loop(
             core.deadline(),
             core.input.deadline(),
             input_bridge.ime_deadline(),
+            audio_routes.next_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1008,6 +1015,7 @@ async fn run_client_loop(
                 let _ = core.timeout(now);
                 let _ = input_bridge.poll_pointer_effects(&mut core, now);
                 let _ = input_bridge.sync_ime(&mut core, now);
+                reconcile_audio!(&core, now);
                 drain_effects!(&mut core, "request timeout");
                 publish_ime_ctx!(&core);
                 publish!(&core);
@@ -1085,14 +1093,10 @@ async fn run_client_loop(
                         use anyremote_client_core::platform::LocalInputAdapter as _;
                         let _ = local_input.set_system_key_grab(false);
                         mic_input.stop_capture();
-                        audio_receiver.clear_streams();
+                        audio_routes.reset_connection(&audio_receiver);
                         let _ = video_tx.try_send(VideoIngress::ResetAll);
                         clipboard_enabled.store(false, Ordering::Release);
                         server_clipboard_sync = false;
-                        session_audio_generation = None;
-                        session_audio_start_req = None;
-                        session_audio_retry_on_ready = false;
-                        session_audio_retry_attempts = 0;
                         session_mic_capturing = false;
                         session_mic_demanded = false;
                         session_mic_generation = None;
@@ -1124,6 +1128,7 @@ async fn run_client_loop(
                         if has_desktop_attachment(&core) {
                             use anyremote_client_core::platform::LocalInputAdapter as _;
                             let _ = local_input.set_system_key_grab(false);
+                            audio_receiver.remove_attachment(SESSION_AUDIO_ATTACHMENT);
                             deferred_window_resize = None;
                         }
                         apply_open_window(
@@ -1173,6 +1178,8 @@ async fn run_client_loop(
                         if let Some(att_id) = target_att {
                             use anyremote_client_core::platform::LocalInputAdapter as _;
                             let _ = local_input.set_system_key_grab(false);
+                            audio_receiver.remove_attachment(SESSION_AUDIO_ATTACHMENT);
+                            audio_receiver.remove_attachment(att_id);
                             detach_by_id(&mut core, &mut next_req_id, att_id, Instant::now());
                             drain_effects!(&mut core, "session disconnected");
                             publish!(&core);
@@ -1191,6 +1198,7 @@ async fn run_client_loop(
                             })
                             .map(|a| a.id);
                         if let Some(att_id) = target_att {
+                            audio_receiver.remove_attachment(att_id);
                             detach_by_id(&mut core, &mut next_req_id, att_id, Instant::now());
                             drain_effects!(&mut core, "session disconnected");
                             publish!(&core);
@@ -1204,7 +1212,9 @@ async fn run_client_loop(
                         }) {
                             use anyremote_client_core::platform::LocalInputAdapter as _;
                             let _ = local_input.set_system_key_grab(false);
+                            audio_receiver.remove_attachment(SESSION_AUDIO_ATTACHMENT);
                         }
+                        audio_receiver.remove_attachment(attachment);
                         detach_by_id(&mut core, &mut next_req_id, attachment, Instant::now());
                         drain_effects!(&mut core, "session disconnected");
                         publish!(&core);
@@ -1434,51 +1444,9 @@ async fn run_client_loop(
                         on_event(MacEmbeddedEvent::ClipboardOffer(offer));
                     }
                     RuntimeIntent::SetSessionAudio(enabled) => {
-                        session_audio_allowed = enabled;
+                        audio_routes.set_speaker_allowed(enabled);
                         audio_receiver.set_muted(!enabled);
-                        if !enabled {
-                            audio_receiver.clear_streams();
-                            session_audio_start_req = None;
-                            session_audio_retry_on_ready = false;
-                            session_audio_retry_attempts = 0;
-                            if session_audio_supported
-                                && let Some(gen_id) = session_audio_generation.take()
-                                && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
-                            {
-                                let id = next_req_id;
-                                next_req_id += 1;
-                                if let Some(req_id) = RequestId::new(id) {
-                                    let _ = ctrl_tx.try_send(ControlRequest {
-                                        id: req_id,
-                                        command: Command::StopAppAudio {
-                                            attachment: SESSION_AUDIO_ATTACHMENT,
-                                            generation: gen_id,
-                                        },
-                                    });
-                                }
-                            }
-                        } else if session_audio_supported
-                            && session_audio_generation.is_none()
-                            && session_audio_start_req.is_none()
-                            && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
-                        {
-                            let id = next_req_id;
-                            next_req_id += 1;
-                            if let Some(req_id) = RequestId::new(id) {
-                                session_audio_start_req = Some(id);
-                                let _ = ctrl_tx.try_send(ControlRequest {
-                                    id: req_id,
-                                    command: Command::StartAppAudio {
-                                        attachment: SESSION_AUDIO_ATTACHMENT,
-                                        profile: if session_audio_opus10 {
-                                            AudioProfile::Opus10
-                                        } else {
-                                            AudioProfile::Pcm
-                                        },
-                                    },
-                                });
-                            }
-                        }
+                        reconcile_audio!(&core, Instant::now());
                         publish!(&core);
                     }
                     RuntimeIntent::SetMicrophone(enabled) => {
@@ -1497,7 +1465,7 @@ async fn run_client_loop(
                                     let _ = ctrl_tx.try_send(ControlRequest {
                                         id: req_id,
                                         command: Command::StartSessionMicrophone {
-                                            profile: if session_audio_opus10 {
+                                            profile: if audio_routes.opus10_supported() {
                                                 AudioProfile::Opus10
                                             } else {
                                                 AudioProfile::Pcm
@@ -1571,8 +1539,9 @@ async fn run_client_loop(
                 if !core.connected() {
                     core.on_connected();
                 }
-                // Auto-start session-wide Opus10 audio and cursor shape sync on Welcome.
+                // Record advertised audio/mic/clipboard capabilities and start cursor watch on Welcome.
                 if let ServerEvent::Welcome {
+                    app_audio,
                     session_audio,
                     app_audio_opus10,
                     microphone_session,
@@ -1581,38 +1550,23 @@ async fn run_client_loop(
                     ..
                 } = event
                 {
-                    session_audio_supported = session_audio;
-                    session_audio_opus10 = app_audio_opus10;
+                    audio_routes.set_welcome_capabilities(
+                        app_audio,
+                        session_audio,
+                        app_audio_opus10,
+                    );
                     session_mic_supported = microphone_session;
                     server_clipboard_sync = clipboard_sync;
-                    if let Some(ctrl_tx) = active_ctrl_tx.as_ref() {
-                        if session_audio && session_audio_allowed && session_audio_generation.is_none() && session_audio_start_req.is_none() {
-                            let id = next_req_id;
-                            next_req_id += 1;
-                            if let Some(req_id) = RequestId::new(id) {
-                                session_audio_start_req = Some(id);
-                                let _ = ctrl_tx.try_send(ControlRequest {
-                                    id: req_id,
-                                    command: Command::StartAppAudio {
-                                        attachment: SESSION_AUDIO_ATTACHMENT,
-                                        profile: if app_audio_opus10 {
-                                            AudioProfile::Opus10
-                                        } else {
-                                            AudioProfile::Pcm
-                                        },
-                                    },
-                                });
-                            }
-                        }
-                        if cursor_shape {
-                            let id = next_req_id;
-                            next_req_id += 1;
-                            if let Some(req_id) = RequestId::new(id) {
-                                let _ = ctrl_tx.try_send(ControlRequest {
-                                    id: req_id,
-                                    command: Command::SetCursorWatch { enabled: true },
-                                });
-                            }
+                    if cursor_shape
+                        && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
+                    {
+                        let id = next_req_id;
+                        next_req_id += 1;
+                        if let Some(req_id) = RequestId::new(id) {
+                            let _ = ctrl_tx.try_send(ControlRequest {
+                                id: req_id,
+                                command: Command::SetCursorWatch { enabled: true },
+                            });
                         }
                     }
                 }
@@ -1646,44 +1600,11 @@ async fn run_client_loop(
                             continue;
                         }
                     }
-                    ServerEvent::AppAudioStarted {
-                        request_id,
-                        attachment,
-                        generation,
-                        profile,
-                    } => {
-                        if session_audio_start_req == Some(request_id.get()) {
-                            session_audio_start_req = None;
-                            session_audio_retry_on_ready = false;
-                            session_audio_retry_attempts = 0;
-                        }
-                        if *attachment == SESSION_AUDIO_ATTACHMENT {
-                            session_audio_generation = Some(*generation);
-                        }
-                        if let Err(err) =
-                            audio_receiver.start_stream(*attachment, *generation, *profile)
-                        {
-                            eprintln!(
-                                "[anyremote-client-macos] audio start_stream failed (att={attachment} gen={generation}): {err:?}"
-                            );
-                        }
-                        continue;
-                    }
-                    ServerEvent::AppAudioStopped {
-                        request_id,
-                        attachment,
-                        generation,
-                        ..
-                    } => {
-                        audio_receiver.stop_stream(*attachment, *generation);
-                        if *attachment == SESSION_AUDIO_ATTACHMENT
-                            && session_audio_generation == Some(*generation)
-                        {
-                            session_audio_generation = None;
-                            if request_id.is_none() && session_audio_allowed {
-                                session_audio_retry_on_ready = true;
-                            }
-                        }
+                    ServerEvent::AppAudioStarted { .. }
+                    | ServerEvent::AppAudioStopped { .. } => {
+                        let now = Instant::now();
+                        audio_routes.on_server_event(&event, &audio_receiver, now);
+                        reconcile_audio!(&core, now);
                         continue;
                     }
                     ServerEvent::SessionMicrophoneStarted {
@@ -1753,7 +1674,7 @@ async fn run_client_loop(
                                     let _ = ctrl_tx.try_send(ControlRequest {
                                         id: req_id,
                                         command: Command::StartSessionMicrophone {
-                                            profile: if session_audio_opus10 {
+                                            profile: if audio_routes.opus10_supported() {
                                                 AudioProfile::Opus10
                                             } else {
                                                 AudioProfile::Pcm
@@ -1794,22 +1715,8 @@ async fn run_client_loop(
                             publish!(&core);
                             continue;
                         }
-                        if session_audio_start_req == Some(id) {
-                            session_audio_start_req = None;
-                            let retryable = matches!(
-                                error.code,
-                                anyremote_session::ErrorCode::SessionUnavailable
-                                    | anyremote_session::ErrorCode::Busy
-                                    | anyremote_session::ErrorCode::StaleGeometry
-                                    | anyremote_session::ErrorCode::CleanupPending
-                            );
-                            if session_audio_allowed
-                                && retryable
-                                && session_audio_retry_attempts < 5
-                            {
-                                session_audio_retry_attempts += 1;
-                                session_audio_retry_on_ready = true;
-                            }
+                        if audio_routes.on_server_event(&event, &audio_receiver, Instant::now()) {
+                            reconcile_audio!(&core, Instant::now());
                             continue;
                         }
                         if let Some(tx) = pending_assets.remove(&id) {
@@ -1890,32 +1797,7 @@ async fn run_client_loop(
                         }
                     }
                 }
-                if session_audio_retry_on_ready
-                    && session_audio_supported
-                    && session_audio_allowed
-                    && session_audio_generation.is_none()
-                    && session_audio_start_req.is_none()
-                    && core.remote_allowed()
-                    && let Some(ctrl_tx) = active_ctrl_tx.as_ref()
-                {
-                    session_audio_retry_on_ready = false;
-                    let id = next_req_id;
-                    next_req_id += 1;
-                    if let Some(req_id) = RequestId::new(id) {
-                        session_audio_start_req = Some(id);
-                        let _ = ctrl_tx.try_send(ControlRequest {
-                            id: req_id,
-                            command: Command::StartAppAudio {
-                                attachment: SESSION_AUDIO_ATTACHMENT,
-                                profile: if session_audio_opus10 {
-                                    AudioProfile::Opus10
-                                } else {
-                                    AudioProfile::Pcm
-                                },
-                            },
-                        });
-                    }
-                }
+                reconcile_audio!(&core, now);
                 if let Err(err) = input_bridge.poll_pointer_effects(&mut core, now) {
                     eprintln!("[anyremote-client-macos] input_bridge poll error: {err:#}");
                 }
@@ -1928,14 +1810,10 @@ async fn run_client_loop(
                 use anyremote_client_core::platform::LocalInputAdapter as _;
                 let _ = local_input.set_system_key_grab(false);
                 mic_input.stop_capture();
-                audio_receiver.clear_streams();
+                audio_routes.reset_connection(&audio_receiver);
                 let _ = video_tx.try_send(VideoIngress::ResetAll);
                 clipboard_enabled.store(false, Ordering::Release);
                 server_clipboard_sync = false;
-                session_audio_generation = None;
-                session_audio_start_req = None;
-                session_audio_retry_on_ready = false;
-                session_audio_retry_attempts = 0;
                 session_mic_capturing = false;
                 session_mic_demanded = false;
                 session_mic_generation = None;
