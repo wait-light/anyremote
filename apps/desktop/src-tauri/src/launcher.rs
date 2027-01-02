@@ -86,12 +86,12 @@ mod animation;
 #[cfg(windows)]
 #[path = "launcher_hotkey.rs"]
 mod hotkey;
-#[cfg(windows)]
-#[path = "launcher_mapped_keys.rs"]
-mod mapped_keys;
 #[cfg(target_os = "macos")]
 #[path = "macos_launcher_hotkey.rs"]
 mod macos_hotkey;
+#[cfg(windows)]
+#[path = "launcher_mapped_keys.rs"]
+mod mapped_keys;
 
 #[cfg(windows)]
 pub(crate) fn apply_launcher_shortcut(
@@ -1100,6 +1100,11 @@ fn show_with_follow_up(
     }
     #[cfg(not(windows))]
     {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app.show();
+            let _ = app.run_on_main_thread(activate_macos_app);
+        }
         window
             .set_always_on_top(true)
             .map_err(|error| error.to_string())?;
@@ -1113,6 +1118,47 @@ fn show_with_follow_up(
             let _ = window.emit(extra_name, extra_payload);
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn activate_macos_app() {
+    use std::ffi::{c_char, c_void};
+
+    type Id = *mut c_void;
+    type Class = *const c_void;
+    type Sel = *const c_void;
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Class;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    // SAFETY: Standard AppKit `[NSApplication sharedApplication]` unhide + activate
+    // invoked on the macOS UI thread when showing the launcher window.
+    unsafe {
+        let cls = objc_getClass(c"NSApplication".as_ptr()) as Id;
+        if cls.is_null() {
+            return;
+        }
+        let shared_sel = sel_registerName(c"sharedApplication".as_ptr());
+        let msg_0: unsafe extern "C" fn(Id, Sel) -> Id =
+            std::mem::transmute(objc_msgSend as *const ());
+        let ns_app = msg_0(cls, shared_sel);
+        if ns_app.is_null() {
+            return;
+        }
+        let unhide_sel = sel_registerName(c"unhide:".as_ptr());
+        let msg_1_id: unsafe extern "C" fn(Id, Sel, Id) =
+            std::mem::transmute(objc_msgSend as *const ());
+        msg_1_id(ns_app, unhide_sel, std::ptr::null_mut());
+
+        let activate_sel = sel_registerName(c"activateIgnoringOtherApps:".as_ptr());
+        let msg_1_bool: unsafe extern "C" fn(Id, Sel, u8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        msg_1_bool(ns_app, activate_sel, 1);
     }
 }
 

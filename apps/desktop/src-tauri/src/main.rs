@@ -255,6 +255,28 @@ fn main() {
             ])
             .build(tauri::generate_context!())?
             .run(|app, event| {
+                #[cfg(target_os = "macos")]
+                if let tauri::RunEvent::Reopen {
+                    has_visible_windows,
+                    ..
+                } = event
+                {
+                    let main_hidden_or_minimized = app
+                        .get_webview_window("main")
+                        .map(|w| {
+                            !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false)
+                        })
+                        .unwrap_or(true);
+                    if !has_visible_windows || main_hidden_or_minimized {
+                        launcher::show_or_report(app);
+                    } else {
+                        let _ = app.show();
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.set_focus();
+                        }
+                    }
+                    return;
+                }
                 if matches!(event, tauri::RunEvent::Exit) {
                     #[cfg(windows)]
                     {
